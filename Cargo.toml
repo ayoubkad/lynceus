@@ -2,10 +2,10 @@
 resolver = "3"
 members = [
     "crates/core-policy",
+    "crates/core-intel",
 ]
 
 # Upcoming v0.1 P0 crates (added incrementally per docs/Architecture.md §1.1):
-#   crates/core-intel
 #   crates/core-sandbox
 #   crates/core-napi
 # v1.0 only (do NOT scaffold yet):
