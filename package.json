@@ -1,0 +1,16 @@
+{
+  "name": "lynceus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.33.2",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "check:rust": "cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
+    "check:js": "eslint . && tsc --noEmit",
+    "check": "pnpm run check:rust && pnpm run check:js"
+  }
+}

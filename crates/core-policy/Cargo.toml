@@ -1,0 +1,18 @@
+[package]
+name = "core-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure deterministic policy engine, FSM, coverage evaluator, capabilities, and hexagonal ports for Lynceus."
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize", "signature"] }
+getrandom = { version = "=0.4.4" }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+sha2 = { version = "=0.11.3" }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }

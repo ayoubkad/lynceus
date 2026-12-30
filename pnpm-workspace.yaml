@@ -1,0 +1,6 @@
+packages:
+  - 'packages/*'
+
+# Supply-chain hardening (keep dependency lifecycle scripts blocked by default;
+# review and explicitly allowlist any required native builds).
+ignoreScripts: true

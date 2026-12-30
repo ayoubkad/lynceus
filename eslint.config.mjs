@@ -1,0 +1,163 @@
+// Architectural boundary rules for Lynceus (docs/Architecture.md v3.1, §2 & §3.1).
+// Pure ESLint v9 flat config with zero external plugin imports until TS packages
+// are scaffolded. Enforce zero direct I/O in packages/agent-runtime.
+
+const FORBIDDEN_RUNTIME_MODULES = [
+  // Node.js built-ins (bare and node: prefixed)
+  "fs",
+  "fs/promises",
+  "node:fs",
+  "node:fs/promises",
+  "path",
+  "node:path",
+  "os",
+  "node:os",
+  "process",
+  "node:process",
+  "child_process",
+  "node:child_process",
+  "worker_threads",
+  "node:worker_threads",
+  "cluster",
+  "node:cluster",
+  "net",
+  "node:net",
+  "tls",
+  "node:tls",
+  "dns",
+  "node:dns",
+  "dgram",
+  "node:dgram",
+  "http",
+  "node:http",
+  "https",
+  "node:https",
+  "http2",
+  "node:http2",
+  "readline",
+  "node:readline",
+  "stream",
+  "node:stream",
+  "module",
+  "node:module",
+  "vm",
+  "node:vm",
+  "inspector",
+  "node:inspector",
+  "sqlite",
+  "node:sqlite",
+  // Network, secrets, Docker, and native/privileged internal packages
+  "undici",
+  "axios",
+  "node-fetch",
+  "got",
+  "dockerode",
+  "dotenv",
+  "@lynceus/core-napi",
+  "@lynceus/model-transport",
+  "@lynceus/intake",
+  "@lynceus/cli",
+];
+
+export default [
+  {
+    ignores: [
+      "target/**",
+      "node_modules/**",
+      "**/dist/**",
+      "**/*.node",
+      ".agents/**",
+    ],
+  },
+  {
+    // Zero-I/O discipline for packages/agent-runtime (§2, §3.1, F-A).
+    files: ["packages/agent-runtime/**/*.{js,mjs,cjs,ts,tsx,mts,cts}"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: FORBIDDEN_RUNTIME_MODULES.map((name) => ({
+            name,
+            message:
+              "packages/agent-runtime must have zero direct I/O and cannot depend on privileged or transport packages (docs/Architecture.md §3.1).",
+          })),
+          patterns: [
+            {
+              group: ["node:*", "*/model-transport/*", "*/intake/*", "*/cli/*", "*/core-napi/*"],
+              message:
+                "Disallowed boundary crossing in packages/agent-runtime (docs/Architecture.md §3.1).",
+            },
+          ],
+        },
+      ],
+      "no-restricted-globals": [
+        "error",
+        {
+          name: "fetch",
+          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1, §3.3).",
+        },
+        {
+          name: "process",
+          message: "Direct process/env access is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "XMLHttpRequest",
+          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "WebSocket",
+          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "EventSource",
+          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "eval",
+          message: "Dynamic code execution is forbidden in packages/agent-runtime.",
+        },
+        {
+          name: "Function",
+          message: "Dynamic code execution is forbidden in packages/agent-runtime.",
+        },
+      ],
+      "no-restricted-properties": [
+        "error",
+        {
+          object: "globalThis",
+          property: "fetch",
+          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "globalThis",
+          property: "process",
+          message: "Direct process/env access is forbidden in packages/agent-runtime (§3.1).",
+        },
+      ],
+    },
+  },
+  {
+    // Non-CLI packages must not bypass the single privileged RepoSession entry point (§3.2).
+    files: [
+      "packages/model-transport/**/*.{js,mjs,cjs,ts,tsx,mts,cts}",
+      "packages/intake/**/*.{js,mjs,cjs,ts,tsx,mts,cts}",
+    ],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            {
+              name: "@lynceus/cli",
+              message: "Library packages cannot depend on @lynceus/cli (§2).",
+            },
+            {
+              name: "dockerode",
+              message: "Only crates/core-sandbox may drive Docker (§2, §7.1).",
+            },
+          ],
+        },
+      ],
+    },
+  },
+];
