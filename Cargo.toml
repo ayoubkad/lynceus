@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core-policy",
+]
+
+# Upcoming v0.1 P0 crates (added incrementally per docs/Architecture.md §1.1):
+#   crates/core-intel
+#   crates/core-sandbox
+#   crates/core-napi
+# v1.0 only (do NOT scaffold yet):
+#   crates/core-rpc
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
