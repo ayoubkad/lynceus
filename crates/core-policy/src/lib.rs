@@ -9,6 +9,7 @@
 //! - Hexagonal outbound port traits: [`LedgerStore`], [`ArtifactStore`], [`SealProvider`],
 //!   [`PolicyGate`], and [`DecisionEngine`] ([`ports`]).
 //! - Strict RFC 8785 (JCS) canonical JSON and domain codecs ([`canonical`]).
+//! - Pure secret redaction and Markdown/log sanitizers ([`redaction`], [`output_sanitize`]).
 //! - Local adapters ([`storage`], [`sealing`]) and independent offline verifier ([`verifier`]).
 //!
 //! By architectural invariant (§2), the pure decision engine and domain modules perform
@@ -19,8 +20,10 @@ pub mod coverage;
 pub mod decision;
 pub mod error;
 pub mod fsm;
+pub mod output_sanitize;
 pub mod policy_gate;
 pub mod ports;
+pub mod redaction;
 pub mod sealing;
 pub mod storage;
 pub mod types;
@@ -45,6 +48,9 @@ pub use fsm::{
     AttemptContext, AttemptEvent, BaseAssessmentSnapshot, PipelineState, SandboxPurpose,
     TransitionEffect, TransitionEnvelope, TransitionGuards, TransitionOutcome, apply_transition,
 };
+pub use output_sanitize::{
+    SanitizedOutput, is_bidi_or_zero_width, sanitize_log, sanitize_markdown,
+};
 pub use policy_gate::{
     Budgets, CapabilityGrant, CapabilityRequest, DefaultPolicyGate, NetworkMethod, Operation,
     PolicyGate, SingleUseAuth, SingleUseAuthRequest, TokenReservation,
@@ -52,6 +58,7 @@ pub use policy_gate::{
 pub use ports::{
     ArtifactStore, LedgerStore, SealEnvelope, SealProvider, SealedVerdictRecord, StoredTransition,
 };
+pub use redaction::{RedactionHit, RedactionResult, SecretRedactor};
 pub use sealing::{
     Ed25519SealProvider, SEAL_CANONICALIZATION, SEAL_DOMAIN, SEAL_HASH_ALGORITHM,
     SEAL_SIGNATURE_ALGORITHM, verify_seal_with_public_key,
