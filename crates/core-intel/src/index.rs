@@ -28,7 +28,7 @@ use crate::profiles::{
 };
 use crate::snapshot::{RepoSession, SnapshotEntryKind};
 
-const INDEX_SCHEMA_VERSION: i64 = 1;
+const INDEX_SCHEMA_VERSION: i64 = 2;
 const MAX_SOURCE_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
@@ -1059,6 +1059,17 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
         );
         let is_tsconfig = file_name == "tsconfig.json" || file_name.starts_with("tsconfig.");
 
+        let lower_p = p.to_ascii_lowercase();
+        if matches!(
+            entry.kind,
+            SnapshotEntryKind::Blob | SnapshotEntryKind::ExecutableBlob
+        ) && (lower_p.ends_with(".js")
+            || lower_p.ends_with(".mjs")
+            || lower_p.ends_with(".cjs")
+            || lower_p.ends_with(".jsx"))
+        {
+            inv.unindexed_js_files.push(p.to_owned());
+        }
         if is_py_manifest {
             inv.python_manifests.push(p.to_owned());
             config_items.insert(
@@ -1066,16 +1077,35 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
                 JcsValue::String(entry.sha256.as_str().to_owned()),
             );
             dep_items.insert(format!("py:{p}:{}", entry.sha256.as_str()));
-            if file_name.starts_with("requirements")
-                && let Ok(handle) = session.resolve_logical_path(p)
-                && let Ok(bytes) = session.read_file_bytes(&handle, 1024 * 1024)
+            match session
+                .resolve_logical_path(p)
+                .and_then(|h| session.read_file_bytes(&h, 4 * 1024 * 1024))
             {
-                for line in String::from_utf8_lossy(&bytes).lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('-')
-                    {
-                        inv.declared_dependencies.push(trimmed.to_owned());
+                Ok(bytes) => {
+                    if file_name.starts_with("requirements") {
+                        for line in String::from_utf8_lossy(&bytes).lines() {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty()
+                                && !trimmed.starts_with('#')
+                                && !trimmed.starts_with('-')
+                            {
+                                inv.declared_dependencies.push(trimmed.to_owned());
+                            }
+                        }
+                    } else if file_name == "pyproject.toml" {
+                        match parse_pyproject_dependencies(&bytes) {
+                            Ok(deps) => inv.declared_dependencies.extend(deps),
+                            Err(_) => inv.manifest_gaps.push(format!("unparseable-manifest:{p}")),
+                        }
+                    } else if matches!(file_name, "uv.lock" | "poetry.lock") {
+                        match parse_lock_packages(&bytes) {
+                            Ok(deps) => inv.declared_dependencies.extend(deps),
+                            Err(_) => inv.manifest_gaps.push(format!("unparseable-manifest:{p}")),
+                        }
                     }
+                }
+                Err(_) => {
+                    inv.manifest_gaps.push(format!("unreadable-manifest:{p}"));
                 }
             }
         }
@@ -1086,26 +1116,33 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
                 JcsValue::String(entry.sha256.as_str().to_owned()),
             );
             dep_items.insert(format!("ts:{p}:{}", entry.sha256.as_str()));
-            if file_name == "package.json"
-                && let Ok(handle) = session.resolve_logical_path(p)
-                && let Ok(bytes) = session.read_file_bytes(&handle, 1024 * 1024)
-                && let Ok(JcsValue::Object(map)) = parse_strict_json(&bytes, 1024 * 1024)
-            {
-                for section in ["dependencies", "devDependencies", "optionalDependencies"] {
-                    if let Some(JcsValue::Object(deps)) = map.get(section) {
-                        for (name, ver) in deps {
-                            let ver_s = match ver {
-                                JcsValue::String(s) => s.as_str(),
-                                _ => "*",
-                            };
-                            inv.declared_dependencies.push(format!("{name}@{ver_s}"));
+            if file_name == "package.json" {
+                match session
+                    .resolve_logical_path(p)
+                    .and_then(|h| session.read_file_bytes(&h, 1024 * 1024))
+                    .and_then(|bytes| {
+                        parse_strict_json(&bytes, 1024 * 1024)
+                            .map_err(|e| IntelError::IndexError(e.to_string()))
+                    }) {
+                    Ok(JcsValue::Object(map)) => {
+                        for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+                            if let Some(JcsValue::Object(deps)) = map.get(section) {
+                                for (name, ver) in deps {
+                                    let ver_s = match ver {
+                                        JcsValue::String(s) => s.as_str(),
+                                        _ => "*",
+                                    };
+                                    inv.declared_dependencies.push(format!("{name}@{ver_s}"));
+                                }
+                            }
+                        }
+                        if let Some(JcsValue::Object(bins)) = map.get("bin") {
+                            for bin_name in bins.keys() {
+                                inv.declared_cli_bins.push(bin_name.clone());
+                            }
                         }
                     }
-                }
-                if let Some(JcsValue::Object(bins)) = map.get("bin") {
-                    for bin_name in bins.keys() {
-                        inv.declared_cli_bins.push(bin_name.clone());
-                    }
+                    _ => inv.manifest_gaps.push(format!("unparseable-manifest:{p}")),
                 }
             }
         }
@@ -1115,14 +1152,27 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
                 p.to_owned(),
                 JcsValue::String(entry.sha256.as_str().to_owned()),
             );
-            if let Ok(handle) = session.resolve_logical_path(p)
-                && let Ok(bytes) = session.read_file_bytes(&handle, 1024 * 1024)
-                && let Ok(JcsValue::Object(map)) = parse_strict_json(&bytes, 1024 * 1024)
-                && let Some(JcsValue::Object(opts)) = map.get("compilerOptions")
-                && let Some(JcsValue::Object(paths)) = opts.get("paths")
-            {
-                for alias in paths.keys() {
-                    inv.unresolved_tsconfig_aliases.push(format!("{p}:{alias}"));
+            match session
+                .resolve_logical_path(p)
+                .and_then(|h| session.read_file_bytes(&h, 1024 * 1024))
+                .and_then(|bytes| strip_jsonc_comments_and_trailing_commas(&bytes))
+                .and_then(|cleaned| {
+                    parse_strict_json(&cleaned, 1024 * 1024)
+                        .map_err(|e| IntelError::IndexError(e.to_string()))
+                }) {
+                Ok(JcsValue::Object(map)) => {
+                    if let Some(JcsValue::Object(opts)) = map.get("compilerOptions")
+                        && let Some(JcsValue::Object(paths)) = opts.get("paths")
+                    {
+                        for alias in paths.keys() {
+                            inv.unresolved_tsconfig_aliases.push(format!("{p}:{alias}"));
+                        }
+                    }
+                }
+                _ => {
+                    inv.manifest_gaps.push(format!("unparseable-tsconfig:{p}"));
+                    inv.unresolved_tsconfig_aliases
+                        .push(format!("{p}:<unparseable>"));
                 }
             }
         }
@@ -1132,11 +1182,16 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
     inv.ts_manifests.sort();
     inv.tsconfig_files.sort();
     inv.unresolved_tsconfig_aliases.sort();
+    inv.unresolved_tsconfig_aliases.dedup();
     inv.native_extensions.sort();
     inv.declared_dependencies.sort();
     inv.declared_dependencies.dedup();
     inv.declared_cli_bins.sort();
     inv.declared_cli_bins.dedup();
+    inv.manifest_gaps.sort();
+    inv.manifest_gaps.dedup();
+    inv.unindexed_js_files.sort();
+    inv.unindexed_js_files.dedup();
     inv.config_digest = sha256_digest(&to_jcs_bytes(&JcsValue::Object(config_items)))
         .as_str()
         .to_owned();
@@ -1145,6 +1200,296 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
         .as_str()
         .to_owned();
     Ok(inv)
+}
+
+fn parse_pyproject_dependencies(bytes: &[u8]) -> Result<Vec<String>, IntelError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| IntelError::IndexError("pyproject.toml is not valid UTF-8".into()))?;
+    let mut deps = Vec::new();
+    let mut section = String::new();
+    let mut in_dep_array = false;
+    let mut array_buf = String::new();
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_dep_array {
+            array_buf.push(' ');
+            array_buf.push_str(line);
+            if line.contains(']') {
+                in_dep_array = false;
+                extract_toml_quoted_items(&array_buf, &mut deps)?;
+                array_buf.clear();
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some(end) = rest.find(']') else {
+                return Err(IntelError::IndexError(
+                    "unclosed TOML table header in pyproject.toml".into(),
+                ));
+            };
+            section = rest[..end].trim().to_owned();
+            continue;
+        }
+        let in_project = section == "project";
+        let in_opt_deps = section == "project.optional-dependencies";
+        let in_dep_groups = section == "dependency-groups";
+        let in_poetry_deps = section == "tool.poetry.dependencies"
+            || (section.starts_with("tool.poetry.group.") && section.ends_with(".dependencies"));
+
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().trim_matches(['"', '\'']);
+            let val = v.trim();
+            if (in_project && key == "dependencies") || in_opt_deps || in_dep_groups {
+                if val.starts_with('[') {
+                    if val.contains(']') {
+                        extract_toml_quoted_items(val, &mut deps)?;
+                    } else {
+                        in_dep_array = true;
+                        array_buf.push_str(val);
+                    }
+                }
+            } else if in_poetry_deps && !key.eq_ignore_ascii_case("python") {
+                deps.push(key.to_owned());
+            }
+        }
+    }
+    if in_dep_array {
+        return Err(IntelError::IndexError(
+            "unclosed dependency array in pyproject.toml".into(),
+        ));
+    }
+    Ok(deps)
+}
+
+fn parse_lock_packages(bytes: &[u8]) -> Result<Vec<String>, IntelError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| IntelError::IndexError("lockfile is not valid UTF-8".into()))?;
+    let mut deps = Vec::new();
+    let mut in_pkg = false;
+    let mut cur_name: Option<String> = None;
+    let mut cur_ver: Option<String> = None;
+
+    let flush = |name: &mut Option<String>, ver: &mut Option<String>, out: &mut Vec<String>| {
+        if let Some(n) = name.take() {
+            if let Some(v) = ver.take() {
+                out.push(format!("{n}=={v}"));
+            } else {
+                out.push(n);
+            }
+        } else {
+            ver.take();
+        }
+    };
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[[") {
+            let Some(end) = rest.find("]]") else {
+                return Err(IntelError::IndexError(
+                    "unclosed TOML array-of-tables header in lockfile".into(),
+                ));
+            };
+            flush(&mut cur_name, &mut cur_ver, &mut deps);
+            in_pkg = rest[..end].trim() == "package";
+            continue;
+        }
+        if line.starts_with('[') {
+            if !line.contains(']') {
+                return Err(IntelError::IndexError(
+                    "unclosed TOML table header in lockfile".into(),
+                ));
+            }
+            flush(&mut cur_name, &mut cur_ver, &mut deps);
+            in_pkg = false;
+            continue;
+        }
+        if in_pkg && let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "name" {
+                cur_name = unquote_toml_str(val);
+            } else if key == "version" {
+                cur_ver = unquote_toml_str(val);
+            }
+        }
+    }
+    flush(&mut cur_name, &mut cur_ver, &mut deps);
+    Ok(deps)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_quote = Some(b);
+        } else if b == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn unquote_toml_str(val: &str) -> Option<String> {
+    let v = val.trim();
+    if v.len() >= 2
+        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
+    {
+        Some(v[1..v.len() - 1].to_owned())
+    } else {
+        None
+    }
+}
+
+fn extract_toml_quoted_items(buf: &str, out: &mut Vec<String>) -> Result<(), IntelError> {
+    let bytes = buf.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() {
+                if q == b'"' && bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(IntelError::IndexError(
+                    "unclosed string inside TOML dependency array".into(),
+                ));
+            }
+            let item = &buf[start..i];
+            if !item.trim().is_empty() {
+                out.push(item.trim().to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn strip_jsonc_comments_and_trailing_commas(bytes: &[u8]) -> Result<Vec<u8>, IntelError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| IntelError::IndexError("tsconfig is not valid UTF-8".into()))?;
+    let sb = text.as_bytes();
+    let mut no_comments = Vec::with_capacity(sb.len());
+    let mut in_str = false;
+    let mut i = 0usize;
+
+    while i < sb.len() {
+        let b = sb[i];
+        if in_str {
+            no_comments.push(b);
+            if b == b'\\' && i + 1 < sb.len() {
+                no_comments.push(sb[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            no_comments.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && sb.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < sb.len() && sb[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && sb.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < sb.len() {
+                if sb[i] == b'*' && sb[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(IntelError::IndexError(
+                    "unclosed block comment in tsconfig.json".into(),
+                ));
+            }
+            continue;
+        }
+        no_comments.push(b);
+        i += 1;
+    }
+
+    // Remove trailing commas immediately before `}` or `]` outside strings.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut in_str = false;
+    let mut j = 0usize;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_str {
+            out.push(b);
+            if b == b'\\' && j + 1 < no_comments.len() {
+                out.push(no_comments[j + 1]);
+                j += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if matches!(no_comments.get(k), Some(b'}' | b']')) {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(b);
+        j += 1;
+    }
+    Ok(out)
 }
 
 fn compute_index_digest(
@@ -1454,6 +1799,7 @@ fn decode_gap(v: &JcsValue) -> Result<DynamicConstructGap, IntelError> {
 
 fn encode_ai(a: &AiPrimitiveSite) -> Result<JcsValue, IntelError> {
     let mut m = BTreeMap::new();
+    m.insert("col".into(), jcs_int(a.col)?);
     m.insert("expr".into(), JcsValue::String(a.expr.clone()));
     m.insert("kind".into(), JcsValue::String(a.kind.as_str().into()));
     m.insert("line".into(), jcs_int(a.line)?);
@@ -1473,6 +1819,7 @@ fn decode_ai(v: &JcsValue) -> Result<AiPrimitiveSite, IntelError> {
         scope_symbol: get_str(m, "scope_symbol")?.to_owned(),
         expr: get_str(m, "expr")?.to_owned(),
         line: get_usize(m, "line")?,
+        col: get_usize(m, "col")?,
     })
 }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bollard::Docker;
-use bollard::models::{ContainerCreateBody, HostConfig};
+use bollard::models::{ContainerCreateBody, HostConfig, ResourcesUlimits};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, KillContainerOptionsBuilder, ListContainersOptionsBuilder,
     LogsOptionsBuilder, RemoveContainerOptionsBuilder, WaitContainerOptionsBuilder,
@@ -124,22 +124,51 @@ pub struct BollardContainerEngine {
 }
 
 impl BollardContainerEngine {
-    /// Connects to the local Docker daemon socket using default local settings.
+    /// Connects to the local Docker daemon strictly via a Unix domain socket on Unix,
+    /// rejecting non-local `DOCKER_HOST` TCP/HTTP/TLS/SSH URLs.
     pub fn connect_local() -> Result<Self, SandboxError> {
-        let docker = Docker::connect_with_local_defaults().map_err(|e| {
-            SandboxError::DaemonError(format!("connect docker local defaults: {e}"))
-        })?;
-        let runtime = RuntimeBuilder::new_current_thread()
-            .enable_time()
-            .enable_io()
-            .build()
-            .map_err(|e| SandboxError::DaemonError(format!("create tokio runtime: {e}")))?;
-        Ok(Self { docker, runtime })
+        #[cfg(unix)]
+        {
+            let socket_path = match std::env::var("DOCKER_HOST") {
+                Ok(raw) if !raw.trim().is_empty() => {
+                    let Some(path) = raw.strip_prefix("unix://") else {
+                        return Err(SandboxError::DaemonError(format!(
+                            "non-local DOCKER_HOST '{raw}' rejected; only unix:// local socket allowed"
+                        )));
+                    };
+                    if path.is_empty() || !path.starts_with('/') {
+                        return Err(SandboxError::DaemonError(format!(
+                            "invalid unix DOCKER_HOST socket path '{raw}'"
+                        )));
+                    }
+                    path.to_owned()
+                }
+                _ => "/var/run/docker.sock".to_owned(),
+            };
+            Self::connect_unix(&socket_path)
+        }
+        #[cfg(not(unix))]
+        {
+            let docker = Docker::connect_with_local_defaults().map_err(|e| {
+                SandboxError::DaemonError(format!("connect docker local defaults: {e}"))
+            })?;
+            let runtime = RuntimeBuilder::new_current_thread()
+                .enable_time()
+                .enable_io()
+                .build()
+                .map_err(|e| SandboxError::DaemonError(format!("create tokio runtime: {e}")))?;
+            Ok(Self { docker, runtime })
+        }
     }
 
     /// Connects explicitly to a Unix domain socket path (no TCP/TLS remote daemon).
     #[cfg(unix)]
     pub fn connect_unix(socket_path: &str) -> Result<Self, SandboxError> {
+        if socket_path.is_empty() || !socket_path.starts_with('/') || socket_path.contains("://") {
+            return Err(SandboxError::DaemonError(format!(
+                "invalid local unix socket path '{socket_path}'"
+            )));
+        }
         let docker = Docker::connect_with_unix(socket_path, 30, bollard::API_DEFAULT_VERSION)
             .map_err(|e| SandboxError::DaemonError(format!("connect docker unix socket: {e}")))?;
         let runtime = RuntimeBuilder::new_current_thread()
@@ -158,7 +187,7 @@ impl BollardContainerEngine {
         let mut tmpfs = HashMap::new();
         tmpfs.insert("/work".to_owned(), spec.work_tmpfs_options());
 
-        let binds = vec![format!("{}:/repo-ro:ro", spec.repo_ro_host_path)];
+        let binds = vec![format!("{}:/repo-ro:ro,rprivate", spec.repo_ro_host_path)];
         let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let labels: HashMap<String, String> = spec
             .labels
@@ -167,6 +196,20 @@ impl BollardContainerEngine {
             .collect();
         let memory = i64::try_from(spec.quotas.memory_bytes)
             .map_err(|_| SandboxError::InvalidContainerSpec("memory_bytes overflow".into()))?;
+        let fsize = i64::try_from(spec.quotas.work_tmpfs_bytes)
+            .map_err(|_| SandboxError::InvalidContainerSpec("work_tmpfs_bytes overflow".into()))?;
+        let ulimits = vec![
+            ResourcesUlimits {
+                name: Some("nofile".to_owned()),
+                soft: Some(256),
+                hard: Some(256),
+            },
+            ResourcesUlimits {
+                name: Some("fsize".to_owned()),
+                soft: Some(fsize),
+                hard: Some(fsize),
+            },
+        ];
 
         let host_config = HostConfig {
             network_mode: Some("none".to_owned()),
@@ -180,7 +223,9 @@ impl BollardContainerEngine {
             cpu_period: Some(spec.quotas.cpu_period_us),
             memory: Some(memory),
             memory_swap: Some(memory),
+            oom_kill_disable: Some(false),
             pids_limit: Some(spec.quotas.pids_limit),
+            ulimits: Some(ulimits),
             ipc_mode: Some("private".to_owned()),
             auto_remove: Some(false),
             ..Default::default()
@@ -286,28 +331,43 @@ impl ContainerEngine for BollardContainerEngine {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut output_truncated = false;
-            while let Some(chunk) = log_stream.next().await {
-                match chunk {
-                    Ok(bollard::container::LogOutput::StdOut { message }) => {
-                        append_bounded(
-                            &mut stdout,
-                            &message,
-                            max_output_bytes,
-                            &mut output_truncated,
-                        );
+            let log_read = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+                while let Some(chunk) = log_stream.next().await {
+                    match chunk {
+                        Ok(bollard::container::LogOutput::StdOut { message }) => {
+                            append_bounded(
+                                &mut stdout,
+                                &message,
+                                max_output_bytes,
+                                &mut output_truncated,
+                            );
+                        }
+                        Ok(bollard::container::LogOutput::StdErr { message }) => {
+                            append_bounded(
+                                &mut stderr,
+                                &message,
+                                max_output_bytes,
+                                &mut output_truncated,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return Err(SandboxError::DaemonError(format!(
+                                "read logs failed: {e}"
+                            )));
+                        }
                     }
-                    Ok(bollard::container::LogOutput::StdErr { message }) => {
-                        append_bounded(
-                            &mut stderr,
-                            &message,
-                            max_output_bytes,
-                            &mut output_truncated,
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        return Err(SandboxError::DaemonError(format!("read logs failed: {e}")));
-                    }
+                }
+                Ok(())
+            })
+            .await;
+            match log_read {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(SandboxError::Timeout(
+                        "container log stream exceeded timeout_ms".into(),
+                    ));
                 }
             }
 
@@ -343,20 +403,27 @@ impl ContainerEngine for BollardContainerEngine {
                 .map_err(|e| SandboxError::DaemonError(format!("inspect canary failed: {e}")))
         })?;
         let hc = inspect.host_config.unwrap_or_default();
-        let readonly_rootfs_enforced = hc.readonly_rootfs.unwrap_or(false);
-        let cap_drop_all_enforced = hc
+        let hc_readonly_rootfs = hc.readonly_rootfs.unwrap_or(false);
+        let hc_cap_drop_all = hc
             .cap_drop
             .as_deref()
             .is_some_and(|caps| caps.iter().any(|c| c == "ALL"));
-        let no_new_privs_enforced = hc
+        let hc_no_new_privs = hc
             .security_opt
             .as_deref()
             .is_some_and(|opts| opts.iter().any(|o| o.contains("no-new-privileges")));
-        let memory_limit_enforced = hc.memory.is_some_and(|m| m > 0);
-        let pids_limit_enforced = hc.pids_limit.is_some_and(|p| p > 0);
+        let hc_memory_limit = hc.memory.is_some_and(|m| m > 0);
+        let hc_pids_limit = hc.pids_limit.is_some_and(|p| p > 0);
         let network_none = hc.network_mode.as_deref() == Some("none");
 
         let exec = self.wait_and_collect(id, timeout_ms, 64 * 1024)?;
+        if exec.timed_out || exec.exit_code != Some(0) {
+            return Err(SandboxError::IsolationCheckFailed(format!(
+                "canary probe did not exit cleanly (exit_code={:?}, timed_out={})",
+                exec.exit_code, exec.timed_out
+            )));
+        }
+
         let out = String::from_utf8_lossy(&exec.stdout);
         let mut uid = 0u32;
         let mut gid = 0u32;
@@ -364,6 +431,10 @@ impl ContainerEngine for BollardContainerEngine {
         let mut has_default_route = true;
         let mut egress_blocked = false;
         let mut dns_only = false;
+        let mut rt_cap_eff_zero = false;
+        let mut rt_no_new_privs = false;
+        let mut rt_mem_limited = false;
+        let mut rt_pids_limited = false;
 
         for line in out.lines() {
             if let Some(v) = line.strip_prefix("UID=") {
@@ -381,6 +452,14 @@ impl ContainerEngine for BollardContainerEngine {
                 let t = v.trim();
                 egress_blocked = t == "BLOCKED";
                 dns_only = t == "DNS_ONLY";
+            } else if let Some(v) = line.strip_prefix("CAP_EFF=") {
+                rt_cap_eff_zero = u64::from_str_radix(v.trim(), 16).is_ok_and(|mask| mask == 0);
+            } else if let Some(v) = line.strip_prefix("NO_NEW_PRIVS=") {
+                rt_no_new_privs = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("CGROUP_MEM_LIMIT=") {
+                rt_mem_limited = v.trim().parse::<u64>().is_ok_and(|n| n > 0);
+            } else if let Some(v) = line.strip_prefix("CGROUP_PIDS_LIMIT=") {
+                rt_pids_limited = v.trim().parse::<u64>().is_ok_and(|n| n > 0);
             }
         }
 
@@ -396,11 +475,11 @@ impl ContainerEngine for BollardContainerEngine {
             has_default_route,
             egress_blocked,
             dns_failure_only: dns_only,
-            readonly_rootfs_enforced,
-            cap_drop_all_enforced,
-            no_new_privs_enforced,
-            memory_limit_enforced,
-            pids_limit_enforced,
+            readonly_rootfs_enforced: hc_readonly_rootfs,
+            cap_drop_all_enforced: hc_cap_drop_all && rt_cap_eff_zero,
+            no_new_privs_enforced: hc_no_new_privs && rt_no_new_privs,
+            memory_limit_enforced: hc_memory_limit && rt_mem_limited,
+            pids_limit_enforced: hc_pids_limit && rt_pids_limited,
         })
     }
 

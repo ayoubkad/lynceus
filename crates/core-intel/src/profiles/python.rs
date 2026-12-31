@@ -36,9 +36,28 @@ pub fn extract_python(logical_path: &str, source: &[u8]) -> Result<SyntaxSummary
         control_flow: Vec::new(),
         dynamic_gaps: Vec::new(),
         ai_primitives: Vec::new(),
+        callback_arg_refs: Vec::new(),
     };
 
     ctx.walk_block(root, &module_name, false, &mut Vec::new());
+
+    // Emit callback_reference gaps when a locally defined function/method is passed as a value.
+    let callable_names: BTreeSet<String> = ctx
+        .symbols
+        .iter()
+        .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+        .map(|s| s.name.clone())
+        .collect();
+    for (ident, line) in ctx.callback_arg_refs {
+        if callable_names.contains(&ident) {
+            ctx.dynamic_gaps.push(DynamicConstructGap {
+                site_id: format!("{}:{line}:callback_reference:{ident}", ctx.logical_path),
+                kind: "callback_reference".into(),
+                line,
+                detail: format!("function value '{ident}' passed as indirect callback/reference"),
+            });
+        }
+    }
 
     Ok(SyntaxSummary {
         language: Language::Python,
@@ -64,6 +83,7 @@ struct PyCtx<'a> {
     control_flow: Vec<ParsedControlFlow>,
     dynamic_gaps: Vec<DynamicConstructGap>,
     ai_primitives: Vec<AiPrimitiveSite>,
+    callback_arg_refs: Vec<(String, usize)>,
 }
 
 impl<'a> PyCtx<'a> {
@@ -401,6 +421,7 @@ impl<'a> PyCtx<'a> {
                         scope_symbol: scope.to_owned(),
                         expr: bounded_expr(node_text(node, self.source)),
                         line: node.start_position().row + 1,
+                        col: node.start_position().column + 1,
                     });
                 }
             }
@@ -421,9 +442,15 @@ impl<'a> PyCtx<'a> {
         let line = node.start_position().row + 1;
 
         let dynamic_reason = match lower.as_str() {
-            "eval" => Some(("eval", "dynamic eval() invocation")),
-            "exec" => Some(("exec", "dynamic exec() invocation")),
-            "__import__" => Some(("dynamic_import", "dynamic __import__() invocation")),
+            "eval" | "builtins.eval" | "__builtins__.eval" => {
+                Some(("eval", "dynamic eval() invocation"))
+            }
+            "exec" | "builtins.exec" | "__builtins__.exec" => {
+                Some(("exec", "dynamic exec() invocation"))
+            }
+            "__import__" | "builtins.__import__" | "__builtins__.__import__" => {
+                Some(("dynamic_import", "dynamic __import__() invocation"))
+            }
             "getattr" | "setattr" | "delattr" => {
                 Some(("dynamic_attr", "dynamic attribute reflection"))
             }
@@ -463,6 +490,7 @@ impl<'a> PyCtx<'a> {
                 scope_symbol: scope.to_owned(),
                 expr: callee_expr.clone(),
                 line,
+                col: node.start_position().column + 1,
             });
         }
         if matches_any(&lower, &["argparse", "click."]) && scope.contains('.') {
@@ -491,10 +519,24 @@ impl<'a> PyCtx<'a> {
             reason: dynamic_reason.map(|(_, d)| d.to_owned()),
         });
 
-        // Recurse into arguments so nested calls & AI primitives are not missed.
+        // Recurse into arguments so nested calls, callbacks, & AI primitives are not missed.
         if let Some(args) = node.child_by_field_name("arguments") {
             let mut cursor = args.walk();
             for arg in args.named_children(&mut cursor) {
+                if arg.kind() == "identifier" {
+                    let ident = node_text(arg, self.source).trim();
+                    if !ident.is_empty() {
+                        self.callback_arg_refs.push((ident.to_owned(), line));
+                    }
+                } else if arg.kind() == "keyword_argument"
+                    && let Some(val) = arg.child_by_field_name("value")
+                    && val.kind() == "identifier"
+                {
+                    let ident = node_text(val, self.source).trim();
+                    if !ident.is_empty() {
+                        self.callback_arg_refs.push((ident.to_owned(), line));
+                    }
+                }
                 if let Some(cf_ref) = cf.as_deref_mut() {
                     self.walk_function_body(arg, scope, 0, &mut BTreeSet::new(), cf_ref);
                 } else {

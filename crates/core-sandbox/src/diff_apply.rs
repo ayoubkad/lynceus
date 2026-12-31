@@ -62,11 +62,12 @@ pub fn validate_and_apply_diff(
     }
 
     let mut patched_files = base_files.clone();
+    let base_tree_digest = compute_tree_digest(base_files)?;
     let mut modified_paths = Vec::new();
 
     for fp in file_patches {
         validate_rel_path(&fp.path)?;
-        if fp.path.split('/').any(|s| s == ".git") {
+        if fp.path.split('/').any(|s| s.eq_ignore_ascii_case(".git")) {
             return Err(SandboxError::PatchRejected(
                 "patch diff must not touch .git/".into(),
             ));
@@ -94,6 +95,11 @@ pub fn validate_and_apply_diff(
     modified_paths.sort();
     let diff_digest = sha256_digest(&diff.unified_diff);
     let applied_tree_digest = compute_tree_digest(&patched_files)?;
+    if applied_tree_digest == base_tree_digest {
+        return Err(SandboxError::PatchRejected(
+            "no-op patch diff leaves tree unchanged".into(),
+        ));
+    }
 
     Ok(AppliedPatchCopy {
         diff_digest,
@@ -163,19 +169,49 @@ fn parse_unified_diff(text: &str) -> Result<Vec<FilePatch>, SandboxError> {
             i += 2;
             let mut hunks = Vec::new();
             while i < lines.len() && lines[i].starts_with("@@ ") {
-                let (old_start, old_count) = parse_hunk_header(lines[i])?;
+                let (old_start, old_count, new_count) = parse_hunk_header(lines[i])?;
                 i += 1;
+                let mut old_remaining = old_count;
+                let mut new_remaining = new_count;
                 let mut hunk_lines = Vec::new();
-                while i < lines.len()
-                    && !lines[i].starts_with("@@ ")
-                    && !lines[i].starts_with("--- ")
-                {
-                    let hl = lines[i];
+                while old_remaining > 0 || new_remaining > 0 {
+                    let Some(&hl) = lines.get(i) else {
+                        return Err(SandboxError::PatchRejected(
+                            "truncated hunk: fewer lines than declared in header".into(),
+                        ));
+                    };
                     let Some(prefix) = hl.chars().next() else {
                         return Err(SandboxError::PatchRejected("empty line inside hunk".into()));
                     };
                     match prefix {
-                        ' ' | '+' | '-' => hunk_lines.push((prefix, hl[1..].to_owned())),
+                        ' ' => {
+                            if old_remaining == 0 || new_remaining == 0 {
+                                return Err(SandboxError::PatchRejected(
+                                    "hunk context line exceeds declared count".into(),
+                                ));
+                            }
+                            old_remaining -= 1;
+                            new_remaining -= 1;
+                            hunk_lines.push((prefix, hl[1..].to_owned()));
+                        }
+                        '-' => {
+                            if old_remaining == 0 {
+                                return Err(SandboxError::PatchRejected(
+                                    "hunk deletion line exceeds declared old count".into(),
+                                ));
+                            }
+                            old_remaining -= 1;
+                            hunk_lines.push((prefix, hl[1..].to_owned()));
+                        }
+                        '+' => {
+                            if new_remaining == 0 {
+                                return Err(SandboxError::PatchRejected(
+                                    "hunk addition line exceeds declared new count".into(),
+                                ));
+                            }
+                            new_remaining -= 1;
+                            hunk_lines.push((prefix, hl[1..].to_owned()));
+                        }
                         '\\' => {} // "\ No newline at end of file"
                         _ => {
                             return Err(SandboxError::PatchRejected(format!(
@@ -183,6 +219,10 @@ fn parse_unified_diff(text: &str) -> Result<Vec<FilePatch>, SandboxError> {
                             )));
                         }
                     }
+                    i += 1;
+                }
+                // Consume trailing "\ No newline at end of file" immediately following hunk end.
+                while lines.get(i).is_some_and(|l| l.starts_with('\\')) {
                     i += 1;
                 }
                 hunks.push(Hunk {
@@ -215,32 +255,43 @@ fn strip_diff_prefix(raw: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-fn parse_hunk_header(header: &str) -> Result<(usize, usize), SandboxError> {
+fn parse_hunk_header(header: &str) -> Result<(usize, usize, usize), SandboxError> {
     let body = header
         .strip_prefix("@@ ")
         .and_then(|s| s.split(" @@").next())
         .ok_or_else(|| SandboxError::PatchRejected(format!("malformed hunk header '{header}'")))?;
-    let old_part = body
-        .split_whitespace()
+    let mut parts = body.split_whitespace();
+    let old_part = parts
         .next()
         .and_then(|s| s.strip_prefix('-'))
         .ok_or_else(|| SandboxError::PatchRejected(format!("malformed old range in '{header}'")))?;
+    let new_part = parts
+        .next()
+        .and_then(|s| s.strip_prefix('+'))
+        .ok_or_else(|| SandboxError::PatchRejected(format!("malformed new range in '{header}'")))?;
     let (start_s, count_s) = match old_part.split_once(',') {
         Some((s, c)) => (s, c),
         None => (old_part, "1"),
     };
+    let (_, new_count_s) = match new_part.split_once(',') {
+        Some((s, c)) => (s, c),
+        None => (new_part, "1"),
+    };
     let start: usize = start_s
         .parse()
         .map_err(|_| SandboxError::PatchRejected("invalid hunk start line".into()))?;
-    let count: usize = count_s
+    let old_count: usize = count_s
         .parse()
-        .map_err(|_| SandboxError::PatchRejected("invalid hunk line count".into()))?;
+        .map_err(|_| SandboxError::PatchRejected("invalid hunk old line count".into()))?;
+    let new_count: usize = new_count_s
+        .parse()
+        .map_err(|_| SandboxError::PatchRejected("invalid hunk new line count".into()))?;
     if start == 0 {
         return Err(SandboxError::PatchRejected(
             "hunk start must be >= 1".into(),
         ));
     }
-    Ok((start, count))
+    Ok((start, old_count, new_count))
 }
 
 fn apply_hunks(original: &str, hunks: &[Hunk], path: &str) -> Result<String, SandboxError> {

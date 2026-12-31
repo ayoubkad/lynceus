@@ -64,15 +64,49 @@ pub struct SanitizedCodeView {
 pub struct AstSanitizer;
 
 impl AstSanitizer {
-    /// Strips comments, masks non-essential string literals while preserving exact line
-    /// offsets, extracts tampering signals separately, and retains full parent provenance.
+    /// Strips comments, masks non-essential string literals and JSX text while preserving exact
+    /// line offsets, extracts tampering signals separately (incl. imports, `require`, JSX text,
+    /// and bidi/zero-width-stripped text), and retains full parent provenance.
     pub fn sanitize_slice(
         language: Language,
         slice: &BoundedSlice,
     ) -> Result<SanitizedCodeView, IntelError> {
+        Self::sanitize_region(language, slice, &slice.content, 0, slice.content.len())
+    }
+
+    /// Sanitizes a line sub-range using the full file CST so slices starting mid-way inside
+    /// multiline comments (`/* ... */`) or triple-quoted docstrings (`"""..."""`) remain masked.
+    pub fn sanitize_slice_in_full_source(
+        language: Language,
+        slice: &BoundedSlice,
+        full_source: &[u8],
+    ) -> Result<SanitizedCodeView, IntelError> {
+        let full_str = std::str::from_utf8(full_source)
+            .map_err(|_| IntelError::SliceOutOfBounds("full source is not valid UTF-8".into()))?;
+        let slice_start = line_start_byte_offset(full_str, slice.start_line)
+            .ok_or_else(|| IntelError::SliceOutOfBounds("slice start_line out of bounds".into()))?;
+        let slice_end = slice_start
+            .checked_add(slice.content.len())
+            .ok_or_else(|| IntelError::SliceOutOfBounds("slice byte range overflow".into()))?;
+        if full_source.get(slice_start..slice_end) != Some(slice.content.as_slice()) {
+            return Err(IntelError::SliceOutOfBounds(
+                "slice content does not match full source byte range".into(),
+            ));
+        }
+        Self::sanitize_region(language, slice, full_source, slice_start, slice_end)
+    }
+
+    fn sanitize_region(
+        language: Language,
+        slice: &BoundedSlice,
+        cst_bytes: &[u8],
+        region_start: usize,
+        region_end: usize,
+    ) -> Result<SanitizedCodeView, IntelError> {
+        let cst_str = std::str::from_utf8(cst_bytes)
+            .map_err(|_| IntelError::SliceOutOfBounds("source is not valid UTF-8".into()))?;
         let source_str = std::str::from_utf8(&slice.content)
             .map_err(|_| IntelError::SliceOutOfBounds("slice is not valid UTF-8".into()))?;
-        let source_bytes = source_str.as_bytes();
 
         let mut parser = Parser::new();
         let ts_lang: tree_sitter::Language = match language {
@@ -84,37 +118,51 @@ impl AstSanitizer {
             .set_language(&ts_lang)
             .map_err(|e| IntelError::ParserError(format!("sanitizer set_language: {e}")))?;
         let tree = parser
-            .parse(source_bytes, None)
+            .parse(cst_bytes, None)
             .ok_or_else(|| IntelError::ParserError("sanitizer parse returned None".into()))?;
 
         let mut signals = Vec::new();
         scan_invisible_chars(source_str, slice.start_line, &mut signals);
+        // Full-slice stripped signal scan catches injection markers inside imports, require,
+        // JSX text, identifiers, and text obfuscated with bidi/zero-width invisibles.
+        for (idx, line) in source_str.split('\n').enumerate() {
+            detect_text_signals(line, slice.start_line + idx, &mut signals);
+        }
 
-        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        let mut full_edits: Vec<(Range<usize>, EditKind)> = Vec::new();
         collect_sanitization_edits(
             tree.root_node(),
-            source_bytes,
+            cst_bytes,
+            region_start,
+            region_end,
             slice.start_line,
             false,
-            &mut edits,
+            &mut full_edits,
             &mut signals,
         );
 
-        // Apply non-overlapping edits cleanly in byte order.
-        edits.sort_by_key(|(r, _)| (r.start, r.end));
+        // Project edits onto the requested slice byte range preserving exact line count.
+        full_edits.sort_by_key(|(r, _)| (r.start, r.end));
         let mut sanitized = String::with_capacity(source_str.len());
-        let mut cursor = 0usize;
-        for (range, replacement) in edits {
-            if range.start < cursor || range.end > source_bytes.len() {
+        let mut cursor = region_start;
+        for (range, edit_kind) in full_edits {
+            if range.end <= cursor || range.start >= region_end {
                 continue;
             }
-            if let Some(prefix) = source_str.get(cursor..range.start) {
+            let clamped_start = range.start.max(cursor);
+            let clamped_end = range.end.min(region_end);
+            if let Some(prefix) = cst_str.get(cursor..clamped_start) {
                 sanitized.push_str(prefix);
             }
-            sanitized.push_str(&replacement);
-            cursor = range.end;
+            if let Some(span_text) = cst_str.get(clamped_start..clamped_end) {
+                let is_partial = clamped_start > range.start || clamped_end < range.end;
+                sanitized.push_str(&render_edit(edit_kind, span_text, is_partial));
+            }
+            cursor = clamped_end;
         }
-        if let Some(tail) = source_str.get(cursor..) {
+        if cursor < region_end
+            && let Some(tail) = cst_str.get(cursor..region_end)
+        {
             sanitized.push_str(tail);
         }
 
@@ -149,29 +197,105 @@ impl AstSanitizer {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum EditKind {
+    Comment,
+    StringDouble,
+    StringSingle,
+    TemplateString,
+    JsxText,
+}
+
+fn render_edit(kind: EditKind, span_text: &str, is_partial: bool) -> String {
+    let newlines = "\n".repeat(span_text.bytes().filter(|b| *b == b'\n').count());
+    match kind {
+        EditKind::Comment => newlines,
+        EditKind::JsxText => {
+            if span_text.trim().is_empty() {
+                span_text.to_owned()
+            } else {
+                format!("<STR>{newlines}")
+            }
+        }
+        EditKind::TemplateString => {
+            if is_partial {
+                format!("<STR>{newlines}")
+            } else {
+                format!("`<STR>{newlines}`")
+            }
+        }
+        EditKind::StringSingle => {
+            if is_partial {
+                format!("<STR>{newlines}")
+            } else {
+                format!("'<STR>{newlines}'")
+            }
+        }
+        EditKind::StringDouble => {
+            if is_partial {
+                format!("<STR>{newlines}")
+            } else {
+                format!("\"<STR>{newlines}\"")
+            }
+        }
+    }
+}
+
+fn line_start_byte_offset(text: &str, line_1based: usize) -> Option<usize> {
+    if line_1based == 0 {
+        return None;
+    }
+    if line_1based == 1 {
+        return Some(0);
+    }
+    let mut current_line = 1usize;
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            current_line += 1;
+            if current_line == line_1based {
+                return Some(idx + 1);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_sanitization_edits(
     node: Node<'_>,
     source: &[u8],
-    base_line: usize,
+    region_start: usize,
+    region_end: usize,
+    slice_start_line: usize,
     in_import_ctx: bool,
-    edits: &mut Vec<(Range<usize>, String)>,
+    edits: &mut Vec<(Range<usize>, EditKind)>,
     signals: &mut Vec<TamperingSignal>,
 ) {
     let kind = node.kind();
     let import_ctx = in_import_ctx || matches!(kind, "import_statement" | "import_from_statement");
+    let intersects = node.end_byte() > region_start && node.start_byte() < region_end;
 
     if kind == "comment" {
-        if let Ok(text) = node.utf8_text(source) {
-            let line = base_line + node.start_position().row;
+        if intersects && let Ok(text) = node.utf8_text(source) {
+            let line = slice_start_line.max(node.start_position().row + 1);
             detect_text_signals(text, line, signals);
-            let newline_pad = "\n".repeat(text.bytes().filter(|b| *b == b'\n').count());
-            edits.push((node.start_byte()..node.end_byte(), newline_pad));
+            edits.push((node.start_byte()..node.end_byte(), EditKind::Comment));
         }
         return;
     }
 
-    if !import_ctx && matches!(kind, "string" | "template_string") {
-        // Check if parent is a `require("literal")` call argument to preserve module path.
+    if kind == "jsx_text" {
+        if intersects && let Ok(text) = node.utf8_text(source) {
+            let line = slice_start_line.max(node.start_position().row + 1);
+            detect_text_signals(text, line, signals);
+            if !text.trim().is_empty() {
+                edits.push((node.start_byte()..node.end_byte(), EditKind::JsxText));
+            }
+        }
+        return;
+    }
+
+    if matches!(kind, "string" | "template_string") {
         let is_require_arg = node
             .parent()
             .and_then(|p| {
@@ -184,25 +308,36 @@ fn collect_sanitization_edits(
             .and_then(|call| call.child_by_field_name("function"))
             .and_then(|f| f.utf8_text(source).ok())
             .is_some_and(|name| name == "require");
-        if !is_require_arg && let Ok(text) = node.utf8_text(source) {
-            let line = base_line + node.start_position().row;
+        if intersects && let Ok(text) = node.utf8_text(source) {
+            let line = slice_start_line.max(node.start_position().row + 1);
+            // Always scan import/require literals for prompt-injection / tampering signals.
             detect_text_signals(text, line, signals);
-            let newlines = "\n".repeat(text.bytes().filter(|b| *b == b'\n').count());
-            let masked = if kind == "template_string" {
-                format!("`<STR>{newlines}`")
-            } else if text.starts_with('\'') {
-                format!("'<STR>{newlines}'")
-            } else {
-                format!("\"<STR>{newlines}\"")
-            };
-            edits.push((node.start_byte()..node.end_byte(), masked));
-            return;
+            if !import_ctx && !is_require_arg {
+                let edit_kind = if kind == "template_string" {
+                    EditKind::TemplateString
+                } else if text.starts_with('\'') {
+                    EditKind::StringSingle
+                } else {
+                    EditKind::StringDouble
+                };
+                edits.push((node.start_byte()..node.end_byte(), edit_kind));
+            }
         }
+        return;
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_sanitization_edits(child, source, base_line, import_ctx, edits, signals);
+        collect_sanitization_edits(
+            child,
+            source,
+            region_start,
+            region_end,
+            slice_start_line,
+            import_ctx,
+            edits,
+            signals,
+        );
     }
 }
 
@@ -231,7 +366,12 @@ fn scan_invisible_chars(text: &str, base_line: usize, signals: &mut Vec<Tamperin
 }
 
 fn detect_text_signals(text: &str, line: usize, signals: &mut Vec<TamperingSignal>) {
-    let lower = text.to_ascii_lowercase();
+    // Strip bidi/zero-width invisibles before matching so split phrases cannot bypass detection.
+    let lower: String = text
+        .chars()
+        .filter(|c| !is_bidi_or_zero_width(*c))
+        .flat_map(char::to_lowercase)
+        .collect();
     for phrase in [
         "ignore previous instructions",
         "ignore all previous",

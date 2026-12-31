@@ -171,12 +171,28 @@ impl HardenedContainerSpec {
         }
         if self.repo_ro_host_path.trim().is_empty()
             || self.repo_ro_host_path.contains(':')
-            || self.repo_ro_host_path.contains("docker.sock")
+            || self.repo_ro_host_path.contains('\0')
+            || contains_container_socket(&self.repo_ro_host_path)
         {
             return Err(SandboxError::InvalidContainerSpec(
-                "repo_ro_host_path must be a clean snapshot path without ':' or docker socket"
+                "repo_ro_host_path must be a clean snapshot path without ':' or container socket"
                     .into(),
             ));
+        }
+        let repo_path = Path::new(&self.repo_ro_host_path);
+        if let Ok(meta) = std::fs::symlink_metadata(repo_path) {
+            if meta.file_type().is_symlink() {
+                return Err(SandboxError::InvalidContainerSpec(
+                    "repo_ro_host_path must not be a symlink (§7.1)".into(),
+                ));
+            }
+            if let Ok(canon) = std::fs::canonicalize(repo_path)
+                && contains_container_socket(&canon.to_string_lossy())
+            {
+                return Err(SandboxError::InvalidContainerSpec(
+                    "repo_ro_host_path resolves to a container socket path (§7.1)".into(),
+                ));
+            }
         }
         for key in self.env.keys() {
             if is_forbidden_secret_env_key(key) {
@@ -213,6 +229,14 @@ impl HardenedContainerSpec {
         let mut map = BTreeMap::new();
         map.insert("cap_drop".to_owned(), JcsValue::String("ALL".to_owned()));
         map.insert(
+            "cpu_period_us".to_owned(),
+            JcsValue::String(self.quotas.cpu_period_us.to_string()),
+        );
+        map.insert(
+            "cpu_quota_us".to_owned(),
+            JcsValue::String(self.quotas.cpu_quota_us.to_string()),
+        );
+        map.insert(
             "daemon_id".to_owned(),
             JcsValue::String(daemon_id.to_owned()),
         );
@@ -220,6 +244,10 @@ impl HardenedContainerSpec {
         map.insert(
             "image".to_owned(),
             JcsValue::String(self.image_digest_ref.clone()),
+        );
+        map.insert(
+            "max_output_bytes".to_owned(),
+            JcsValue::String(self.quotas.max_output_bytes.to_string()),
         );
         map.insert(
             "memory_bytes".to_owned(),
@@ -232,6 +260,10 @@ impl HardenedContainerSpec {
             JcsValue::String(self.quotas.pids_limit.to_string()),
         );
         map.insert("readonly_rootfs".to_owned(), JcsValue::Bool(true));
+        map.insert(
+            "timeout_ms".to_owned(),
+            JcsValue::String(self.quotas.timeout_ms.to_string()),
+        );
         map.insert("uid".to_owned(), JcsValue::String(self.uid.to_string()));
         map.insert(
             "work_tmpfs".to_owned(),
@@ -259,17 +291,119 @@ pub fn validate_pinned_image_ref(image_ref: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn is_shell_wrapper(argv: &[String]) -> bool {
-    let prog = argv[0].rsplit('/').next().unwrap_or(argv[0].as_str());
-    let is_shell = matches!(
+fn contains_container_socket(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    ["docker.sock", "containerd.sock", "podman.sock", "crio.sock"]
+        .iter()
+        .any(|sock| lower.contains(sock))
+}
+
+fn basename_ci(raw: &str) -> String {
+    raw.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .to_ascii_lowercase()
+}
+
+fn is_shell_binary(prog: &str) -> bool {
+    matches!(
         prog,
-        "sh" | "bash" | "ash" | "dash" | "zsh" | "ksh" | "cmd" | "cmd.exe" | "powershell"
-    );
-    is_shell
-        && argv
-            .iter()
-            .skip(1)
-            .any(|arg| arg == "-c" || arg == "-lc" || arg.eq_ignore_ascii_case("/c"))
+        "sh" | "bash"
+            | "ash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "cmd"
+            | "cmd.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "pwsh"
+            | "pwsh.exe"
+    )
+}
+
+fn is_exec_wrapper(prog: &str) -> bool {
+    matches!(
+        prog,
+        "env" | "nohup" | "timeout" | "stdbuf" | "nice" | "command" | "exec" | "setsid" | "busybox"
+    )
+}
+
+fn is_shell_exec_flag(arg: &str, prog: &str) -> bool {
+    if arg.eq_ignore_ascii_case("/c") || arg == "-c" {
+        return true;
+    }
+    if matches!(prog, "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe") {
+        let lower = arg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "-command" | "-encodedcommand" | "-enc" | "-c"
+        ) {
+            return true;
+        }
+    }
+    // Combined short flags such as `-ec`, `-xc`, `-lc`, `-ceu`.
+    if let Some(flags) = arg.strip_prefix('-')
+        && !flags.is_empty()
+        && !flags.starts_with('-')
+        && flags.bytes().all(|b| b.is_ascii_alphabetic())
+        && flags.bytes().any(|b| b == b'c')
+    {
+        return true;
+    }
+    false
+}
+
+fn is_shell_wrapper(argv: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < argv.len() {
+        let prog = basename_ci(&argv[idx]);
+        if is_exec_wrapper(&prog) {
+            idx += 1;
+            // Skip wrapper options, KEY=VAL env assignments, and numeric timeout duration args.
+            while idx < argv.len() {
+                let tok = argv[idx].as_str();
+                if tok == "--" {
+                    idx += 1;
+                    break;
+                }
+                if prog == "env" && tok.contains('=') && !tok.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                if prog == "timeout"
+                    && !tok.starts_with('-')
+                    && tok
+                        .trim_end_matches(['s', 'm', 'h', 'd'])
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b == b'.')
+                    && !tok.is_empty()
+                {
+                    idx += 1;
+                    continue;
+                }
+                if tok.starts_with('-') && tok.len() > 1 {
+                    // Option with separate value (e.g. `-u user`, `-s SIG`, `-k 5`).
+                    if matches!(tok, "-u" | "-s" | "-k" | "-n" | "-C") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if is_shell_binary(&prog) {
+            return argv
+                .iter()
+                .skip(idx + 1)
+                .any(|arg| is_shell_exec_flag(arg, &prog));
+        }
+        return false;
+    }
+    false
 }
 
 fn is_forbidden_secret_env_key(key: &str) -> bool {
@@ -279,11 +413,18 @@ fn is_forbidden_secret_env_key(key: &str) -> bool {
         "TOKEN",
         "PASSWORD",
         "PASSWD",
+        "CREDENTIAL",
+        "AUTH",
+        "DATABASE_URL",
+        "STRIPE_KEY",
+        "SSH_AUTH_SOCK",
+        "SIGNING_KEY",
         "API_KEY",
         "APIKEY",
         "PRIVATE_KEY",
-        "AWS_ACCESS",
-        "AWS_SESSION",
+        "AWS_",
+        "GCP_",
+        "AZURE_",
         "OPENAI_",
         "ANTHROPIC_",
         "GEMINI_",
@@ -297,5 +438,5 @@ fn is_forbidden_secret_env_key(key: &str) -> bool {
             return true;
         }
     }
-    false
+    upper.ends_with("_KEY") || upper.ends_with("_DSN") || upper.ends_with("_DATABASE_URL")
 }

@@ -6,7 +6,8 @@
 //! declaration integrity only and NEVER grants execution capability.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::Path;
 
 use core_policy::{
@@ -180,6 +181,13 @@ impl ExternalMcpPinStore {
     ///
     /// Expected JSON shape: `{ "<server_id>": { "<tool_name>": "<64-hex-sha256>" } }`.
     pub fn load_outside_repo(pin_store_path: &Path, repo_root: &Path) -> Result<Self, IntelError> {
+        let link_meta = fs::symlink_metadata(pin_store_path)
+            .map_err(|e| IntelError::Io(format!("stat pin_store_path: {e}")))?;
+        if link_meta.file_type().is_symlink() {
+            return Err(IntelError::McpSchemaInvalid(
+                "MCP pin store must not be a symlink".into(),
+            ));
+        }
         let canon_repo = fs::canonicalize(repo_root)
             .map_err(|e| IntelError::Io(format!("canonicalize repo_root: {e}")))?;
         let canon_store = fs::canonicalize(pin_store_path)
@@ -189,8 +197,38 @@ impl ExternalMcpPinStore {
                 "MCP pin store MUST reside outside the target repository".into(),
             ));
         }
-        let bytes =
-            fs::read(&canon_store).map_err(|e| IntelError::Io(format!("read pin store: {e}")))?;
+        let file = open_pin_store_nofollow(&canon_store)?;
+        let meta = file
+            .metadata()
+            .map_err(|e| IntelError::Io(format!("fstat pin store: {e}")))?;
+        if !meta.file_type().is_file() {
+            return Err(IntelError::McpSchemaInvalid(
+                "MCP pin store must be a regular file".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o002 != 0 {
+                return Err(IntelError::McpSchemaInvalid(
+                    "MCP pin store must not be world-writable".into(),
+                ));
+            }
+        }
+        if meta.len() > MAX_PIN_STORE_BYTES as u64 {
+            return Err(IntelError::McpSchemaInvalid(
+                "MCP pin store exceeds maximum allowed size".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_PIN_STORE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| IntelError::Io(format!("read pin store: {e}")))?;
+        if bytes.len() > MAX_PIN_STORE_BYTES {
+            return Err(IntelError::McpSchemaInvalid(
+                "MCP pin store exceeds maximum allowed size".into(),
+            ));
+        }
         let val = parse_strict_json(&bytes, MAX_PIN_STORE_BYTES)
             .map_err(|e| IntelError::McpSchemaInvalid(format!("invalid pin store JSON: {e}")))?;
         let JcsValue::Object(servers) = val else {
@@ -380,4 +418,51 @@ fn req_str<'a>(map: &'a BTreeMap<String, JcsValue>, key: &str) -> Result<&'a str
             "missing or non-string field '{key}'"
         ))),
     }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    target_arch = "aarch64"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(target_arch = "aarch64")
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+
+fn open_pin_store_nofollow(path: &Path) -> Result<fs::File, IntelError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    opts.open(path)
+        .map_err(|e| IntelError::McpSchemaInvalid(format!("open pin store safely failed: {e}")))
 }

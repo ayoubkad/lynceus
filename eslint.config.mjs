@@ -120,6 +120,18 @@ export default [
           name: "Function",
           message: "Dynamic code execution is forbidden in packages/agent-runtime.",
         },
+        {
+          name: "WebAssembly",
+          message: "Dynamic WebAssembly execution is forbidden in packages/agent-runtime.",
+        },
+        {
+          name: "Deno",
+          message: "Runtime globals are forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "Bun",
+          message: "Runtime globals are forbidden in packages/agent-runtime (§3.1).",
+        },
       ],
       "no-restricted-properties": [
         "error",
@@ -132,6 +144,55 @@ export default [
           object: "globalThis",
           property: "process",
           message: "Direct process/env access is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "globalThis",
+          property: "eval",
+          message: "Dynamic code execution is forbidden in packages/agent-runtime.",
+        },
+        {
+          object: "globalThis",
+          property: "Function",
+          message: "Dynamic code execution is forbidden in packages/agent-runtime.",
+        },
+      ],
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "ImportExpression",
+          message: "Dynamic import() is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector: "CallExpression[callee.name='require']",
+          message: "require() is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector: "Identifier[name='createRequire']",
+          message: "createRequire is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "MemberExpression[computed=true][object.name=/^(globalThis|global|self|window)$/]",
+          message:
+            "Computed member access on global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "VariableDeclarator[init.name=/^(globalThis|global|self|window)$/]",
+          message:
+            "Aliasing global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "AssignmentExpression[right.name=/^(globalThis|global|self|window)$/]",
+          message:
+            "Aliasing global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "Property[value.name=/^(globalThis|global|self|window)$/]",
+          message:
+            "Aliasing global objects is forbidden in packages/agent-runtime (§3.1).",
         },
       ],
     },

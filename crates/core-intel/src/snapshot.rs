@@ -215,6 +215,12 @@ impl RepoSession {
         }
         fs::create_dir_all(&snapshot_dir)
             .map_err(|e| IntelError::Io(format!("create snapshot dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&snapshot_dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| IntelError::Io(format!("chmod snapshot dir 0700: {e}")))?;
+        }
 
         let result = materialize_tree(
             &canonical_repo,
@@ -671,6 +677,7 @@ fn read_git_tree_entries(
         )));
     }
     let mut entries = Vec::new();
+    let mut seen_lower: BTreeMap<String, String> = BTreeMap::new();
     for record in out.stdout.split(|b| *b == 0) {
         if record.is_empty() {
             continue;
@@ -699,6 +706,17 @@ fn read_git_tree_entries(
             ));
         }
         let path = validate_relative_path(raw_path)?;
+        if has_git_control_segment(&path) {
+            return Err(IntelError::SnapshotRejected(format!(
+                "refusing .git path in snapshot: {path}"
+            )));
+        }
+        let lower = path.to_ascii_lowercase();
+        if let Some(prev) = seen_lower.insert(lower, path.clone()) {
+            return Err(IntelError::SnapshotRejected(format!(
+                "case-colliding paths in git tree: '{prev}' and '{path}'"
+            )));
+        }
         entries.push(RawTreeEntry {
             mode: mode.to_owned(),
             obj_type: obj_type.to_owned(),
@@ -962,11 +980,18 @@ fn validate_relative_path(raw: &str) -> Result<String, IntelError> {
 }
 
 fn has_git_control_segment(path: &str) -> bool {
-    path.split('/').any(|seg| seg == ".git")
+    path.split('/').any(|seg| seg.eq_ignore_ascii_case(".git"))
 }
 
 fn validate_symlink_stays_inside_root(link_path: &str, target: &str) -> Result<(), IntelError> {
-    if target.is_empty() || target.contains('\0') || target.starts_with('/') {
+    let bytes = target.as_bytes();
+    let has_win_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if target.is_empty()
+        || target.contains('\0')
+        || target.starts_with('/')
+        || target.contains('\\')
+        || has_win_drive
+    {
         return Err(IntelError::SnapshotRejected(format!(
             "symlink '{link_path}' escapes snapshot root via absolute or invalid target '{target}'"
         )));

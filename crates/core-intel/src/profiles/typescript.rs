@@ -44,10 +44,34 @@ pub fn extract_typescript(
         control_flow: Vec::new(),
         dynamic_gaps: Vec::new(),
         ai_primitives: Vec::new(),
+        callback_arg_refs: Vec::new(),
     };
 
     let mut assigned = BTreeSet::new();
     ctx.walk_block(root, &module_name, false, false, &mut assigned);
+
+    // Emit callback_reference gaps when a locally defined function/method/arrow is passed as a value.
+    let callable_names: BTreeSet<String> = ctx
+        .symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::ArrowFunction
+            )
+        })
+        .map(|s| s.name.clone())
+        .collect();
+    for (ident, line) in ctx.callback_arg_refs {
+        if callable_names.contains(&ident) {
+            ctx.dynamic_gaps.push(DynamicConstructGap {
+                site_id: format!("{}:{line}:callback_reference:{ident}", ctx.logical_path),
+                kind: "callback_reference".into(),
+                line,
+                detail: format!("function value '{ident}' passed as indirect callback/reference"),
+            });
+        }
+    }
 
     Ok(SyntaxSummary {
         language: if is_tsx {
@@ -77,6 +101,7 @@ struct TsCtx<'a> {
     control_flow: Vec<ParsedControlFlow>,
     dynamic_gaps: Vec<DynamicConstructGap>,
     ai_primitives: Vec<AiPrimitiveSite>,
+    callback_arg_refs: Vec<(String, usize)>,
 }
 
 impl<'a> TsCtx<'a> {
@@ -412,6 +437,7 @@ impl<'a> TsCtx<'a> {
                         scope_symbol: scope.to_owned(),
                         expr: bounded_expr(node_text(node, self.source)),
                         line: node.start_position().row + 1,
+                        col: node.start_position().column + 1,
                     });
                 }
             }
@@ -599,10 +625,26 @@ impl<'a> TsCtx<'a> {
             callback_scope_override = Some(qname);
         }
 
+        let is_fn_call_or_apply = func_node.kind() == "member_expression"
+            && func_node
+                .child_by_field_name("property")
+                .is_some_and(|prop| matches!(node_text(prop, self.source), "call" | "apply"));
         let dynamic_reason = if func_node.kind() == "import" {
             Some(("dynamic_import", "dynamic import(expr)"))
-        } else if lower == "eval" {
+        } else if matches!(
+            lower.as_str(),
+            "eval" | "globalthis.eval" | "window.eval" | "global.eval"
+        ) {
             Some(("eval", "dynamic eval() invocation"))
+        } else if matches!(
+            callee_expr.as_str(),
+            "Function" | "globalThis.Function" | "window.Function" | "global.Function"
+        ) {
+            Some(("new_function", "dynamic Function() code evaluation"))
+        } else if matches!(lower.as_str(), "reflect.apply" | "globalthis.reflect.apply") {
+            Some(("indirect_call", "dynamic Reflect.apply() invocation"))
+        } else if is_fn_call_or_apply {
+            Some(("indirect_call", "indirect Function.call/apply invocation"))
         } else if func_node.kind() == "subscript_expression" {
             Some(("computed_call", "bracket/computed property dispatch"))
         } else {
@@ -626,6 +668,7 @@ impl<'a> TsCtx<'a> {
                 scope_symbol: scope.to_owned(),
                 expr: callee_expr.clone(),
                 line,
+                col: node.start_position().column + 1,
             });
         }
 
@@ -652,10 +695,33 @@ impl<'a> TsCtx<'a> {
             reason: dynamic_reason.map(|(_, d)| d.to_owned()),
         });
 
+        // Recurse into callable sub-expressions so chained calls like `Function("...")()`
+        // or `(() => eval("..."))()` do not hide inner dynamic constructs.
+        if matches!(
+            func_node.kind(),
+            "call_expression"
+                | "parenthesized_expression"
+                | "new_expression"
+                | "arrow_function"
+                | "function_expression"
+        ) {
+            if let Some(cf_ref) = cf.as_deref_mut() {
+                self.walk_function_body(func_node, scope, 0, &mut BTreeSet::new(), cf_ref);
+            } else {
+                self.visit_node(func_node, scope, false, false, &mut BTreeSet::new());
+            }
+        }
+
         // Recurse into arguments so callbacks & route handlers get analyzed too.
         if let Some(args) = node.child_by_field_name("arguments") {
             let mut cursor = args.walk();
             for arg in args.named_children(&mut cursor) {
+                if arg.kind() == "identifier" {
+                    let ident = node_text(arg, self.source).trim();
+                    if !ident.is_empty() {
+                        self.callback_arg_refs.push((ident.to_owned(), line));
+                    }
+                }
                 if matches!(arg.kind(), "arrow_function" | "function_expression") {
                     let cb_scope = callback_scope_override.as_deref().unwrap_or(scope);
                     if let Some(body) = arg.child_by_field_name("body") {

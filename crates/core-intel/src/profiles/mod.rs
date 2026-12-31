@@ -382,6 +382,8 @@ pub struct AiPrimitiveSite {
     pub expr: String,
     /// 1-indexed source line number.
     pub line: usize,
+    /// 1-indexed source column number.
+    pub col: usize,
 }
 
 /// Complete syntax-level extraction summary cached per `(file_sha256, language, versions)` (§4.3).
@@ -424,6 +426,10 @@ pub struct InventorySummary {
     pub declared_dependencies: Vec<String>,
     /// CLI bin entry names declared in `package.json`.
     pub declared_cli_bins: Vec<String>,
+    /// Unparseable or unreadable manifest/tsconfig gaps requiring fail-closed coverage.
+    pub manifest_gaps: Vec<String>,
+    /// JavaScript files (`.js`/`.mjs`/`.cjs`/`.jsx`) present in snapshot but not indexed by P0 TS profile.
+    pub unindexed_js_files: Vec<String>,
     /// Canonical SHA-256 over configuration files influencing semantic resolution.
     pub config_digest: String,
     /// Canonical SHA-256 over dependency versions/summaries influencing resolution.
@@ -506,6 +512,7 @@ pub(crate) fn normalize_syntax_summary(summary: &mut SyntaxSummary) {
     summary.ai_primitives.sort_by(|a, b| {
         a.line
             .cmp(&b.line)
+            .then_with(|| a.col.cmp(&b.col))
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.scope_symbol.cmp(&b.scope_symbol))
             .then_with(|| a.expr.cmp(&b.expr))

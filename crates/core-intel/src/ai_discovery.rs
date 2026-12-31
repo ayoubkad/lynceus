@@ -49,7 +49,13 @@ impl AiNativeDiscovery {
             }
         }
         for list in prims_by_scope.values_mut() {
-            list.sort_by_key(|p| (p.line, p.kind));
+            list.sort_by(|a, b| {
+                a.line
+                    .cmp(&b.line)
+                    .then_with(|| a.col.cmp(&b.col))
+                    .then_with(|| a.kind.cmp(&b.kind))
+                    .then_with(|| a.expr.cmp(&b.expr))
+            });
         }
 
         let source_scopes: Vec<String> = prims_by_scope
@@ -73,78 +79,97 @@ impl AiNativeDiscovery {
                     collected.extend(ps.iter().cloned());
                 }
             }
-            collected.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.kind.cmp(&b.kind)));
+            collected.sort_by(|a, b| {
+                let pa = graph
+                    .symbols
+                    .get(&a.scope_symbol)
+                    .map(|s| s.logical_path.as_str())
+                    .unwrap_or("");
+                let pb = graph
+                    .symbols
+                    .get(&b.scope_symbol)
+                    .map(|s| s.logical_path.as_str())
+                    .unwrap_or("");
+                pa.cmp(pb)
+                    .then_with(|| a.line.cmp(&b.line))
+                    .then_with(|| a.col.cmp(&b.col))
+                    .then_with(|| a.kind.cmp(&b.kind))
+                    .then_with(|| a.scope_symbol.cmp(&b.scope_symbol))
+                    .then_with(|| a.expr.cmp(&b.expr))
+            });
 
             let has_llm = collected.iter().any(|p| p.kind == AiPrimitiveKind::LlmCall);
-            let has_sink = collected
-                .iter()
-                .any(|p| p.kind == AiPrimitiveKind::ToolSink);
             let has_retriever = collected
                 .iter()
                 .any(|p| p.kind == AiPrimitiveKind::Retriever);
-            if !has_llm || !has_sink {
+            if !has_llm {
                 continue;
             }
 
-            let Some(sink_site) = collected
+            // Collect ALL reachable TOOL_SINK sites (never stop at the first `.find()`).
+            let sink_sites: Vec<AiPrimitiveSite> = collected
                 .iter()
-                .find(|p| p.kind == AiPrimitiveKind::ToolSink)
+                .filter(|p| p.kind == AiPrimitiveKind::ToolSink)
                 .cloned()
-            else {
-                continue;
-            };
-            if !seen_flows.insert((src_scope.clone(), sink_site.scope_symbol.clone())) {
+                .collect();
+            if sink_sites.is_empty() {
                 continue;
             }
 
-            let target = match graph.symbols.get(&sink_site.scope_symbol) {
-                Some(gsym) => {
-                    let handle = session.resolve_logical_path(&gsym.logical_path)?;
-                    let sym_id = session.register_symbol(
-                        &handle,
-                        &gsym.symbol.qualified_name,
-                        gsym.symbol.start_line,
-                        gsym.symbol.end_line,
-                    )?;
-                    Some(ResolvedTarget {
-                        qualified_symbol: gsym.symbol.qualified_name.clone(),
-                        opaque_symbol_id: sym_id,
-                        logical_path: gsym.logical_path.clone(),
-                        start_line: gsym.symbol.start_line,
-                        end_line: gsym.symbol.end_line,
-                        tier: ResolutionTier::Tier1Metadata,
-                        evidence: format!(
-                            "ai flow sink '{}' reachable from source in '{src_scope}'",
-                            sink_site.expr
-                        ),
-                    })
+            for sink_site in sink_sites {
+                if !seen_flows.insert((src_scope.clone(), sink_site.scope_symbol.clone())) {
+                    continue;
                 }
-                None => None,
-            };
 
-            let resolution = if target.is_some() {
-                TargetResolution::Resolved
-            } else {
-                TargetResolution::Missing
-            };
-            let source_id = format!("ai-flow:{src_scope}->{}", sink_site.scope_symbol);
-            let candidate = make_candidate(
-                session,
-                SourceType::AiFlow,
-                &source_id,
-                resolution,
-                target,
-                format!(
-                    "static AI-native flow detected (retriever={has_retriever}, {} primitives)",
-                    collected.len()
-                ),
-            )?;
+                let target = match graph.symbols.get(&sink_site.scope_symbol) {
+                    Some(gsym) => {
+                        let handle = session.resolve_logical_path(&gsym.logical_path)?;
+                        let sym_id = session.register_symbol(
+                            &handle,
+                            &gsym.symbol.qualified_name,
+                            gsym.symbol.start_line,
+                            gsym.symbol.end_line,
+                        )?;
+                        Some(ResolvedTarget {
+                            qualified_symbol: gsym.symbol.qualified_name.clone(),
+                            opaque_symbol_id: sym_id,
+                            logical_path: gsym.logical_path.clone(),
+                            start_line: gsym.symbol.start_line,
+                            end_line: gsym.symbol.end_line,
+                            tier: ResolutionTier::Tier1Metadata,
+                            evidence: format!(
+                                "ai flow sink '{}' reachable from source in '{src_scope}'",
+                                sink_site.expr
+                            ),
+                        })
+                    }
+                    None => None,
+                };
 
-            records.push(AiFlowRecord {
-                candidate,
-                ordered_steps: collected,
-                has_retriever,
-            });
+                let resolution = if target.is_some() {
+                    TargetResolution::Resolved
+                } else {
+                    TargetResolution::Missing
+                };
+                let source_id = format!("ai-flow:{src_scope}->{}", sink_site.scope_symbol);
+                let candidate = make_candidate(
+                    session,
+                    SourceType::AiFlow,
+                    &source_id,
+                    resolution,
+                    target,
+                    format!(
+                        "static AI-native flow detected (retriever={has_retriever}, {} primitives)",
+                        collected.len()
+                    ),
+                )?;
+
+                records.push(AiFlowRecord {
+                    candidate,
+                    ordered_steps: collected.clone(),
+                    has_retriever,
+                });
+            }
         }
 
         records.sort_by(|a, b| a.candidate.source_id.cmp(&b.candidate.source_id));

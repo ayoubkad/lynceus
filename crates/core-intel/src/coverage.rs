@@ -124,7 +124,27 @@ pub fn build_coverage_report(
             justification_ref: None,
         });
     }
-    if !syntax_error_files.is_empty() {
+    for mgap in &input.index.inventory.manifest_gaps {
+        issues.push(CoverageIssue {
+            id: NonEmptyString::parse(mgap.clone())?,
+            site_or_module: NonEmptyString::parse(mgap.clone())?,
+            is_failure: true,
+            relevance: Relevance::Relevant,
+            justification_ref: None,
+        });
+    }
+    for js_path in &input.index.inventory.unindexed_js_files {
+        issues.push(CoverageIssue {
+            id: NonEmptyString::parse(format!("unindexed-js:{js_path}"))?,
+            site_or_module: NonEmptyString::parse(js_path.clone())?,
+            is_failure: true,
+            relevance: Relevance::Relevant,
+            justification_ref: None,
+        });
+    }
+    let has_manifest_or_js_gap = !input.index.inventory.manifest_gaps.is_empty()
+        || !input.index.inventory.unindexed_js_files.is_empty();
+    if !syntax_error_files.is_empty() || has_manifest_or_js_gap {
         for path in &syntax_error_files {
             issues.push(CoverageIssue {
                 id: NonEmptyString::parse(format!("syntax-error:{path}"))?,
@@ -141,7 +161,7 @@ pub fn build_coverage_report(
             relevance: Relevance::Relevant,
             evidence_refs: vec![ev_manifest.clone(), ev_index.clone()],
             reason: Some(NonEmptyString::parse(
-                "syntax errors encountered during indexing",
+                "syntax errors, unparseable manifests, or unindexed JS files encountered",
             )?),
         });
     } else if !input.session.gaps().is_empty() {
@@ -174,8 +194,14 @@ pub fn build_coverage_report(
         .map(|m| m.entrypoints.len())
         .sum::<usize>()
         + input.index.inventory.declared_cli_bins.len();
-    let entry_inventory_verified =
-        total_entrypoints > 0 || input.no_entrypoints_justification.is_some();
+    let has_entry_surface_gap = !syntax_error_files.is_empty()
+        || !input.session.gaps().is_empty()
+        || !input.index.inventory.manifest_gaps.is_empty()
+        || !input.index.inventory.unindexed_js_files.is_empty()
+        || !input.index.inventory.unresolved_tsconfig_aliases.is_empty();
+    let entry_inventory_verified = (total_entrypoints > 0
+        || input.no_entrypoints_justification.is_some())
+        && !has_entry_surface_gap;
     let entry_check = if total_entrypoints > 0 {
         CoverageCheck {
             obligation: ObligationKind::EntryPoints,
