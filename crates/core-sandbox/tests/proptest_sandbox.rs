@@ -80,8 +80,9 @@ proptest! {
     fn repair_tracker_rejections_never_mutate_state_and_cap_holds(
         ops in prop::collection::vec(arb_repair_op(), 0..=12),
     ) {
+        let initial_id = ComparisonId::parse("cmp-0").unwrap();
         let initial = ComparisonSeries::new(
-            ComparisonId::parse("cmp-0").unwrap(),
+            initial_id.clone(),
             d(100),
             d(101),
             d(102),
@@ -94,6 +95,7 @@ proptest! {
         )
         .unwrap();
         let mut tracker = RepairTracker::new(initial);
+        let mut seen_ids = std::collections::BTreeSet::from([initial_id]);
 
         for op in ops {
             let before_used = tracker.repairs_used;
@@ -110,6 +112,7 @@ proptest! {
                 || reg_oracle != before_active.regression_oracle_digest;
             let test_changed = sec_test != before_active.security_test_digest
                 || reg_test != before_active.regression_suite_digest;
+            let id_reused = seen_ids.contains(&cmp_id);
 
             let res = tracker.apply_repair(
                 cmp_id.clone(),
@@ -129,7 +132,7 @@ proptest! {
 
                     if before_used >= MAX_REPAIRS_AFTER_INITIAL
                         || oracle_changed
-                        || (test_changed && cmp_id == before_active.comparison_id)
+                        || (test_changed && id_reused)
                         || (!test_changed && op.reg_count != before_active.regression_test_count)
                     {
                         prop_assert!(
@@ -149,6 +152,8 @@ proptest! {
                     prop_assert_eq!(reset, test_changed);
                     prop_assert_eq!(tracker.repairs_used, before_used + 1);
                     if reset {
+                        prop_assert!(!id_reused);
+                        seen_ids.insert(cmp_id.clone());
                         prop_assert_eq!(tracker.archived_series.len(), before_archived.len() + 1);
                         prop_assert_eq!(tracker.archived_series.last(), Some(&before_active));
                         prop_assert!(!tracker.active_series.is_complete());

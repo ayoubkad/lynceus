@@ -468,17 +468,14 @@ impl SqliteLedgerStore {
                 let manifest_bytes = match cas.get_verified(&verdict.manifest_digest) {
                     Ok(b) => b,
                     Err(e) => {
-                        return Ok(RecoveryAction::CorruptedFinalized(
-                            InvalidEvidenceReason::ArtifactMissing(
-                                ArtifactId::parse(e.to_string()).unwrap_or_else(|_| {
-                                    // Guaranteed non-empty literal.
-                                    match ArtifactId::parse("manifest") {
-                                        Ok(id) => id,
-                                        Err(_) => unreachable!(),
-                                    }
-                                }),
-                            ),
-                        ));
+                        let manifest_id = ArtifactId::parse("manifest")?;
+                        let reason = match e {
+                            PolicyError::NotFound(_) => {
+                                InvalidEvidenceReason::ArtifactMissing(manifest_id)
+                            }
+                            _ => InvalidEvidenceReason::ArtifactIntegrityMismatch(manifest_id),
+                        };
+                        return Ok(RecoveryAction::CorruptedFinalized(reason));
                     }
                 };
                 let seal_bytes = match encode_seal(&verdict.seal) {
@@ -522,8 +519,14 @@ impl SqliteLedgerStore {
                 }
                 match self.load_seal_intent(attempt_id)? {
                     Some(intent)
-                        if cas.exists(&intent.transitions_digest)?
-                            && ctx.seal_retry_count < ctx.max_seal_retries =>
+                        if Some(intent.frozen_seq) == ctx.frozen_seq
+                            && ctx.seal_retry_count < ctx.max_seal_retries
+                            && cas.get_verified(&intent.transitions_digest).is_ok_and(
+                                |bytes| {
+                                    !bytes.is_empty()
+                                        && bytes.len() <= trust_policy.max_artifact_bytes
+                                },
+                            ) =>
                     {
                         Ok(RecoveryAction::RetrySealingFromIntent(intent))
                     }
@@ -845,6 +848,12 @@ impl LedgerStore for SqliteLedgerStore {
         final_envelope: &TransitionEnvelope,
         guards: &TransitionGuards,
     ) -> Result<AttemptContext, PolicyError> {
+        if record.attempt_id != final_envelope.attempt_id {
+            return Err(PolicyError::AttemptMismatch {
+                expected: final_envelope.attempt_id.clone(),
+                actual: record.attempt_id,
+            });
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -867,6 +876,12 @@ impl LedgerStore for SqliteLedgerStore {
             return Err(PolicyError::InvalidTransition {
                 from: ctx.state,
                 reason: "seal_final_verdict must reach Finalized",
+            });
+        }
+        if Some(record.frozen_seq) != ctx.frozen_seq {
+            return Err(PolicyError::InvalidTransition {
+                from: ctx.state,
+                reason: "seal_final_verdict frozen_seq does not match attempt frozen_seq",
             });
         }
 

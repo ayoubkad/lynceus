@@ -14,6 +14,8 @@ use crate::snapshot::RepoSession;
 
 const MAX_PATHS_RETURNED: usize = 64;
 const MAX_PATH_DEPTH: usize = 64;
+const MAX_CLOSURE_NODES: usize = 50_000;
+const MAX_CLOSURE_DEPTH: usize = 256;
 
 /// Registered AST symbol metadata stored inside [`CallGraph`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,13 +137,16 @@ impl CallGraph {
     /// Computes forward closure from `roots` and backward closure from `target`, reconciling
     /// both fixed-point sets and detecting cycles.
     pub fn closure_for_target(&self, target_qualified: &str) -> GraphClosureReport {
-        let (fwd, fwd_cycle) = bfs_forward(&self.forward, &self.entrypoints);
-        let (bwd, bwd_cycle) = bfs_backward(&self.backward, target_qualified);
+        let (fwd, fwd_cycle, fwd_truncated) = bfs_forward(&self.forward, &self.entrypoints);
+        let (bwd, bwd_cycle, bwd_truncated) = bfs_backward(&self.backward, target_qualified);
 
-        // Consistency check: `target` is in forward closure iff some entrypoint is in backward closure.
+        // Independent edge-set transpose check catches divergent forward/backward adjacency maps
+        // plus traversal bound truncation (instead of a tautological reachability check alone).
+        let transpose_ok = verify_transpose_consistency(&self.forward, &self.backward);
         let target_in_fwd = fwd.contains(target_qualified);
         let entry_in_bwd = self.entrypoints.iter().any(|e| bwd.contains(e));
-        let reconciled = target_in_fwd == entry_in_bwd;
+        let reconciled =
+            transpose_ok && !fwd_truncated && !bwd_truncated && (target_in_fwd == entry_in_bwd);
 
         GraphClosureReport {
             forward_reachable_from_entries: fwd,
@@ -451,51 +456,86 @@ pub fn evaluate_dataflow_soundness(
     DataflowSoundness::Sound
 }
 
+fn verify_transpose_consistency(
+    forward: &BTreeMap<String, Vec<ResolvedCallEdge>>,
+    backward: &BTreeMap<String, Vec<ResolvedCallEdge>>,
+) -> bool {
+    let mut fwd_set: BTreeSet<&ResolvedCallEdge> = BTreeSet::new();
+    for edges in forward.values() {
+        for e in edges {
+            fwd_set.insert(e);
+        }
+    }
+    let mut bwd_set: BTreeSet<&ResolvedCallEdge> = BTreeSet::new();
+    for edges in backward.values() {
+        for e in edges {
+            bwd_set.insert(e);
+        }
+    }
+    fwd_set == bwd_set
+}
+
 fn bfs_forward(
     adj: &BTreeMap<String, Vec<ResolvedCallEdge>>,
     roots: &[String],
-) -> (BTreeSet<String>, bool) {
+) -> (BTreeSet<String>, bool, bool) {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     let mut cycle = false;
+    let mut truncated = false;
     for r in roots {
+        if visited.len() >= MAX_CLOSURE_NODES {
+            truncated = true;
+            break;
+        }
         if visited.insert(r.clone()) {
-            queue.push_back(r.clone());
+            queue.push_back((r.clone(), 0usize));
         }
     }
-    while let Some(node) = queue.pop_front() {
+    while let Some((node, depth)) = queue.pop_front() {
         if let Some(edges) = adj.get(&node) {
             for e in edges {
-                if visited.insert(e.callee_qualified.clone()) {
-                    queue.push_back(e.callee_qualified.clone());
-                } else {
+                if visited.contains(&e.callee_qualified) {
                     cycle = true;
+                    continue;
                 }
+                if depth >= MAX_CLOSURE_DEPTH || visited.len() >= MAX_CLOSURE_NODES {
+                    truncated = true;
+                    continue;
+                }
+                visited.insert(e.callee_qualified.clone());
+                queue.push_back((e.callee_qualified.clone(), depth + 1));
             }
         }
     }
-    (visited, cycle)
+    (visited, cycle, truncated)
 }
 
 fn bfs_backward(
     adj: &BTreeMap<String, Vec<ResolvedCallEdge>>,
     target: &str,
-) -> (BTreeSet<String>, bool) {
+) -> (BTreeSet<String>, bool, bool) {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     let mut cycle = false;
+    let mut truncated = false;
     visited.insert(target.to_owned());
-    queue.push_back(target.to_owned());
-    while let Some(node) = queue.pop_front() {
+    queue.push_back((target.to_owned(), 0usize));
+    while let Some((node, depth)) = queue.pop_front() {
         if let Some(edges) = adj.get(&node) {
             for e in edges {
-                if visited.insert(e.caller_qualified.clone()) {
-                    queue.push_back(e.caller_qualified.clone());
-                } else {
+                if visited.contains(&e.caller_qualified) {
                     cycle = true;
+                    continue;
                 }
+                if depth >= MAX_CLOSURE_DEPTH || visited.len() >= MAX_CLOSURE_NODES {
+                    truncated = true;
+                    continue;
+                }
+                visited.insert(e.caller_qualified.clone());
+                queue.push_back((e.caller_qualified.clone(), depth + 1));
             }
         }
     }
-    (visited, cycle)
+    (visited, cycle, truncated)
 }

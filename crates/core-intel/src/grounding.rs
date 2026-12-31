@@ -122,6 +122,14 @@ impl AstGroundingValidator {
         // For mitigation claims, verify the guard connects to a tracked tainted variable (§5.1).
         let mut connected_to_tainted = false;
         if claim.is_mitigation_claim {
+            if tracked_tainted_vars.is_empty() {
+                return GroundingResult::UnverifiedClaim {
+                    reason: format!(
+                        "mitigation claim at '{}' cannot be verified without tracked tainted variables",
+                        claim.symbol_id.as_str()
+                    ),
+                };
+            }
             let target_var = claim.tracked_var.as_deref();
             for entry in index.modules.values() {
                 if entry.logical_path != loc.logical_path {
@@ -133,15 +141,8 @@ impl AstGroundingValidator {
                     }
                     for guard in &cf.guards {
                         let var_ok = match (guard.guarded_var.as_deref(), target_var) {
-                            (Some(gv), Some(tv)) => {
-                                gv == tv
-                                    && (tracked_tainted_vars.is_empty()
-                                        || tracked_tainted_vars.contains(&tv))
-                            }
-                            (Some(gv), None) => {
-                                tracked_tainted_vars.is_empty()
-                                    || tracked_tainted_vars.contains(&gv)
-                            }
+                            (Some(gv), Some(tv)) => gv == tv && tracked_tainted_vars.contains(&tv),
+                            (Some(gv), None) => tracked_tainted_vars.contains(&gv),
                             (None, _) => false,
                         };
                         if var_ok {

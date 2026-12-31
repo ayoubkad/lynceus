@@ -243,7 +243,7 @@ fn hardened_spec_and_bollard_body_enforce_all_section_7_1_controls() {
         Some(&["no-new-privileges:true".to_owned()][..])
     );
     assert_eq!(hc.privileged, Some(false));
-    assert!(hc.binds.unwrap()[0].ends_with(":/repo-ro:ro"));
+    assert!(hc.binds.unwrap()[0].ends_with(":/repo-ro:ro,rprivate"));
     assert!(hc.tmpfs.unwrap().contains_key("/work"));
     assert_eq!(body.user.as_deref(), Some("65532:65532"));
 

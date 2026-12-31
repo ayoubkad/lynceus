@@ -1,6 +1,8 @@
 //! 2x2 Differential Fix Verification Controller, Bounded Test Repair Loop, and
 //! `SandboxRunner` orchestrator (`docs/Architecture.md` v3.1 §7.1–§7.3, A8, O6, E-E, E-F, W-F, X-06, X-09).
 
+use std::collections::BTreeSet;
+
 use core_policy::{
     AttemptId, ComparisonId, FixComparisonInput, NonEmptyString, RunRecord, SecretRedactor,
     Sha256Digest, TestRecord, TestStatus, VerdictSubject,
@@ -255,6 +257,8 @@ pub struct RepairTracker {
     pub active_series: ComparisonSeries,
     /// Archived invalidated series (audit trail).
     pub archived_series: Vec<ComparisonSeries>,
+    /// All historical comparison IDs ever used in this tracker (prevents `cmp-1 -> cmp-2 -> cmp-1`).
+    seen_comparison_ids: BTreeSet<ComparisonId>,
     /// Number of repairs already consumed (`0..=2`).
     pub repairs_used: u32,
 }
@@ -262,9 +266,12 @@ pub struct RepairTracker {
 impl RepairTracker {
     /// Wraps an initial [`ComparisonSeries`] with `repairs_used = 0`.
     pub fn new(initial: ComparisonSeries) -> Self {
+        let mut seen_comparison_ids = BTreeSet::new();
+        seen_comparison_ids.insert(initial.comparison_id.clone());
         Self {
             active_series: initial,
             archived_series: Vec::new(),
+            seen_comparison_ids,
             repairs_used: 0,
         }
     }
@@ -301,13 +308,13 @@ impl RepairTracker {
             || new_regression_suite_digest != self.active_series.regression_suite_digest;
 
         if test_changed {
-            if new_comparison_id == self.active_series.comparison_id {
+            if self.seen_comparison_ids.contains(&new_comparison_id) {
                 return Err(SandboxError::RepairRejected(
-                    "changed test_digest requires a fresh comparison_id (X-06)".into(),
+                    "changed test_digest requires a fresh unused comparison_id (X-06)".into(),
                 ));
             }
             let fresh = ComparisonSeries::new(
-                new_comparison_id,
+                new_comparison_id.clone(),
                 self.active_series.diff_digest.clone(),
                 self.active_series.applied_tree_digest.clone(),
                 self.active_series.environment_digest.clone(),
@@ -320,6 +327,7 @@ impl RepairTracker {
                     .excluded_mitigation_control_run_id
                     .clone(),
             )?;
+            self.seen_comparison_ids.insert(new_comparison_id);
             self.repairs_used += 1;
             let old = std::mem::replace(&mut self.active_series, fresh);
             self.archived_series.push(old);
@@ -476,8 +484,20 @@ impl<E: ContainerEngine> SandboxRunner<E> {
         let teardown = self
             .registry
             .teardown_container(&self.engine, attempt_id, &id);
-        let raw = outcome?;
-        teardown?;
-        Ok(raw)
+        match (outcome, teardown) {
+            (Ok(raw), Ok(())) => Ok(raw),
+            (Ok(_), Err(td_err)) => Err(td_err),
+            (Err(exec_err), Ok(())) => Err(exec_err),
+            (Err(exec_err), Err(td_err)) => match td_err {
+                SandboxError::CleanupUnconfirmed {
+                    container_ids,
+                    detail,
+                } => Err(SandboxError::CleanupUnconfirmed {
+                    container_ids,
+                    detail: format!("{detail}; execution also failed: {exec_err}"),
+                }),
+                other => Err(other),
+            },
+        }
     }
 }

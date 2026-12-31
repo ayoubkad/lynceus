@@ -80,28 +80,53 @@ impl SecretRedactor {
         required_spans: &[Range<usize>],
     ) -> RedactionResult {
         let raw_digest = sha256_digest(raw);
-        let text = String::from_utf8_lossy(raw);
+        let mapped = decode_lossy_with_offset_map(raw);
+        let text = &mapped.text;
         let mut hits = Vec::new();
 
-        scan_pem_blocks(&text, &mut hits);
-        scan_prefixed_tokens(&text, &mut hits);
-        scan_bearer_and_jwt(&text, &mut hits);
-        scan_generic_assignments(&text, &mut hits);
+        scan_pem_blocks(text, &mut hits);
+        scan_prefixed_tokens(text, &mut hits);
+        scan_bearer_and_jwt(text, &mut hits);
+        scan_generic_assignments(text, &mut hits);
         scan_high_entropy(
-            &text,
+            text,
             self.entropy_threshold,
             self.min_entropy_token_len,
             &mut hits,
         );
 
-        // Sort and merge overlapping spans deterministically.
+        // Sort and merge overlapping spans deterministically (still in lossy UTF-8 offsets).
         hits.sort_by_key(|h| (h.raw_span.start, std::cmp::Reverse(h.raw_span.end)));
-        let merged = merge_hits(hits);
-        let redaction_count = merged.len();
+        let merged_lossy = merge_hits(hits);
+        let redaction_count = merged_lossy.len();
+
+        // Build output bytes and track post-redaction end offsets for every required span.
+        let req_lossy_ends: Vec<Option<usize>> = required_spans
+            .iter()
+            .map(|req| {
+                if req.start >= req.end {
+                    None
+                } else if req.end <= raw.len() {
+                    Some(mapped.raw_to_lossy_end[req.end])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut req_post_ends: Vec<Option<usize>> = vec![None; required_spans.len()];
 
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
-        for hit in &merged {
+        for hit in &merged_lossy {
+            for (idx, maybe_end) in req_lossy_ends.iter().enumerate() {
+                if req_post_ends[idx].is_none()
+                    && let Some(rend) = maybe_end
+                    && *rend >= cursor
+                    && *rend <= hit.raw_span.start
+                {
+                    req_post_ends[idx] = Some(out.len() + (*rend - cursor));
+                }
+            }
             if hit.raw_span.start > cursor
                 && let Some(slice) = text.get(cursor..hit.raw_span.start)
             {
@@ -110,11 +135,35 @@ impl SecretRedactor {
             out.push_str(REDACTED_MARKER);
             cursor = hit.raw_span.end;
         }
+        for (idx, maybe_end) in req_lossy_ends.iter().enumerate() {
+            if req_post_ends[idx].is_none()
+                && let Some(rend) = maybe_end
+                && *rend >= cursor
+                && *rend <= text.len()
+            {
+                req_post_ends[idx] = Some(out.len() + (*rend - cursor));
+            }
+        }
         if cursor < text.len()
             && let Some(tail) = text.get(cursor..)
         {
             out.push_str(tail);
         }
+        let un_truncated_out_len = out.len();
+        for (idx, req) in required_spans.iter().enumerate() {
+            if req.start < req.end && req.end > raw.len() {
+                req_post_ends[idx] = Some(un_truncated_out_len.saturating_add(req.end - raw.len()));
+            }
+        }
+
+        // Convert merged hit spans from lossy UTF-8 offsets back to exact raw byte offsets.
+        let rule_hits: Vec<RedactionHit> = merged_lossy
+            .into_iter()
+            .map(|h| RedactionHit {
+                rule: h.rule,
+                raw_span: mapped.lossy_to_raw_span(h.raw_span),
+            })
+            .collect();
 
         let (mut redacted_bytes, truncated) =
             truncate_utf8_bytes(out.into_bytes(), self.max_output_bytes);
@@ -123,15 +172,16 @@ impl SecretRedactor {
         }
         let redacted_digest = sha256_digest(&redacted_bytes);
 
-        let overlap_required = merged.iter().any(|h| {
+        let overlap_required = rule_hits.iter().any(|h| {
             required_spans
                 .iter()
                 .any(|req| h.raw_span.start < req.end && req.start < h.raw_span.end)
         });
         let truncated_required = truncated
-            && required_spans
+            && req_post_ends
                 .iter()
-                .any(|req| req.end > self.max_output_bytes);
+                .flatten()
+                .any(|&post_end| post_end > self.max_output_bytes);
         let required_evidence_destroyed = overlap_required
             || truncated_required
             || (is_fix_diff && (redaction_count > 0 || truncated));
@@ -141,7 +191,7 @@ impl SecretRedactor {
             raw_digest,
             redacted_digest,
             redaction_count,
-            rule_hits: merged,
+            rule_hits,
             truncated,
             required_evidence_destroyed,
         }
@@ -166,6 +216,69 @@ impl SecretRedactor {
             transform_version,
         );
         Ok((result, provenance))
+    }
+}
+
+struct LossyMapping {
+    text: String,
+    raw_len: usize,
+    raw_to_lossy_end: Vec<usize>,
+    lossy_to_raw: Vec<usize>,
+}
+
+impl LossyMapping {
+    fn lossy_to_raw_span(&self, span: Range<usize>) -> Range<usize> {
+        let start = self
+            .lossy_to_raw
+            .get(span.start)
+            .copied()
+            .unwrap_or(self.raw_len);
+        let end = self
+            .lossy_to_raw
+            .get(span.end)
+            .copied()
+            .unwrap_or(self.raw_len);
+        start..end
+    }
+}
+
+fn decode_lossy_with_offset_map(raw: &[u8]) -> LossyMapping {
+    let mut text = String::with_capacity(raw.len());
+    let mut raw_to_lossy_end = Vec::with_capacity(raw.len() + 1);
+    let mut lossy_to_raw = Vec::with_capacity(raw.len() + 1);
+    raw_to_lossy_end.push(0);
+    let mut raw_pos = 0usize;
+
+    for chunk in raw.utf8_chunks() {
+        let valid = chunk.valid();
+        let base_lossy = text.len();
+        for offset in 0..valid.len() {
+            lossy_to_raw.push(raw_pos + offset);
+            raw_to_lossy_end.push(base_lossy + offset + 1);
+        }
+        text.push_str(valid);
+        raw_pos += valid.len();
+
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            let lossy_start = text.len();
+            text.push('\u{FFFD}');
+            let lossy_end = text.len();
+            for _ in 0..(lossy_end - lossy_start) {
+                lossy_to_raw.push(raw_pos);
+            }
+            for _ in 0..invalid.len() {
+                raw_to_lossy_end.push(lossy_end);
+            }
+            raw_pos += invalid.len();
+        }
+    }
+    lossy_to_raw.push(raw.len());
+    LossyMapping {
+        text,
+        raw_len: raw.len(),
+        raw_to_lossy_end,
+        lossy_to_raw,
     }
 }
 
@@ -363,6 +476,22 @@ fn scan_generic_assignments(text: &str, hits: &mut Vec<RedactionHit>) {
         "apikey",
         "access_key",
         "private_key",
+        "privatekey",
+        "signing_key",
+        "encryption_key",
+        "auth_key",
+        "session_key",
+        "master_key",
+        "webhook_key",
+        "hmac_key",
+        "hmac",
+        "client_secret",
+        "auth_token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "x-api-key",
+        "credential",
         "password",
         "passwd",
         "secret",
@@ -376,13 +505,19 @@ fn scan_generic_assignments(text: &str, hits: &mut Vec<RedactionHit>) {
             let kstart = pos + rel;
             let kend = kstart + key.len();
             pos = kend;
-            if kstart > 0 && bytes[kstart - 1].is_ascii_alphanumeric() {
+            if !is_secret_key_start_boundary(bytes, kstart) {
                 continue;
             }
-            if bytes.get(kend).is_some_and(|b| b.is_ascii_alphanumeric()) {
+            if !is_secret_key_end_boundary(bytes, kend) {
                 continue;
             }
             let mut idx = kend;
+            // Allow trailing camelCase suffix segments (e.g. `authTokenValue`, `secretKey`).
+            if bytes.get(idx).is_some_and(|b| b.is_ascii_uppercase()) {
+                while bytes.get(idx).is_some_and(|b| b.is_ascii_alphanumeric()) {
+                    idx += 1;
+                }
+            }
             // Allow optional closing quote on JSON keys (e.g. `"api_key": "..."`).
             if matches!(bytes.get(idx), Some(b'"' | b'\'')) {
                 idx += 1;
@@ -408,6 +543,14 @@ fn scan_generic_assignments(text: &str, hits: &mut Vec<RedactionHit>) {
             let vend = if let Some(q) = quote {
                 let mut e = vstart;
                 while let Some(&b) = bytes.get(e) {
+                    if b == b'\\'
+                        && let Some(&next) = bytes.get(e + 1)
+                        && next != b'\n'
+                        && next != b'\r'
+                    {
+                        e += 2;
+                        continue;
+                    }
                     if b == q || b == b'\n' || b == b'\r' {
                         break;
                     }
@@ -436,6 +579,45 @@ fn scan_generic_assignments(text: &str, hits: &mut Vec<RedactionHit>) {
     }
 }
 
+fn is_secret_key_start_boundary(bytes: &[u8], kstart: usize) -> bool {
+    if kstart == 0 {
+        return true;
+    }
+    let prev = bytes[kstart - 1];
+    if !prev.is_ascii_alphanumeric() {
+        return true;
+    }
+    // camelCase boundary (e.g. `clientSecret`, `accessToken`, `v2Token`, `APIKey`).
+    if let Some(&cur) = bytes.get(kstart)
+        && cur.is_ascii_uppercase()
+    {
+        if prev.is_ascii_lowercase() || prev.is_ascii_digit() {
+            return true;
+        }
+        if bytes
+            .get(kstart + 1)
+            .is_some_and(|b| b.is_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_secret_key_end_boundary(bytes: &[u8], kend: usize) -> bool {
+    let Some(&next) = bytes.get(kend) else {
+        return true;
+    };
+    if !next.is_ascii_alphanumeric() {
+        return true;
+    }
+    // camelCase boundary (e.g. `authTokenValue`, `secretKey`).
+    if kend > 0 && bytes[kend - 1].is_ascii_lowercase() && next.is_ascii_uppercase() {
+        return true;
+    }
+    false
+}
+
 fn scan_high_entropy(text: &str, threshold: f64, min_len: usize, hits: &mut Vec<RedactionHit>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -449,11 +631,33 @@ fn scan_high_entropy(text: &str, threshold: f64, min_len: usize, hits: &mut Vec<
             i += 1;
         }
         let tok = &bytes[start..i];
-        if tok.len() < min_len || tok.len() > 512 {
+        if tok.len() > 512 {
             continue;
         }
-        // False-positive guards: SHA-256 hex digests, Git commit SHAs, UUIDs, placeholders.
-        if is_hex_digest(tok) || is_uuid(tok) || is_placeholder(tok) {
+        if is_uuid(tok) || is_placeholder(tok) {
+            continue;
+        }
+        let all_hex = tok.iter().all(|b| b.is_ascii_hexdigit());
+        if all_hex && tok.len() >= 32 {
+            if is_hex_digest(tok) {
+                if has_secret_context_before(bytes, start) && shannon_entropy(tok) >= 3.0 {
+                    hits.push(RedactionHit {
+                        rule: "hex_secret",
+                        raw_span: start..i,
+                    });
+                }
+                continue;
+            }
+            // Non-SHA1/SHA256 hex token (e.g. 48-char hex API/HMAC secret): flag unless digest-labeled.
+            if !has_digest_context_before(bytes, start) && shannon_entropy(tok) >= 3.5 {
+                hits.push(RedactionHit {
+                    rule: "hex_secret",
+                    raw_span: start..i,
+                });
+            }
+            continue;
+        }
+        if tok.len() < min_len {
             continue;
         }
         // Require at least 3 character classes to avoid flagging snake_case identifiers or prose URLs.
@@ -467,6 +671,60 @@ fn scan_high_entropy(text: &str, threshold: f64, min_len: usize, hits: &mut Vec<
             });
         }
     }
+}
+
+fn preceding_label_lower(bytes: &[u8], tok_start: usize) -> Option<String> {
+    let window_start = tok_start.saturating_sub(48);
+    let prefix = &bytes[window_start..tok_start];
+    let mut end = prefix.len();
+    while end > 0 && matches!(prefix[end - 1], b' ' | b'\t' | b'"' | b'\'' | b'=' | b':') {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0
+        && (prefix[start - 1].is_ascii_alphanumeric() || matches!(prefix[start - 1], b'_' | b'-'))
+    {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    std::str::from_utf8(&prefix[start..end])
+        .ok()
+        .map(str::to_ascii_lowercase)
+}
+
+fn has_secret_context_before(bytes: &[u8], tok_start: usize) -> bool {
+    let Some(label) = preceding_label_lower(bytes, tok_start) else {
+        return false;
+    };
+    const MARKERS: &[&str] = &[
+        "secret",
+        "token",
+        "key",
+        "hmac",
+        "signing",
+        "password",
+        "passwd",
+        "credential",
+        "auth",
+        "bearer",
+        "cookie",
+        "session",
+        "webhook",
+    ];
+    MARKERS.iter().any(|m| label.contains(m))
+}
+
+fn has_digest_context_before(bytes: &[u8], tok_start: usize) -> bool {
+    let Some(label) = preceding_label_lower(bytes, tok_start) else {
+        return false;
+    };
+    const MARKERS: &[&str] = &[
+        "digest", "sha", "sha1", "sha256", "sha512", "md5", "commit", "revision", "tree", "oid",
+        "checksum", "hash", "etag",
+    ];
+    MARKERS.iter().any(|m| label.contains(m))
 }
 
 fn shannon_entropy(bytes: &[u8]) -> f64 {
