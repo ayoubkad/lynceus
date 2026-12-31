@@ -9,14 +9,21 @@
     "node": ">=22"
   },
   "scripts": {
+    "build:native": "cargo build -p core-napi && node scripts/copy-native.mjs",
+    "build:ts": "tsc -b",
     "check:rust": "cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
-    "check:js": "eslint . && tsc --noEmit",
-    "check": "pnpm run check:rust && pnpm run check:js"
+    "check:js": "eslint . && tsc -b",
+    "test:ts": "node --test packages/*/dist/**/*.test.js",
+    "test": "pnpm run build:ts && pnpm run test:ts",
+    "check": "pnpm run check:rust && pnpm run build:native && pnpm run check:js && pnpm run test"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
+    "@types/node": "22.20.8",
     "eslint": "10.17.0",
     "fast-check": "5.0.1",
-    "typescript": "7.1.2"
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.79.0",
+    "zod": "4.6.7"
   }
 }

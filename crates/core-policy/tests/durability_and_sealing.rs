@@ -1357,3 +1357,60 @@ fn independent_golden_vectors_rfc8785_rfc8032_and_nist_sha256() {
         ))
     );
 }
+
+#[test]
+fn x_09_sandbox_containers_registry_persists_across_ledger_reopen() {
+    let dir = temp_dir("sandbox-containers");
+    let ledger_path = dir.join("ledger.sqlite");
+    let att = AttemptId::parse("att-sc-1").unwrap();
+    let att2 = AttemptId::parse("att-sc-2").unwrap();
+
+    {
+        let mut ledger = SqliteLedgerStore::open(&ledger_path).unwrap();
+        ledger
+            .create_attempt(AttemptContext::new_queued(att.clone(), 2))
+            .unwrap();
+        ledger
+            .create_attempt(AttemptContext::new_queued(att2.clone(), 2))
+            .unwrap();
+        ledger
+            .register_sandbox_container(&att, "cid-1", "reachability", 100)
+            .unwrap();
+        // Idempotent duplicate for same attempt and active state.
+        ledger
+            .register_sandbox_container(&att, "cid-1", "reachability", 100)
+            .unwrap();
+        // Cross-attempt collision rejected.
+        assert!(
+            ledger
+                .register_sandbox_container(&att2, "cid-1", "reachability", 101)
+                .is_err()
+        );
+    }
+
+    // Reopen simulates process restart.
+    let mut reopened = SqliteLedgerStore::open(&ledger_path).unwrap();
+    let active = reopened.list_active_sandbox_containers().unwrap();
+    assert_eq!(
+        active,
+        vec![(att, "cid-1".to_owned(), "reachability".to_owned(), 100)]
+    );
+    assert!(
+        reopened
+            .mark_sandbox_container_removed("cid-1", 250)
+            .unwrap()
+    );
+    assert!(
+        !reopened
+            .mark_sandbox_container_removed("cid-1", 260)
+            .unwrap()
+    );
+    assert!(
+        reopened
+            .list_active_sandbox_containers()
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

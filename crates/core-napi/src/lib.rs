@@ -137,6 +137,36 @@ impl RepoSessionBridge {
             tracked_tainted_vars,
         )
     }
+
+    /// Lists immutable snapshot manifest entries without exposing raw host paths (§4.1).
+    #[napi]
+    pub fn list_manifest_entries(&self) -> Result<String> {
+        self.inner.list_manifest_entries()
+    }
+
+    /// Returns inventory summary from the latest synchronized index snapshot.
+    #[napi]
+    pub fn get_index_inventory(&self) -> Result<String> {
+        self.inner.get_index_inventory()
+    }
+
+    /// Executes deterministic 3-tier CVE target resolution against the pinned index (§4.2, W-E).
+    #[napi]
+    pub fn resolve_cve_targets(&mut self, advisory_json: String) -> Result<String> {
+        self.inner.resolve_cve_targets(advisory_json)
+    }
+
+    /// Discovers AI-native dataflow candidates statically without executing target code (§4.2).
+    #[napi]
+    pub fn discover_ai_flows(&mut self) -> Result<String> {
+        self.inner.discover_ai_flows()
+    }
+
+    /// Evaluates call-graph closure, path witnesses, 7-obligation coverage, and zero-token gate (§4.4).
+    #[napi]
+    pub fn evaluate_static_coverage(&mut self, input_json: String) -> Result<String> {
+        self.inner.evaluate_static_coverage(input_json)
+    }
 }
 
 /// Stateful bridge exposing `core-policy` grants, single-use network auths, budgets,
@@ -319,6 +349,131 @@ impl PolicyEngineBridge {
         self.inner
             .verify_cas_artifact(cas_root, digest_hex, expected_len)
     }
+
+    /// Alias exposing `issueToolCapability` directly for tool-grant registration (F-C).
+    #[napi]
+    pub fn issue_tool_capability(&self, grant_json: String) -> Result<bool> {
+        self.inner.issue_capability_grant(grant_json)
+    }
+
+    /// Reserves a conservative token upper bound and consumes one active step (X-04).
+    #[napi]
+    pub fn reserve_budget_tokens(&self, bound: u32, now_ms: f64) -> Result<String> {
+        self.inner.reserve_budget_tokens(bound, now_ms)
+    }
+
+    /// Settles a token reservation ticket; omitting attested usage retains conservative reservation (X-04).
+    #[napi]
+    pub fn settle_budget_tokens(
+        &self,
+        ticket_id: String,
+        attested_tokens: Option<u32>,
+    ) -> Result<String> {
+        self.inner.settle_budget_tokens(ticket_id, attested_tokens)
+    }
+
+    /// Consumes one step from the isolated closing envelope (§5.3, X-04).
+    #[napi]
+    pub fn consume_closing_step(&self) -> Result<String> {
+        self.inner.consume_closing_step()
+    }
+
+    /// Initializes an Ed25519 operator keypair (`0600` on Unix) refusing overwrite (§11.1).
+    #[napi]
+    pub fn init_operator_key(&self, key_path: String, key_id: String) -> Result<String> {
+        self.inner.init_operator_key(key_path, key_id)
+    }
+
+    /// Loads operator public key metadata after validating `0600` and non-symlink key file (§10.1).
+    #[napi]
+    pub fn load_operator_public_key(&self, key_path: String, key_id: String) -> Result<String> {
+        self.inner.load_operator_public_key(key_path, key_id)
+    }
+
+    /// Creates a new attempt in `Queued` inside the SQLite WAL ledger (§6.1, §10.2).
+    #[napi]
+    pub fn create_attempt(
+        &self,
+        ledger_path: String,
+        attempt_id: String,
+        max_seal_retries: u32,
+    ) -> Result<String> {
+        self.inner
+            .create_attempt(ledger_path, attempt_id, max_seal_retries)
+    }
+
+    /// Loads current attempt state projection and sealed-verdict presence.
+    #[napi]
+    pub fn load_attempt_state(&self, ledger_path: String, attempt_id: String) -> Result<String> {
+        self.inner.load_attempt_state(ledger_path, attempt_id)
+    }
+
+    /// Applies an optimistic-concurrency FSM transition envelope atomically in SQLite (§6.2).
+    #[napi]
+    pub fn submit_transition(
+        &self,
+        ledger_path: String,
+        envelope_json: String,
+        guards_json: String,
+    ) -> Result<String> {
+        self.inner
+            .submit_transition(ledger_path, envelope_json, guards_json)
+    }
+
+    /// Runs the pure deterministic `core-policy` decision matrix (§8.1–§8.2).
+    #[napi]
+    pub fn evaluate_decision(&self, input_json: String) -> Result<String> {
+        self.inner.evaluate_decision(input_json)
+    }
+
+    /// Persists filtered CAS artifacts, freezes transition prefix, signs Ed25519 seal, and commits (§10.3).
+    #[napi]
+    pub fn seal_and_publish(&self, request_json: String) -> Result<String> {
+        self.inner.seal_and_publish(request_json)
+    }
+
+    /// Reads back manifest and detached seal exclusively from a `Finalized` attempt (§1.2, §10.3).
+    #[napi]
+    pub fn load_sealed_bundle(
+        &self,
+        ledger_path: String,
+        cas_root: String,
+        attempt_id: String,
+    ) -> Result<String> {
+        self.inner
+            .load_sealed_bundle(ledger_path, cas_root, attempt_id)
+    }
+
+    /// Runs deterministic crash recovery for an attempt per §10.4 (X-07).
+    #[napi]
+    pub fn recover_attempt(&self, request_json: String) -> Result<String> {
+        self.inner.recover_attempt(request_json)
+    }
+
+    /// Persists an active sandbox container ID in the durable `sandbox_containers` table (X-09).
+    #[napi]
+    pub fn register_sandbox_container(
+        &self,
+        ledger_path: String,
+        attempt_id: String,
+        container_id: String,
+        purpose: String,
+        created_at_ms: f64,
+    ) -> Result<bool> {
+        self.inner.register_sandbox_container(
+            ledger_path,
+            attempt_id,
+            container_id,
+            purpose,
+            created_at_ms,
+        )
+    }
+
+    /// Lists all active sandbox containers persisted in the durable ledger (X-09).
+    #[napi]
+    pub fn list_active_sandbox_containers(&self, ledger_path: String) -> Result<String> {
+        self.inner.list_active_sandbox_containers(ledger_path)
+    }
 }
 
 /// Thin bridge over `core-sandbox` exposing circuit breaker status, spec validation, and active Docker ping.
@@ -353,6 +508,29 @@ impl SandboxBridge {
     #[napi]
     pub fn probe_docker_daemon(&mut self, now_ms: f64) -> Result<String> {
         self.inner.probe_docker_daemon(now_ms)
+    }
+
+    /// Runs the hardened startup isolation canary against the local Docker daemon (§7.1, X-09).
+    #[napi]
+    pub fn run_isolation_canary(&mut self, request_json: String) -> Result<String> {
+        self.inner.run_isolation_canary(request_json)
+    }
+
+    /// Executes a mitigation, reachability, or fix-comparison sandbox check (§7.1–§7.3).
+    #[napi]
+    pub fn run_sandbox_check(&mut self, request_json: String) -> Result<String> {
+        self.inner.run_sandbox_check(request_json)
+    }
+
+    /// Reconciles abandoned containers across process restarts using durable `sandbox_containers` (X-09).
+    #[napi]
+    pub fn reconcile_abandoned_containers(
+        &mut self,
+        ledger_path: String,
+        now_ms: f64,
+    ) -> Result<String> {
+        self.inner
+            .reconcile_abandoned_containers(ledger_path, now_ms)
     }
 }
 

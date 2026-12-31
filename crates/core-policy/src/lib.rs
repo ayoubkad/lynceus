@@ -30,10 +30,13 @@ pub mod types;
 pub mod verifier;
 
 pub use canonical::{
-    JcsValue, decode_coverage_report, decode_evidence_bundle, decode_seal,
-    decode_transitions_prefix, encode_coverage_report, encode_evidence_bundle, encode_seal,
-    encode_seal_envelope_unsigned, encode_transitions_prefix, parse_strict_json, sha256_digest,
-    to_jcs_bytes, validate_rfc3339_utc,
+    JcsValue, attempt_context_to_jcs, decode_coverage_report, decode_decision_input,
+    decode_evidence_bundle, decode_policy_spec_jcs, decode_seal, decode_transition_envelope,
+    decode_transition_guards, decode_transitions_prefix, encode_coverage_report,
+    encode_decision_output, encode_evidence_bundle, encode_seal, encode_seal_envelope_unsigned,
+    encode_transitions_prefix, parse_artifact_kind_label, parse_strict_json, provenance_from_jcs,
+    provenance_to_jcs, run_record_from_jcs, run_record_to_jcs, sha256_digest, to_jcs_bytes,
+    transition_effect_value, validate_rfc3339_utc,
 };
 pub use coverage::{
     CertificateKey, CoverageCheck, CoverageIssue, CoverageReport, can_reuse_certificate,

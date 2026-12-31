@@ -1,0 +1,17 @@
+{
+  "name": "@lynceus/model-transport",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@lynceus/agent-runtime": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

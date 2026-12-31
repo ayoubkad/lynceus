@@ -390,3 +390,98 @@ fn f_11c_and_f_07a_repair_id_reuse_cleanup_unconfirmed_sql_diff_noop_and_dotgit(
         "expected .GIT/config patch rejected"
     );
 }
+
+#[test]
+fn connect_local_rejects_non_unix_docker_host_urls() {
+    use core_sandbox::parse_local_docker_host;
+
+    for bad in [
+        "tcp://127.0.0.1:2375",
+        "tcp://docker.remote.example:2376",
+        "http://127.0.0.1:2375",
+        "https://daemon.example:2376",
+        "ssh://user@remote",
+        "unix://relative/docker.sock",
+        "unix://",
+    ] {
+        let err = parse_local_docker_host(Some(bad)).unwrap_err();
+        assert!(
+            matches!(err, SandboxError::DaemonError(_)),
+            "expected DaemonError for DOCKER_HOST='{bad}', got {err:?}"
+        );
+    }
+
+    assert_eq!(
+        parse_local_docker_host(None).unwrap(),
+        "/var/run/docker.sock"
+    );
+    assert_eq!(
+        parse_local_docker_host(Some("")).unwrap(),
+        "/var/run/docker.sock"
+    );
+    assert_eq!(
+        parse_local_docker_host(Some("unix:///var/run/docker.sock")).unwrap(),
+        "/var/run/docker.sock"
+    );
+
+    #[cfg(unix)]
+    {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--ignored", "--exact", "connect_local_non_unix_env_child"])
+            .env("DOCKER_HOST", "tcp://127.0.0.1:2375")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "invoked via subprocess with DOCKER_HOST set"]
+fn connect_local_non_unix_env_child() {
+    let res = BollardContainerEngine::connect_local();
+    match res {
+        Err(SandboxError::DaemonError(msg)) => {
+            assert!(
+                msg.contains("only unix:// local socket allowed"),
+                "unexpected error message: {msg}"
+            );
+        }
+        Err(other) => panic!("expected DaemonError, got {other:?}"),
+        Ok(_) => panic!("connect_local unexpectedly accepted tcp:// DOCKER_HOST"),
+    }
+}
+
+#[test]
+fn durable_persisted_container_ids_reconciled_across_restart() {
+    use core_sandbox::ResourceRegistry;
+
+    let engine = FailingExecAndRemoveEngine::default();
+    let att = AttemptId::parse("att-restart-1").unwrap();
+    // Simulate a restart: empty in-memory registry, persisted orphan ID exists in DB.
+    let mut restarted_registry = ResourceRegistry::new();
+    let err = restarted_registry
+        .reconcile_abandoned_with_persisted(&engine, &[(att.clone(), "cid-run".to_owned())])
+        .unwrap_err();
+    match err {
+        SandboxError::CleanupUnconfirmed { container_ids, .. } => {
+            assert_eq!(container_ids, vec!["cid-run".to_owned()]);
+        }
+        other => panic!("expected CleanupUnconfirmed, got {other:?}"),
+    }
+
+    // Now test a removable persisted container ID across restart.
+    let mut clean_registry = ResourceRegistry::new();
+    let report = clean_registry
+        .reconcile_abandoned_with_persisted(&engine, &[(att, "cid-removable".to_owned())])
+        .unwrap();
+    assert_eq!(report.discovered_orphans, vec!["cid-removable".to_owned()]);
+    assert_eq!(report.removed_containers, vec!["cid-removable".to_owned()]);
+    assert!(report.failed_removals.is_empty());
+}

@@ -123,28 +123,35 @@ pub struct BollardContainerEngine {
     runtime: Runtime,
 }
 
+/// Validates an optional `DOCKER_HOST` environment value strictly accepting local
+/// `unix://` absolute socket URLs only (rejects `tcp://`, `http://`, `https://`, `ssh://`).
+pub fn parse_local_docker_host(raw: Option<&str>) -> Result<String, SandboxError> {
+    match raw {
+        Some(value) if !value.trim().is_empty() => {
+            let Some(path) = value.strip_prefix("unix://") else {
+                return Err(SandboxError::DaemonError(format!(
+                    "non-local DOCKER_HOST '{value}' rejected; only unix:// local socket allowed"
+                )));
+            };
+            if path.is_empty() || !path.starts_with('/') {
+                return Err(SandboxError::DaemonError(format!(
+                    "invalid unix DOCKER_HOST socket path '{value}'"
+                )));
+            }
+            Ok(path.to_owned())
+        }
+        _ => Ok("/var/run/docker.sock".to_owned()),
+    }
+}
+
 impl BollardContainerEngine {
     /// Connects to the local Docker daemon strictly via a Unix domain socket on Unix,
     /// rejecting non-local `DOCKER_HOST` TCP/HTTP/TLS/SSH URLs.
     pub fn connect_local() -> Result<Self, SandboxError> {
         #[cfg(unix)]
         {
-            let socket_path = match std::env::var("DOCKER_HOST") {
-                Ok(raw) if !raw.trim().is_empty() => {
-                    let Some(path) = raw.strip_prefix("unix://") else {
-                        return Err(SandboxError::DaemonError(format!(
-                            "non-local DOCKER_HOST '{raw}' rejected; only unix:// local socket allowed"
-                        )));
-                    };
-                    if path.is_empty() || !path.starts_with('/') {
-                        return Err(SandboxError::DaemonError(format!(
-                            "invalid unix DOCKER_HOST socket path '{raw}'"
-                        )));
-                    }
-                    path.to_owned()
-                }
-                _ => "/var/run/docker.sock".to_owned(),
-            };
+            let env_host = std::env::var("DOCKER_HOST").ok();
+            let socket_path = parse_local_docker_host(env_host.as_deref())?;
             Self::connect_unix(&socket_path)
         }
         #[cfg(not(unix))]

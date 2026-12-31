@@ -1,6 +1,8 @@
 // Architectural boundary rules for Lynceus (docs/Architecture.md v3.1, §2 & §3.1).
-// Pure ESLint v9 flat config with zero external plugin imports until TS packages
-// are scaffolded. Enforce zero direct I/O in packages/agent-runtime.
+// Uses pinned `typescript-eslint` parser so every `packages/**/*.ts` file is AST-linted
+// while preserving ALL F-A and F-17 zero-I/O and dynamic-escape restrictions.
+
+import tseslint from "typescript-eslint";
 
 const FORBIDDEN_RUNTIME_MODULES = [
   // Node.js built-ins (bare and node: prefixed)
@@ -70,7 +72,24 @@ export default [
     ],
   },
   {
-    // Zero-I/O discipline for packages/agent-runtime (§2, §3.1, F-A).
+    // Parse all TypeScript files with pinned typescript-eslint parser (zero `any` at boundaries).
+    files: ["packages/**/*.{ts,tsx,mts,cts}"],
+    languageOptions: {
+      parser: tseslint.parser,
+      parserOptions: {
+        ecmaVersion: "latest",
+        sourceType: "module",
+      },
+    },
+    plugins: {
+      "@typescript-eslint": tseslint.plugin,
+    },
+    rules: {
+      "@typescript-eslint/no-explicit-any": "error",
+    },
+  },
+  {
+    // Zero-I/O discipline for packages/agent-runtime (§2, §3.1, F-A, F-17).
     files: ["packages/agent-runtime/**/*.{js,mjs,cjs,ts,tsx,mts,cts}"],
     rules: {
       "no-restricted-imports": [
@@ -83,7 +102,13 @@ export default [
           })),
           patterns: [
             {
-              group: ["node:*", "*/model-transport/*", "*/intake/*", "*/cli/*", "*/core-napi/*"],
+              group: [
+                "node:*",
+                "*/model-transport/*",
+                "*/intake/*",
+                "*/cli/*",
+                "*/core-napi/*",
+              ],
               message:
                 "Disallowed boundary crossing in packages/agent-runtime (docs/Architecture.md §3.1).",
             },
@@ -94,23 +119,28 @@ export default [
         "error",
         {
           name: "fetch",
-          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1, §3.3).",
+          message:
+            "Direct network I/O is forbidden in packages/agent-runtime (§3.1, §3.3).",
         },
         {
           name: "process",
-          message: "Direct process/env access is forbidden in packages/agent-runtime (§3.1).",
+          message:
+            "Direct process/env access is forbidden in packages/agent-runtime (§3.1).",
         },
         {
           name: "XMLHttpRequest",
-          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+          message:
+            "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
         },
         {
           name: "WebSocket",
-          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+          message:
+            "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
         },
         {
           name: "EventSource",
-          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+          message:
+            "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
         },
         {
           name: "eval",
@@ -122,7 +152,8 @@ export default [
         },
         {
           name: "WebAssembly",
-          message: "Dynamic WebAssembly execution is forbidden in packages/agent-runtime.",
+          message:
+            "Dynamic WebAssembly execution is forbidden in packages/agent-runtime.",
         },
         {
           name: "Deno",
@@ -138,12 +169,14 @@ export default [
         {
           object: "globalThis",
           property: "fetch",
-          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+          message:
+            "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
         },
         {
           object: "globalThis",
           property: "process",
-          message: "Direct process/env access is forbidden in packages/agent-runtime (§3.1).",
+          message:
+            "Direct process/env access is forbidden in packages/agent-runtime (§3.1).",
         },
         {
           object: "globalThis",
@@ -155,6 +188,22 @@ export default [
           property: "Function",
           message: "Dynamic code execution is forbidden in packages/agent-runtime.",
         },
+        {
+          object: "globalThis",
+          property: "WebAssembly",
+          message:
+            "Dynamic WebAssembly execution is forbidden in packages/agent-runtime.",
+        },
+        {
+          object: "globalThis",
+          property: "Deno",
+          message: "Runtime globals are forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "globalThis",
+          property: "Bun",
+          message: "Runtime globals are forbidden in packages/agent-runtime (§3.1).",
+        },
       ],
       "no-restricted-syntax": [
         "error",
@@ -163,12 +212,23 @@ export default [
           message: "Dynamic import() is forbidden in packages/agent-runtime (§3.1).",
         },
         {
+          selector: "TSImportType",
+          message:
+            "Dynamic type import() is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector: "TSImportEqualsDeclaration",
+          message:
+            "CommonJS import = require() is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
           selector: "CallExpression[callee.name='require']",
           message: "require() is forbidden in packages/agent-runtime (§3.1).",
         },
         {
           selector: "Identifier[name='createRequire']",
-          message: "createRequire is forbidden in packages/agent-runtime (§3.1).",
+          message:
+            "createRequire is forbidden in packages/agent-runtime (§3.1).",
         },
         {
           selector:
@@ -189,8 +249,7 @@ export default [
             "Aliasing global objects is forbidden in packages/agent-runtime (§3.1).",
         },
         {
-          selector:
-            "Property[value.name=/^(globalThis|global|self|window)$/]",
+          selector: "Property[value.name=/^(globalThis|global|self|window)$/]",
           message:
             "Aliasing global objects is forbidden in packages/agent-runtime (§3.1).",
         },
@@ -215,6 +274,13 @@ export default [
             {
               name: "dockerode",
               message: "Only crates/core-sandbox may drive Docker (§2, §7.1).",
+            },
+          ],
+          patterns: [
+            {
+              group: ["*/cli/*", "*/core-napi/*", "*.node"],
+              message:
+                "Only packages/cli may access the native RepoSession entry point (§3.2).",
             },
           ],
         },
