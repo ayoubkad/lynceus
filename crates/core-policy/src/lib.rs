@@ -68,6 +68,7 @@ pub use sealing::{
 };
 pub use storage::{
     FsArtifactStore, RecoveryAction, SealIntentRecord, SqliteLedgerStore, publish_bundle_atomic,
+    publish_bundle_atomic_verified,
 };
 pub use types::{
     ArtifactId, ArtifactKind, ArtifactRecord, AssertionResult, AttemptId, BaseAssessment,

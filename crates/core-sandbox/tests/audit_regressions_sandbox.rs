@@ -485,3 +485,130 @@ fn durable_persisted_container_ids_reconciled_across_restart() {
     assert_eq!(report.removed_containers, vec!["cid-removable".to_owned()]);
     assert!(report.failed_removals.is_empty());
 }
+
+// --- Wave 3A / A-07 & A-21e ---
+
+#[test]
+fn a_07_spec_rejects_root_system_dotdirs_and_symlinked_parents() {
+    let spec = base_spec();
+    for bad_path in [
+        "/",
+        "/tmp",
+        "/var",
+        "/etc",
+        "/etc/ssl",
+        "/private/etc/ssh",
+        "/usr/local",
+        "/Users/example/.ssh",
+        "/tmp/repo/.git",
+        "/tmp/snap/../etc",
+        "relative/snap",
+    ] {
+        let mut bad = spec.clone();
+        bad.repo_ro_host_path = bad_path.into();
+        assert!(
+            matches!(bad.validate(), Err(SandboxError::InvalidContainerSpec(_))),
+            "expected repo_ro_host_path rejected: {bad_path}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lynceus-a07-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("real/child")).unwrap();
+        let sym_parent = base.join("sym_parent");
+        symlink(base.join("real"), &sym_parent).unwrap();
+        let mut bad = spec;
+        bad.repo_ro_host_path = sym_parent.join("child").to_string_lossy().into_owned();
+        assert!(
+            matches!(bad.validate(), Err(SandboxError::InvalidContainerSpec(_))),
+            "expected symlinked parent rejected: {}",
+            bad.repo_ro_host_path
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[test]
+fn a_07_spec_blocks_env_split_string_and_flag_args_before_shell() {
+    let spec = base_spec();
+    for blocked in [
+        vec!["env", "-S", "sh -c id"],
+        vec!["/usr/bin/env", "--split-string=bash -c id"],
+        vec!["env", "--split-string", "sh -c id"],
+        vec!["env", "-iS", "sh -c id"],
+        vec!["env", "-iSsh -c id"],
+        vec!["env", "-iu", "FOO", "sh", "-c", "id"],
+        vec!["env", "-iC", "/work", "bash", "-c", "id"],
+        vec!["env", "-ia", "fake", "sh", "-c", "id"],
+        vec!["env", "--unset", "FOO", "bash", "-c", "id"],
+        vec!["env", "--chdir", "/work", "sh", "-c", "id"],
+        vec!["env", "-a", "fake", "sh", "-c", "id"],
+        vec!["timeout", "5", "sh", "-c", "id"],
+        vec!["timeout", "--signal", "KILL", "5", "sh", "-c", "id"],
+        vec!["timeout", "-vs", "KILL", "5", "sh", "-c", "id"],
+        vec!["nice", "--adjustment", "5", "bash", "-c", "id"],
+        vec!["stdbuf", "--output", "0", "dash", "-c", "id"],
+        vec!["stdbuf", "-i0", "-o", "0", "dash", "-c", "id"],
+        vec!["timeout", "-vk", "5", "10", "sh", "-c", "id"],
+    ] {
+        let mut bad = spec.clone();
+        bad.argv = blocked.into_iter().map(str::to_owned).collect();
+        assert!(
+            matches!(bad.validate(), Err(SandboxError::InvalidContainerSpec(_))),
+            "expected shell wrapper bypass blocked: {:?}",
+            bad.argv
+        );
+    }
+
+    // Legitimate non-shell invocations through env remain allowed (including -uSECRET).
+    let mut ok = spec.clone();
+    ok.argv = vec![
+        "env".into(),
+        "FOO=1".into(),
+        "python3".into(),
+        "/repo-ro/test.py".into(),
+    ];
+    assert_eq!(ok.validate(), Ok(()));
+    let mut ok_unset = spec;
+    ok_unset.argv = vec![
+        "env".into(),
+        "-uSECRET".into(),
+        "python3".into(),
+        "/repo-ro/test.py".into(),
+    ];
+    assert_eq!(ok_unset.validate(), Ok(()));
+}
+
+#[test]
+fn a_21e_parse_local_docker_host_rejects_query_fragment_ctl_nul_and_parent_dir() {
+    use core_sandbox::parse_local_docker_host;
+
+    for bad in [
+        "unix:///var/run/docker.sock?foo=bar",
+        "unix:///var/run/docker.sock#frag",
+        "unix:///var/run/../tmp/docker.sock",
+        "unix:///var/run/docker.sock\n",
+        "unix:///var/run/docker.sock\r",
+        "unix:///var/run/docker.sock\t",
+        "unix:///var/run/docker.sock\0ignored",
+        "unix:///var/run/dock\x07er.sock",
+        "unix:///var/run/docker.sock\x7f",
+        "   \n",
+    ] {
+        let err = parse_local_docker_host(Some(bad)).unwrap_err();
+        assert!(
+            matches!(err, SandboxError::DaemonError(_)),
+            "expected DaemonError for DOCKER_HOST='{bad:?}', got {err:?}"
+        );
+    }
+
+    assert_eq!(
+        parse_local_docker_host(Some("unix:///run/user/1000/docker.sock")).unwrap(),
+        "/run/user/1000/docker.sock"
+    );
+}

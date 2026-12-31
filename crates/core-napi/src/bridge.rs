@@ -17,23 +17,28 @@ use core_intel::{
     RepoSession, resolve_cve_targets,
 };
 use core_policy::{
-    ArtifactId, ArtifactKind, ArtifactRecord, ArtifactStore, AttemptId, Budgets, CapabilityGrant,
-    CapabilityRequest, ComparisonId, DefaultPolicyGate, Ed25519SealProvider, EventId,
-    FsArtifactStore, GitCommitSha, JcsValue, LedgerStore, NetworkMethod, NonEmptyString,
-    OpaqueSymbolId, Operation, PolicyGate, PolicySpec, PolicyVersion, Provenance, RecoveryAction,
-    Role, SafeJsonInt, SecretRedactor, SessionId, Sha256Digest, SingleUseAuth,
+    ArtifactId, ArtifactKind, ArtifactRecord, ArtifactStore, AttemptEvent, AttemptId,
+    BaseAssessmentSnapshot, Budgets, CapabilityGrant, CapabilityRequest, ComparisonId,
+    DecisionEngine, DecisionInput, DecisionRuleId, DefaultPolicyGate, Ed25519SealProvider, EventId,
+    EvidenceBundle, FactStatus, FinalVerdict, FixComparisonInput, FsArtifactStore, GitCommitSha,
+    JcsValue, LedgerStore, MitigationEvidence, MitigationStatus, NetworkMethod, NonEmptyString,
+    ObligationState, OpaqueSymbolId, Operation, PatchStatus, PipelineState, PolicyGate, PolicySpec,
+    PolicyVersion, ProofOrigin, Provenance, PureDecisionEngine, RecoveryAction, RemediationAdvice,
+    Role, SafeJsonInt, SealProvider, SecretRedactor, SessionId, Sha256Digest, SingleUseAuth,
     SingleUseAuthRequest, SourceType, SqliteLedgerStore, TargetResolution, TokenReservation,
-    TrustLevel, TrustPolicy, VerificationExpectations, VerificationResult, attempt_context_to_jcs,
-    decode_coverage_report, decode_decision_input, decode_evidence_bundle,
+    TrustLevel, TrustPolicy, VerdictSubject, VerificationExpectations, VerificationResult,
+    attempt_context_to_jcs, decode_coverage_report, decode_decision_input, decode_evidence_bundle,
     decode_transition_envelope, decode_transition_guards, encode_coverage_report,
     encode_decision_output, encode_seal, parse_artifact_kind_label, parse_strict_json,
-    publish_bundle_atomic, sanitize_log, sanitize_markdown, sha256_digest, to_jcs_bytes,
-    transition_effect_value, verify_bundle_offline,
+    publish_bundle_atomic_verified, recompute_coverage_status, sanitize_log, sanitize_markdown,
+    sha256_digest, to_jcs_bytes, transition_effect_value, verify_bundle_offline,
 };
 use core_sandbox::{
     AuthorizedPatchDiff, BollardContainerEngine, BreakerState, CircuitBreaker, ContainerEngine,
-    EvaluationContext, HardenedContainerSpec, OracleSpec, ResourceQuotas, SandboxRunner,
-    TrustedObservation, run_isolation_canary, validate_and_apply_diff,
+    ContainerLifecycleHook, EphemeralPatchedDir, EvaluationContext, HardenedContainerSpec,
+    NoopLifecycleHook, OracleSpec, ResourceQuotas, SandboxError, SandboxRunner, TrustedObservation,
+    VerifiedCanary, materialize_ephemeral_patched_dir, read_snapshot_files,
+    run_isolation_canary_with_hook, validate_and_apply_diff, validate_existing_snapshot_dir,
 };
 use napi::bindgen_prelude::{Error as NapiError, Result, Status};
 
@@ -270,6 +275,10 @@ impl RepoSessionState {
     pub(crate) fn close(&mut self) {
         self.last_index = None;
         self.inner.close();
+    }
+
+    pub(crate) fn snapshot_dir(&self) -> &Path {
+        self.inner.snapshot_dir_for_rust_runtime()
     }
 
     pub(crate) fn list_manifest_entries(&self) -> Result<String> {
@@ -691,6 +700,7 @@ struct MutablePolicyState {
     budgets: Option<Budgets>,
     token_tickets: BTreeMap<String, TokenReservation>,
     next_ticket_seq: u64,
+    evaluated_base_by_attempt: BTreeMap<AttemptId, BaseAssessmentSnapshot>,
 }
 
 /// Stateful host-side policy bridge holding issued grants, single-use auths, consumed nonces,
@@ -768,6 +778,12 @@ impl PolicyEngineState {
             .inner
             .lock()
             .map_err(|_| NapiError::new(Status::GenericFailure, "policy state lock poisoned"))?;
+        if st.budgets.is_some() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "budget already initialized and cannot be reset",
+            ));
+        }
         st.budgets = Some(Budgets::new(
             u64::from(max_steps),
             u64::from(max_tokens),
@@ -1015,7 +1031,6 @@ impl PolicyEngineState {
             &[
                 "operation",
                 "destination",
-                "is_local_loopback",
                 "method",
                 "session_id",
                 "payload_digest_hex",
@@ -1023,11 +1038,13 @@ impl PolicyEngineState {
                 "expires_at_ms",
             ],
         )?;
+        let destination_raw = req_json_str(&map, "destination")?;
+        let is_local_loopback = is_strict_loopback_destination(destination_raw)?;
         let nonce_raw = req_json_str(&map, "nonce")?.to_owned();
         let auth = SingleUseAuth::issue(
             parse_operation(req_json_str(&map, "operation")?)?,
-            NonEmptyString::parse(req_json_str(&map, "destination")?).map_err(to_napi_err)?,
-            req_json_bool(&map, "is_local_loopback")?,
+            NonEmptyString::parse(destination_raw).map_err(to_napi_err)?,
+            is_local_loopback,
             parse_method(req_json_str(&map, "method")?)?,
             SessionId::parse(req_json_str(&map, "session_id")?).map_err(to_napi_err)?,
             Sha256Digest::parse(req_json_str(&map, "payload_digest_hex")?).map_err(to_napi_err)?,
@@ -1254,8 +1271,64 @@ impl PolicyEngineState {
     ) -> Result<String> {
         let envelope = decode_transition_envelope(envelope_json.as_bytes(), MAX_FFI_JSON_BYTES)
             .map_err(to_napi_err)?;
-        let guards = decode_transition_guards(guards_json.as_bytes(), MAX_FFI_JSON_BYTES)
+        let mut guards = decode_transition_guards(guards_json.as_bytes(), MAX_FFI_JSON_BYTES)
             .map_err(to_napi_err)?;
+
+        // A-02: ONLY seal_and_publish -> SqliteLedgerStore::seal_final_verdict may finalize.
+        if matches!(envelope.event, AttemptEvent::CompleteSealing) || guards.seal_commit_succeeded {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "CompleteSealing and seal_commit_succeeded are forbidden via submit_transition; use seal_and_publish",
+            ));
+        }
+
+        let is_fix_start_attempt = envelope.expected_state == PipelineState::Deciding
+            && envelope.event == AttemptEvent::DecideNext
+            && guards.fix_check_eligible;
+        if guards.base_assessment.is_some() && !is_fix_start_attempt {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "base_assessment guard is only permitted when initiating FixStarted from Deciding",
+            ));
+        }
+        if is_fix_start_attempt {
+            let evaluated = {
+                let st = self.inner.lock().map_err(|_| {
+                    NapiError::new(Status::GenericFailure, "policy state lock poisoned")
+                })?;
+                st.evaluated_base_by_attempt
+                    .get(&envelope.attempt_id)
+                    .cloned()
+            }
+            .ok_or_else(|| {
+                NapiError::new(
+                    Status::InvalidArg,
+                    "FixStarted requires a prior Rust-evaluated R-Impact base assessment for this attempt",
+                )
+            })?;
+            if evaluated.rule_id != DecisionRuleId::RImpact
+                || evaluated.verdict != FinalVerdict::DemonstratedImpact
+                || !matches!(
+                    evaluated.proof_origin,
+                    ProofOrigin::RuntimeObserved | ProofOrigin::Both
+                )
+            {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "FixStarted requires Rust-evaluated R-Impact DemonstratedImpact base assessment",
+                ));
+            }
+            if let Some(supplied) = &guards.base_assessment
+                && supplied != &evaluated
+            {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "caller-supplied base_assessment does not match Rust-evaluated base assessment",
+                ));
+            }
+            guards.base_assessment = Some(evaluated);
+        }
+
         let mut ledger = SqliteLedgerStore::open(Path::new(&ledger_path)).map_err(to_napi_err)?;
         let (ctx, eff) = ledger
             .append_event(&envelope, &guards)
@@ -1275,6 +1348,19 @@ impl PolicyEngineState {
         let output =
             core_policy::DecisionEngine::evaluate(&core_policy::PureDecisionEngine, &input)
                 .map_err(to_napi_err)?;
+        {
+            let mut st = self.inner.lock().map_err(|_| {
+                NapiError::new(Status::GenericFailure, "policy state lock poisoned")
+            })?;
+            st.evaluated_base_by_attempt.insert(
+                input.attempt_id,
+                BaseAssessmentSnapshot {
+                    rule_id: output.base_assessment.rule_id,
+                    verdict: output.base_assessment.verdict,
+                    proof_origin: output.base_assessment.proof_origin,
+                },
+            );
+        }
         let bytes = encode_decision_output(&output).map_err(to_napi_err)?;
         String::from_utf8(bytes)
             .map_err(|e| NapiError::new(Status::GenericFailure, format!("UTF-8 error: {e}")))
@@ -1319,9 +1405,149 @@ impl PolicyEngineState {
         let budgets_val = map.get("budgets").ok_or_else(|| {
             NapiError::new(Status::InvalidArg, "missing required field 'budgets'")
         })?;
-        let budgets_bytes = to_jcs_bytes(budgets_val);
+        // A-03: Redact serialized budgets bytes before persisting to CAS.
+        let budgets_raw_bytes = to_jcs_bytes(budgets_val);
+        let budgets_red = SecretRedactor::default().redact(&budgets_raw_bytes, false, &[]);
 
         let mut ledger = SqliteLedgerStore::open(Path::new(ledger_path)).map_err(to_napi_err)?;
+        let ctx = ledger
+            .load_attempt(&bundle.attempt_id)
+            .map_err(to_napi_err)?
+            .ok_or_else(|| NapiError::new(Status::GenericFailure, "attempt not found"))?;
+        if ctx.state != PipelineState::Sealing {
+            return Err(NapiError::new(
+                Status::GenericFailure,
+                format!(
+                    "seal_and_publish requires attempt in Sealing state (got {:?})",
+                    ctx.state
+                ),
+            ));
+        }
+        let frozen_seq = ctx.frozen_seq.ok_or_else(|| {
+            NapiError::new(
+                Status::GenericFailure,
+                "missing frozen_seq in Sealing state",
+            )
+        })?;
+        if bundle.frozen_seq != frozen_seq {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "bundle.frozen_seq does not match ledger frozen_seq",
+            ));
+        }
+
+        // Pre-validate and redact all extra_artifacts BEFORE any CAS or SQLite writes.
+        struct PreparedExtra {
+            id: ArtifactId,
+            kind: ArtifactKind,
+            bytes: Vec<u8>,
+            origins: Vec<TrustLevel>,
+        }
+        let mut planned_ids: BTreeSet<ArtifactId> = BTreeSet::new();
+        let insert_planned = |set: &mut BTreeSet<ArtifactId>, id: &ArtifactId| -> Result<()> {
+            if !set.insert(id.clone()) {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    format!("duplicate artifact id '{}' in bundle", id.as_str()),
+                ));
+            }
+            Ok(())
+        };
+        insert_planned(&mut planned_ids, &bundle.coverage_report_ref)?;
+        insert_planned(&mut planned_ids, &bundle.budgets_ref)?;
+        insert_planned(&mut planned_ids, &bundle.transitions_ref)?;
+
+        let routing_bytes = match (bundle.routing_ref.as_ref(), map.get("routing")) {
+            (Some(routing_id), Some(routing_val)) if !matches!(routing_val, JcsValue::Null) => {
+                insert_planned(&mut planned_ids, routing_id)?;
+                Some((routing_id.clone(), to_jcs_bytes(routing_val)))
+            }
+            _ => None,
+        };
+        let cert_bytes = match (
+            bundle.static_certificate_ref.as_ref(),
+            map.get("static_certificate"),
+        ) {
+            (Some(cert_id), Some(cert_val)) if !matches!(cert_val, JcsValue::Null) => {
+                insert_planned(&mut planned_ids, cert_id)?;
+                Some((cert_id.clone(), to_jcs_bytes(cert_val)))
+            }
+            _ => None,
+        };
+
+        let mut prepared_extras: Vec<PreparedExtra> = Vec::new();
+        if let Some(extras_val) = map.get("extra_artifacts")
+            && !matches!(extras_val, JcsValue::Null)
+        {
+            let JcsValue::Array(extras) = extras_val else {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "extra_artifacts must be an array",
+                ));
+            };
+            for item in extras {
+                let JcsValue::Object(em) = item else {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "extra_artifacts items must be objects",
+                    ));
+                };
+                expect_exact_keys(em, &["id", "kind", "content_utf8", "origins"])?;
+                let id = ArtifactId::parse(req_json_str(em, "id")?).map_err(to_napi_err)?;
+                let kind =
+                    parse_artifact_kind_label(req_json_str(em, "kind")?).map_err(to_napi_err)?;
+                // A-03: Reject self-referencing manifest/seal kinds inside extra_artifacts (§9.1).
+                if matches!(
+                    kind,
+                    ArtifactKind::BundleManifest | ArtifactKind::SealEnvelope
+                ) {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "extra_artifacts must not contain BundleManifest or SealEnvelope (§9.1)",
+                    ));
+                }
+                insert_planned(&mut planned_ids, &id)?;
+                let raw_content = req_json_str(em, "content_utf8")?;
+                let is_fix_diff = kind == ArtifactKind::PatchDiff;
+                let red =
+                    SecretRedactor::default().redact(raw_content.as_bytes(), is_fix_diff, &[]);
+                // §3.3.5: Any redaction or truncation of a PatchDiff invalidates ValidatedFix.
+                if is_fix_diff && red.required_evidence_destroyed {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "PatchDiff altered by secret redaction or truncation; refusing to seal (§3.3.5)",
+                    ));
+                }
+                let origins = opt_json_str_vec(em, "origins")?
+                    .into_iter()
+                    .map(|s| parse_trust_level_label(&s))
+                    .collect::<Result<Vec<_>>>()?;
+                prepared_extras.push(PreparedExtra {
+                    id,
+                    kind,
+                    bytes: red.redacted_bytes,
+                    origins,
+                });
+            }
+        }
+
+        // A-03: Recompute and verify coverage, references, frozen base, and pure decision matrix
+        // BEFORE writing any artifact to CAS, recording seal_intent, signing, or committing.
+        let policy_spec = PolicySpec {
+            version: bundle.policy_version.clone(),
+            digest: bundle.policy_digest.clone(),
+            max_seal_retries: ctx.max_seal_retries,
+            allow_unverified_guidance_tier3: false,
+            is_watch_mode: false,
+        };
+        precheck_bundle_before_seal(
+            &bundle,
+            &cov_report,
+            &policy_spec,
+            &planned_ids,
+            ctx.frozen_base_assessment.as_ref(),
+        )?;
+
         let mut cas = FsArtifactStore::open(Path::new(cas_root)).map_err(to_napi_err)?;
         let signer =
             Ed25519SealProvider::load_key(Path::new(key_path), key_id).map_err(to_napi_err)?;
@@ -1368,75 +1594,74 @@ impl PolicyEngineState {
             &bundle.attempt_id,
             bundle.budgets_ref.clone(),
             ArtifactKind::StaticEvidence,
-            &budgets_bytes,
+            &budgets_red.redacted_bytes,
             Vec::new(),
             "budget-tracker",
         )?);
 
-        if let (Some(routing_id), Some(routing_val)) =
-            (bundle.routing_ref.clone(), map.get("routing"))
-            && !matches!(routing_val, JcsValue::Null)
-        {
+        if let Some((routing_id, bytes)) = routing_bytes {
             artifacts.push(store_and_link(
                 &mut ledger,
                 &mut cas,
                 &bundle.attempt_id,
                 routing_id,
                 ArtifactKind::StaticEvidence,
-                &to_jcs_bytes(routing_val),
+                &bytes,
                 Vec::new(),
                 "model-router",
             )?);
         }
-        if let (Some(cert_id), Some(cert_val)) = (
-            bundle.static_certificate_ref.clone(),
-            map.get("static_certificate"),
-        ) && !matches!(cert_val, JcsValue::Null)
-        {
+        if let Some((cert_id, bytes)) = cert_bytes {
             artifacts.push(store_and_link(
                 &mut ledger,
                 &mut cas,
                 &bundle.attempt_id,
                 cert_id,
                 ArtifactKind::StaticEvidence,
-                &to_jcs_bytes(cert_val),
+                &bytes,
                 vec![TrustLevel::UntrustedRepo],
                 "static-gate",
             )?);
         }
-        if let Some(JcsValue::Array(extras)) = map.get("extra_artifacts") {
-            for item in extras {
-                let JcsValue::Object(em) = item else {
-                    return Err(NapiError::new(
-                        Status::InvalidArg,
-                        "extra_artifacts items must be objects",
-                    ));
-                };
-                let id = ArtifactId::parse(req_json_str(em, "id")?).map_err(to_napi_err)?;
-                let kind =
-                    parse_artifact_kind_label(req_json_str(em, "kind")?).map_err(to_napi_err)?;
-                let raw_content = req_json_str(em, "content_utf8")?;
-                // Filter secrets before persisting evidence bytes (F-E, §3.3.4).
-                let red = SecretRedactor::default().redact(raw_content.as_bytes(), false, &[]);
-                let origins = opt_json_str_vec(em, "origins")?
-                    .into_iter()
-                    .map(|s| parse_trust_level_label(&s))
-                    .collect::<Result<Vec<_>>>()?;
-                artifacts.push(store_and_link(
-                    &mut ledger,
-                    &mut cas,
-                    &bundle.attempt_id,
-                    id,
-                    kind,
-                    &red.redacted_bytes,
-                    origins,
-                    "seal-artifact",
-                )?);
-            }
+        for extra in prepared_extras {
+            artifacts.push(store_and_link(
+                &mut ledger,
+                &mut cas,
+                &bundle.attempt_id,
+                extra.id,
+                extra.kind,
+                &extra.bytes,
+                extra.origins,
+                "seal-artifact",
+            )?);
         }
         bundle.artifacts = artifacts;
 
-        let (sealed_record, manifest_bytes, seal_bytes) = publish_bundle_atomic(
+        // Build local strict TrustPolicy to run full verify_bundle_offline pre-commit.
+        let mut allowed_keys = BTreeMap::new();
+        allowed_keys.insert(signer.public_key_id().clone(), signer.public_key_bytes());
+        let mut trusted_policies = BTreeMap::new();
+        trusted_policies.insert(
+            (policy_spec.version.clone(), policy_spec.digest.clone()),
+            policy_spec,
+        );
+        let trust_policy = TrustPolicy {
+            allowed_keys,
+            revoked_key_ids: BTreeSet::new(),
+            trusted_policies,
+            max_manifest_bytes: MAX_FFI_JSON_BYTES,
+            max_seal_bytes: 64 * 1024,
+            max_artifact_bytes: MAX_FFI_JSON_BYTES,
+            revocation_state_fresh: true,
+        };
+        let expectations = VerificationExpectations {
+            expected_attempt_id: bundle.attempt_id.clone(),
+            expected_candidate_id: Some(bundle.candidate_id.clone()),
+            expected_repo_revision: Some(bundle.repo_revision.clone()),
+            expected_bundle_digest: None,
+        };
+
+        let (sealed_record, manifest_bytes, seal_bytes) = publish_bundle_atomic_verified(
             &mut ledger,
             &mut cas,
             &signer,
@@ -1444,6 +1669,8 @@ impl PolicyEngineState {
             sealed_at,
             seal_event_id,
             block_event_id,
+            &trust_policy,
+            &expectations,
         )
         .map_err(to_napi_err)?;
 
@@ -1701,15 +1928,65 @@ impl PolicyEngineState {
     }
 }
 
+struct LedgerContainerHook {
+    ledger_path: PathBuf,
+    now_ms: u64,
+}
+
+impl ContainerLifecycleHook for LedgerContainerHook {
+    fn on_container_created(
+        &mut self,
+        attempt_id: &AttemptId,
+        container_id: &str,
+        purpose: &str,
+    ) -> std::result::Result<(), SandboxError> {
+        let mut ledger = SqliteLedgerStore::open(&self.ledger_path)
+            .map_err(|e| SandboxError::DaemonError(format!("open ledger for persist: {e}")))?;
+        ledger
+            .register_sandbox_container(attempt_id, container_id, purpose, self.now_ms)
+            .map_err(|e| SandboxError::DaemonError(format!("persist sandbox container: {e}")))
+    }
+
+    fn on_container_removed(
+        &mut self,
+        container_id: &str,
+    ) -> std::result::Result<(), SandboxError> {
+        let mut ledger = SqliteLedgerStore::open(&self.ledger_path)
+            .map_err(|e| SandboxError::DaemonError(format!("open ledger for removal: {e}")))?;
+        let _ = ledger
+            .mark_sandbox_container_removed(container_id, self.now_ms)
+            .map_err(|e| {
+                SandboxError::DaemonError(format!("mark sandbox container removed: {e}"))
+            })?;
+        Ok(())
+    }
+}
+
 pub(crate) struct SandboxState {
     breaker: CircuitBreaker,
+    verified_canary: Option<VerifiedCanary>,
+    bound_snapshot_root: Option<PathBuf>,
 }
 
 impl SandboxState {
     pub(crate) fn new(failure_threshold: u32, cooldown_ms: f64) -> Result<Self> {
         let cd = validate_safe_u64(cooldown_ms)?;
         let breaker = CircuitBreaker::new(failure_threshold, cd).map_err(to_napi_err)?;
-        Ok(Self { breaker })
+        Ok(Self {
+            breaker,
+            verified_canary: None,
+            bound_snapshot_root: None,
+        })
+    }
+
+    pub(crate) fn bind_session(&mut self, session: &RepoSessionState) -> Result<()> {
+        let canon =
+            validate_existing_snapshot_dir(session.snapshot_dir(), None).map_err(to_napi_err)?;
+        if self.bound_snapshot_root.as_ref() != Some(&canon) {
+            self.verified_canary = None;
+        }
+        self.bound_snapshot_root = Some(canon);
+        Ok(())
     }
 
     pub(crate) fn circuit_breaker_status(&self) -> Result<String> {
@@ -1733,6 +2010,10 @@ impl SandboxState {
 
     pub(crate) fn validate_container_spec_json(&self, spec_json: String) -> Result<bool> {
         let spec = parse_container_spec_str(&spec_json)?;
+        if let Some(root) = self.bound_snapshot_root.as_deref() {
+            let _ = validate_existing_snapshot_dir(Path::new(&spec.repo_ro_host_path), Some(root))
+                .map_err(to_napi_err)?;
+        }
         let _ = BollardContainerEngine::build_create_body(&spec).map_err(to_napi_err)?;
         Ok(true)
     }
@@ -1747,42 +2028,102 @@ impl SandboxState {
                 "run_isolation_canary request must be a JSON object",
             ));
         };
-        let attempt_id =
-            AttemptId::parse(req_json_str(&map, "attempt_id")?).map_err(to_napi_err)?;
-        let canary_name = req_json_str(&map, "canary_name")?;
         let now_ms = req_json_u64(&map, "now_ms")?;
-        let spec_val = map
-            .get("spec")
-            .ok_or_else(|| NapiError::new(Status::InvalidArg, "missing required field 'spec'"))?;
-        let spec = parse_container_spec_value(spec_val)?;
-        let ledger_path = opt_json_str(&map, "ledger_path")?;
-
         let engine = match BollardContainerEngine::connect_local() {
             Ok(e) => e,
             Err(err) => {
+                self.verified_canary = None;
                 self.breaker.disable_session_permanently(err.to_string());
                 self.breaker.record_error(&err, now_ms);
                 return Err(to_napi_err(err));
             }
         };
-        let mut registry = core_sandbox::ResourceRegistry::new();
-        let verified = run_isolation_canary(
-            &engine,
-            &mut registry,
-            &mut self.breaker,
-            &attempt_id,
-            &spec,
-            canary_name,
+        self.run_isolation_canary_with_engine(&engine, &map)
+    }
+
+    fn run_isolation_canary_with_engine(
+        &mut self,
+        engine: &dyn ContainerEngine,
+        map: &BTreeMap<String, JcsValue>,
+    ) -> Result<String> {
+        let attempt_id = AttemptId::parse(req_json_str(map, "attempt_id")?).map_err(to_napi_err)?;
+        let canary_name = req_json_str(map, "canary_name")?;
+        let now_ms = req_json_u64(map, "now_ms")?;
+        let spec_val = map
+            .get("spec")
+            .ok_or_else(|| NapiError::new(Status::InvalidArg, "missing required field 'spec'"))?;
+        let spec = parse_container_spec_value(spec_val)?;
+        let _ = validate_existing_snapshot_dir(
+            Path::new(&spec.repo_ro_host_path),
+            self.bound_snapshot_root.as_deref(),
         )
         .map_err(to_napi_err)?;
+        let ledger_path = opt_json_str(map, "ledger_path")?;
 
+        let mut registry = core_sandbox::ResourceRegistry::new();
+        // A-01: Reconcile any persisted orphaned containers before starting the canary.
         if let Some(lp) = ledger_path {
-            // Reconcile any newly leftover container records if needed.
-            let ledger = SqliteLedgerStore::open(Path::new(lp)).map_err(to_napi_err)?;
-            let _ = ledger
+            let mut ledger = SqliteLedgerStore::open(Path::new(lp)).map_err(to_napi_err)?;
+            let persisted_rows = ledger
                 .list_active_sandbox_containers()
                 .map_err(to_napi_err)?;
+            let persisted_pairs: Vec<(AttemptId, String)> = persisted_rows
+                .into_iter()
+                .map(|(aid, cid, _, _)| (aid, cid))
+                .collect();
+            let rec_report =
+                match registry.reconcile_abandoned_with_persisted(engine, &persisted_pairs) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.verified_canary = None;
+                        self.breaker.disable_session_permanently(format!(
+                            "pre-canary reconciliation failed: {err}"
+                        ));
+                        return Err(to_napi_err(err));
+                    }
+                };
+            for cid in &rec_report.removed_containers {
+                let _ = ledger
+                    .mark_sandbox_container_removed(cid, now_ms)
+                    .map_err(to_napi_err)?;
+            }
         }
+
+        let verified_res = if let Some(lp) = ledger_path {
+            let mut hook = LedgerContainerHook {
+                ledger_path: PathBuf::from(lp),
+                now_ms,
+            };
+            run_isolation_canary_with_hook(
+                engine,
+                &mut registry,
+                &mut self.breaker,
+                &attempt_id,
+                &spec,
+                canary_name,
+                &mut hook,
+            )
+        } else {
+            let mut hook = NoopLifecycleHook;
+            run_isolation_canary_with_hook(
+                engine,
+                &mut registry,
+                &mut self.breaker,
+                &attempt_id,
+                &spec,
+                canary_name,
+                &mut hook,
+            )
+        };
+        let verified = match verified_res {
+            Ok(v) => v,
+            Err(err) => {
+                self.verified_canary = None;
+                return Err(to_napi_err(err));
+            }
+        };
+        // A-01: Retain VerifiedCanary so run_sandbox_check reuses it for matching profiles.
+        self.verified_canary = Some(verified.clone());
 
         let mut report = BTreeMap::new();
         report.insert(
@@ -1854,62 +2195,7 @@ impl SandboxState {
                 "run_sandbox_check request must be a JSON object",
             ));
         };
-        let purpose = req_json_str(&map, "purpose")?;
-        if !matches!(purpose, "mitigation" | "reachability" | "fix") {
-            return Err(NapiError::new(
-                Status::InvalidArg,
-                "purpose must be 'mitigation', 'reachability', or 'fix'",
-            ));
-        }
-        let attempt_id =
-            AttemptId::parse(req_json_str(&map, "attempt_id")?).map_err(to_napi_err)?;
-        let container_name = req_json_str(&map, "container_name")?;
         let now_ms = req_json_u64(&map, "now_ms")?;
-        let spec_val = map
-            .get("spec")
-            .ok_or_else(|| NapiError::new(Status::InvalidArg, "missing required field 'spec'"))?;
-        let spec = parse_container_spec_value(spec_val)?;
-        spec.validate().map_err(to_napi_err)?;
-
-        // Check circuit breaker before attempting daemon connection (W-F, X-09).
-        let _ = self.breaker.before_call(now_ms).map_err(to_napi_err)?;
-
-        // Optional patch validation for `purpose == "fix"` before touching Docker.
-        let mut applied_patch_digest: Option<String> = None;
-        if purpose == "fix"
-            && let Some(JcsValue::Object(pd)) = map.get("patch_diff")
-        {
-            let unified_diff = req_json_str(pd, "unified_diff")?.as_bytes().to_vec();
-            let allowed_paths: BTreeSet<String> =
-                opt_json_str_vec(pd, "allowed_paths")?.into_iter().collect();
-            let base_files_obj = match pd.get("base_files") {
-                Some(JcsValue::Object(bm)) => bm,
-                _ => {
-                    return Err(NapiError::new(
-                        Status::InvalidArg,
-                        "patch_diff.base_files must be an object",
-                    ));
-                }
-            };
-            let mut base_files = BTreeMap::new();
-            for (k, v) in base_files_obj {
-                let JcsValue::String(s) = v else {
-                    return Err(NapiError::new(
-                        Status::InvalidArg,
-                        "patch_diff.base_files values must be strings",
-                    ));
-                };
-                base_files.insert(k.clone(), s.as_bytes().to_vec());
-            }
-            let diff = AuthorizedPatchDiff {
-                unified_diff,
-                allowed_paths,
-            };
-            let applied = validate_and_apply_diff(&base_files, &diff, &SecretRedactor::default())
-                .map_err(to_napi_err)?;
-            applied_patch_digest = Some(applied.applied_tree_digest.as_str().to_owned());
-        }
-
         let engine = match BollardContainerEngine::connect_local() {
             Ok(e) => e,
             Err(err) => {
@@ -1917,6 +2203,39 @@ impl SandboxState {
                 return Err(to_napi_err(err));
             }
         };
+        self.run_sandbox_check_with_engine(engine, &map)
+    }
+
+    fn run_sandbox_check_with_engine<E: ContainerEngine>(
+        &mut self,
+        engine: E,
+        map: &BTreeMap<String, JcsValue>,
+    ) -> Result<String> {
+        let purpose = req_json_str(map, "purpose")?;
+        if !matches!(purpose, "mitigation" | "reachability" | "fix") {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "purpose must be 'mitigation', 'reachability', or 'fix'",
+            ));
+        }
+        let attempt_id = AttemptId::parse(req_json_str(map, "attempt_id")?).map_err(to_napi_err)?;
+        let container_name = req_json_str(map, "container_name")?;
+        let now_ms = req_json_u64(map, "now_ms")?;
+        let ledger_path = opt_json_str(map, "ledger_path")?;
+        let spec_val = map
+            .get("spec")
+            .ok_or_else(|| NapiError::new(Status::InvalidArg, "missing required field 'spec'"))?;
+        let spec = parse_container_spec_value(spec_val)?;
+        spec.validate().map_err(to_napi_err)?;
+        let _ = validate_existing_snapshot_dir(
+            Path::new(&spec.repo_ro_host_path),
+            self.bound_snapshot_root.as_deref(),
+        )
+        .map_err(to_napi_err)?;
+
+        // Check circuit breaker before attempting patch materialization or daemon calls (W-F, X-09).
+        let _ = self.breaker.before_call(now_ms).map_err(to_napi_err)?;
+
         let eval_ctx_val = match map.get("eval_ctx") {
             Some(JcsValue::Object(m)) => m,
             _ => {
@@ -1932,8 +2251,8 @@ impl SandboxState {
             .transpose()
             .map_err(to_napi_err)?;
         let subject = match req_json_str(eval_ctx_val, "subject")? {
-            "Base" => core_policy::VerdictSubject::Base,
-            "Patched" => core_policy::VerdictSubject::Patched,
+            "Base" => VerdictSubject::Base,
+            "Patched" => VerdictSubject::Patched,
             _ => {
                 return Err(NapiError::new(
                     Status::InvalidArg,
@@ -1953,6 +2272,75 @@ impl SandboxState {
             Sha256Digest::parse(req_json_str(eval_ctx_val, "environment_digest")?)
                 .map_err(to_napi_err)?;
         let reproducible = req_json_bool(eval_ctx_val, "reproducible")?;
+
+        // A-07: Validate patch_diff against the immutable snapshot dir (NEVER caller base_files),
+        // materialize an ephemeral patched copy, and mount THAT copy (cleaned up on drop).
+        let has_patch_diff =
+            matches!(map.get("patch_diff"), Some(v) if !matches!(v, JcsValue::Null));
+        if has_patch_diff && purpose != "fix" {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "patch_diff is only permitted when purpose == 'fix'",
+            ));
+        }
+        if purpose == "fix" && subject == VerdictSubject::Patched && !has_patch_diff {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "purpose == 'fix' with subject == 'Patched' requires patch_diff",
+            ));
+        }
+        if purpose == "fix" && subject == VerdictSubject::Base && has_patch_diff {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "patch_diff must not be supplied when subject == 'Base'",
+            ));
+        }
+        let mut applied_patch_digest: Option<String> = None;
+        let mut _patched_dir_guard: Option<EphemeralPatchedDir> = None;
+        let mut effective_spec = spec.clone();
+        if purpose == "fix" && has_patch_diff {
+            let Some(JcsValue::Object(pd)) = map.get("patch_diff") else {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "patch_diff must be an object",
+                ));
+            };
+            // Strictly reject caller-supplied base_files or unknown fields.
+            expect_exact_keys(pd, &["unified_diff", "allowed_paths"])?;
+            let unified_diff = req_json_str(pd, "unified_diff")?.as_bytes().to_vec();
+            let allowed_paths: BTreeSet<String> =
+                opt_json_str_vec(pd, "allowed_paths")?.into_iter().collect();
+            let (snapshot_files, executable_paths) = read_snapshot_files(
+                Path::new(&spec.repo_ro_host_path),
+                self.bound_snapshot_root.as_deref(),
+            )
+            .map_err(to_napi_err)?;
+            let diff = AuthorizedPatchDiff {
+                unified_diff,
+                allowed_paths,
+            };
+            let applied =
+                validate_and_apply_diff(&snapshot_files, &diff, &SecretRedactor::default())
+                    .map_err(to_napi_err)?;
+            if tree_digest != applied.applied_tree_digest {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "eval_ctx.tree_digest does not match applied patched tree digest",
+                ));
+            }
+            if patch_digest.as_ref() != Some(&applied.diff_digest) {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "eval_ctx.patch_digest does not match applied diff digest",
+                ));
+            }
+            let patched_dir = materialize_ephemeral_patched_dir(&applied, &executable_paths)
+                .map_err(to_napi_err)?;
+            effective_spec.repo_ro_host_path = patched_dir.path().to_string_lossy().into_owned();
+            effective_spec.validate().map_err(to_napi_err)?;
+            applied_patch_digest = Some(applied.applied_tree_digest.as_str().to_owned());
+            _patched_dir_guard = Some(patched_dir);
+        }
 
         let oracle_val = match map.get("oracle") {
             Some(JcsValue::Object(m)) => m,
@@ -2020,18 +2408,39 @@ impl SandboxState {
             reproducible,
         };
 
-        // Delegate to `SandboxRunner`, which enforces verified startup canary (X-09).
-        let mut runner = SandboxRunner::new(engine, self.breaker.clone());
-        let eval_res = runner.execute_verified_run(
-            now_ms,
-            &attempt_id,
-            container_name,
-            &spec,
-            &eval_ctx,
-            &oracle,
-            observation.as_ref(),
-        );
+        // A-01: Reuse stored VerifiedCanary and invalidate if profile_digest changes.
+        let mut runner = SandboxRunner::new(engine, self.breaker.clone())
+            .with_verified_canary(self.verified_canary.clone());
+        let eval_res = if let Some(lp) = ledger_path {
+            let mut hook = LedgerContainerHook {
+                ledger_path: PathBuf::from(lp),
+                now_ms,
+            };
+            runner.execute_verified_run_with_hook(
+                now_ms,
+                &attempt_id,
+                container_name,
+                &effective_spec,
+                &eval_ctx,
+                &oracle,
+                observation.as_ref(),
+                &mut hook,
+            )
+        } else {
+            let mut hook = NoopLifecycleHook;
+            runner.execute_verified_run_with_hook(
+                now_ms,
+                &attempt_id,
+                container_name,
+                &effective_spec,
+                &eval_ctx,
+                &oracle,
+                observation.as_ref(),
+                &mut hook,
+            )
+        };
         self.breaker = runner.circuit_breaker().clone();
+        self.verified_canary = runner.verified_canary().cloned();
         let eval = eval_res.map_err(to_napi_err)?;
 
         let mut out = BTreeMap::new();
@@ -2292,7 +2701,368 @@ fn parse_trust_policy_json(raw: &str) -> Result<TrustPolicy> {
     })
 }
 
+fn precheck_bundle_before_seal(
+    bundle: &EvidenceBundle,
+    coverage_report: &core_policy::CoverageReport,
+    policy_spec: &PolicySpec,
+    planned_artifact_ids: &BTreeSet<ArtifactId>,
+    frozen_base: Option<&BaseAssessmentSnapshot>,
+) -> Result<()> {
+    let ensure_present = |id: &ArtifactId| -> Result<()> {
+        if planned_artifact_ids.contains(id) {
+            Ok(())
+        } else {
+            Err(NapiError::new(
+                Status::InvalidArg,
+                format!("bundle references missing artifact '{}'", id.as_str()),
+            ))
+        }
+    };
+    for opt_ref in [
+        bundle.static_certificate_ref.as_ref(),
+        bundle.mitigation.dominance_ref.as_ref(),
+        bundle.mitigation.all_paths_ref.as_ref(),
+        bundle.patch.application_ref.as_ref(),
+        bundle.regression_scope_ref.as_ref(),
+        bundle.routing_ref.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure_present(opt_ref)?;
+    }
+    for fact in &bundle.facts {
+        if fact.status == FactStatus::Admissible
+            && (fact.evidence_refs.is_empty()
+                || !core_policy::decision::is_claim_origin_compatible(fact.claim, fact.origin))
+        {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "inadmissible fact claim/origin or empty evidence_refs",
+            ));
+        }
+        for r in &fact.evidence_refs {
+            ensure_present(r)?;
+        }
+    }
+    for r in &bundle.base_assessment.evidence_refs {
+        ensure_present(r)?;
+    }
+    for run in bundle
+        .runs
+        .iter()
+        .chain(&bundle.before_security.runs)
+        .chain(&bundle.before_regression.runs)
+        .chain(&bundle.after_security.runs)
+        .chain(&bundle.after_regression.runs)
+    {
+        ensure_present(&run.expected_ref)?;
+        if let Some(obs) = &run.observed_ref {
+            ensure_present(obs)?;
+        }
+    }
+    for rem in &bundle.remediation {
+        match rem {
+            RemediationAdvice::Tier1Upgrade { .. } => {}
+            RemediationAdvice::Tier2VerifiedPatch { patch_ref, .. } => {
+                ensure_present(patch_ref)?;
+            }
+            RemediationAdvice::Tier3UnverifiedGuidance { guidance_ref } => {
+                ensure_present(guidance_ref)?;
+            }
+        }
+    }
+    for caveat in &bundle.caveats {
+        ensure_present(&caveat.evidence_id)?;
+    }
+
+    let recomputed_cov = recompute_coverage_status(coverage_report);
+    if recomputed_cov != bundle.coverage_status {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "bundle.coverage_status does not match recomputed coverage_report",
+        ));
+    }
+    let runs_by_id: BTreeMap<NonEmptyString, core_policy::RunRecord> = bundle
+        .runs
+        .iter()
+        .map(|r| (r.run_id.clone(), r.clone()))
+        .collect();
+    let control_run = bundle
+        .mitigation
+        .control_run_ref
+        .as_ref()
+        .and_then(|rid| runs_by_id.get(rid).cloned());
+    if bundle.mitigation.control_run_ref.is_some() && control_run.is_none() {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "mitigation.control_run_ref not found in bundle.runs",
+        ));
+    }
+    let fix_comparison = if bundle.patch.status == PatchStatus::Validated {
+        let comparison_id = bundle.comparison_id.clone().ok_or_else(|| {
+            NapiError::new(Status::InvalidArg, "ValidatedFix missing comparison_id")
+        })?;
+        let diff_digest = bundle.patch.diff_digest.clone().ok_or_else(|| {
+            NapiError::new(Status::InvalidArg, "ValidatedFix missing diff_digest")
+        })?;
+        let applied_tree_digest = bundle.patch.applied_tree_digest.clone().ok_or_else(|| {
+            NapiError::new(
+                Status::InvalidArg,
+                "ValidatedFix missing applied_tree_digest",
+            )
+        })?;
+        Some(FixComparisonInput {
+            comparison_id,
+            diff_digest,
+            applied_tree_digest,
+            before_security: bundle.before_security.clone(),
+            before_regression: bundle.before_regression.clone(),
+            after_security: bundle.after_security.clone(),
+            after_regression: bundle.after_regression.clone(),
+        })
+    } else {
+        None
+    };
+    let obligations: Vec<ObligationState> = bundle
+        .obligations
+        .iter()
+        .map(|o| ObligationState {
+            name: o.name.clone(),
+            open: o.open,
+            required_for_dismissal: o.required_for_dismissal,
+            affected_by_failure: o.affected_by_failure,
+        })
+        .collect();
+    let decision_input = DecisionInput {
+        attempt_id: bundle.attempt_id.clone(),
+        candidate_id: bundle.candidate_id.clone(),
+        repo_revision: bundle.repo_revision.clone(),
+        base_tree_digest: bundle.base_tree_digest.clone(),
+        scope_digest: bundle.scope_digest.clone(),
+        target_resolution: bundle.target_resolution,
+        target_symbol_id: bundle.target_symbol_id.clone(),
+        policy: policy_spec.clone(),
+        coverage: coverage_report.clone(),
+        facts: bundle.facts.clone(),
+        obligations,
+        incidents: bundle.incidents.clone(),
+        static_only: bundle.static_only,
+        mitigation: Some(MitigationEvidence {
+            invoked_and_anchored: bundle.mitigation.invoked_and_anchored,
+            validated_path_count: usize::try_from(bundle.mitigation.validated_path_count)
+                .map_err(|_| NapiError::new(Status::InvalidArg, "validated_path_count overflow"))?,
+            dominance_ref: bundle.mitigation.dominance_ref.clone(),
+            all_paths_ref: bundle.mitigation.all_paths_ref.clone(),
+            control_run,
+            status: bundle.mitigation.status,
+        }),
+        frozen_base_assessment: None,
+        patch_status: bundle.patch.status,
+        fix_comparison,
+        remediation: bundle.remediation.clone(),
+        caveats: bundle.caveats.clone(),
+        uncertainty_reasons: bundle.uncertainty_reasons.clone(),
+    };
+    let reproduced = PureDecisionEngine
+        .evaluate(&decision_input)
+        .map_err(to_napi_err)?;
+
+    if let Some(fb) = frozen_base
+        && (fb.rule_id != reproduced.base_assessment.rule_id
+            || fb.verdict != reproduced.base_assessment.verdict
+            || fb.proof_origin != reproduced.base_assessment.proof_origin)
+    {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "recomputed base_assessment disagrees with frozen_base_assessment in ledger",
+        ));
+    }
+
+    let mismatch = if reproduced.verdict != bundle.verdict {
+        Some("verdict")
+    } else if reproduced.subject != bundle.subject {
+        Some("subject")
+    } else if reproduced.decision_rule_id != bundle.decision_rule_id {
+        Some("decision_rule_id")
+    } else if reproduced.proof_origin != bundle.proof_origin {
+        Some("proof_origin")
+    } else if reproduced.advisory != bundle.advisory {
+        Some("advisory")
+    } else if reproduced.review_required != bundle.review_required {
+        Some("review_required")
+    } else if reproduced.base_assessment != bundle.base_assessment {
+        Some("base_assessment")
+    } else if reproduced.mitigation_status != bundle.mitigation.status {
+        Some("mitigation.status")
+    } else if reproduced.patch_status != bundle.patch.status {
+        Some("patch.status")
+    } else if bundle.verdict == FinalVerdict::ValidatedFix {
+        if bundle.base_assessment.verdict != FinalVerdict::DemonstratedImpact {
+            Some("ValidatedFix without DemonstratedImpact base")
+        } else if frozen_base.is_none() {
+            Some("ValidatedFix without frozen_base_assessment in ledger")
+        } else {
+            None
+        }
+    } else if (bundle.mitigation.status == MitigationStatus::NotInvoked
+        && bundle.mitigation.invoked_and_anchored)
+        || (bundle.mitigation.status != MitigationStatus::NotInvoked
+            && !bundle.mitigation.invoked_and_anchored)
+    {
+        Some("mitigation status inconsistency")
+    } else if reproduced.remediation != bundle.remediation {
+        Some("remediation")
+    } else if reproduced.uncertainty_reasons != bundle.uncertainty_reasons {
+        Some("uncertainty_reasons")
+    } else {
+        None
+    };
+    if let Some(field) = mismatch {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            format!("pre-commit decision mismatch on '{field}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly parses an HTTP/HTTPS destination URL and returns `true` ONLY when its host is
+/// canonical `127.0.0.1`, `[::1]`, or `localhost` (rejects userinfo `@`, backslash, `%` in
+/// authority, non-HTTP(S) schemes, control chars, and non-canonical IPv4/IPv6 aliases).
+fn is_strict_loopback_destination(raw: &str) -> Result<bool> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || raw.contains('\\')
+    {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "destination URL must be a clean HTTP/HTTPS URL without whitespace, control bytes, or backslash",
+        ));
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "destination URL must include explicit http:// or https:// scheme",
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "destination URL scheme must be http or https",
+        ));
+    }
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('%')
+        || !authority.is_ascii()
+    {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "destination URL authority must be non-empty ASCII without userinfo '@' or '%'",
+        ));
+    }
+
+    if let Some(inner) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after)) = inner.split_once(']') else {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "malformed bracketed IPv6 host in destination URL",
+            ));
+        };
+        if ipv6_host.is_empty() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "empty IPv6 host in destination URL",
+            ));
+        }
+        if !after.is_empty() {
+            let Some(port_s) = after.strip_prefix(':') else {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "unexpected trailing characters after IPv6 host",
+                ));
+            };
+            validate_url_port(port_s)?;
+        }
+        ipv6_host.parse::<std::net::Ipv6Addr>().map_err(|_| {
+            NapiError::new(
+                Status::InvalidArg,
+                "invalid bracketed IPv6 literal in destination URL",
+            )
+        })?;
+        return Ok(ipv6_host == "::1");
+    }
+
+    if authority.contains(']') {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "unmatched ']' in destination URL authority",
+        ));
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "multiple ':' in destination URL authority",
+                ));
+            }
+            (h, Some(p))
+        }
+        None => (authority, None),
+    };
+    if let Some(p) = port_opt {
+        validate_url_port(p)?;
+    }
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "invalid host characters in destination URL",
+        ));
+    }
+    Ok(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+}
+
+fn validate_url_port(port_s: &str) -> Result<()> {
+    if port_s.is_empty()
+        || port_s.len() > 5
+        || port_s.starts_with('0')
+        || !port_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "invalid port in destination URL",
+        ));
+    }
+    let port: u16 = port_s
+        .parse()
+        .map_err(|_| NapiError::new(Status::InvalidArg, "port out of range in destination URL"))?;
+    if port == 0 {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "port 0 is forbidden in destination URL",
+        ));
+    }
+    Ok(())
+}
+
 fn expect_exact_keys(map: &BTreeMap<String, JcsValue>, required: &[&str]) -> Result<()> {
+    expect_allowed_keys(map, required, &[])
+}
+
+fn expect_allowed_keys(
+    map: &BTreeMap<String, JcsValue>,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<()> {
     for &key in required {
         if !map.contains_key(key) {
             return Err(NapiError::new(
@@ -2302,7 +3072,7 @@ fn expect_exact_keys(map: &BTreeMap<String, JcsValue>, required: &[&str]) -> Res
         }
     }
     for key in map.keys() {
-        if !required.contains(&key.as_str()) {
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
             return Err(NapiError::new(
                 Status::InvalidArg,
                 format!("unknown field '{key}'"),
@@ -2424,6 +3194,20 @@ fn parse_container_spec_value(val: &JcsValue) -> Result<HardenedContainerSpec> {
             "container spec must be a JSON object",
         ));
     };
+    expect_allowed_keys(
+        map,
+        &[
+            "image_digest_ref",
+            "argv",
+            "uid",
+            "gid",
+            "repo_ro_host_path",
+            "session_id",
+            "attempt_id",
+            "purpose",
+        ],
+        &["quotas", "env"],
+    )?;
     let image = req_json_str(map, "image_digest_ref")?;
     let argv_arr = opt_json_str_vec(map, "argv")?;
     if argv_arr.is_empty() {
@@ -2440,14 +3224,88 @@ fn parse_container_spec_value(val: &JcsValue) -> Result<HardenedContainerSpec> {
     let sess_id = SessionId::parse(req_json_str(map, "session_id")?).map_err(to_napi_err)?;
     let att_id = AttemptId::parse(req_json_str(map, "attempt_id")?).map_err(to_napi_err)?;
     let purpose = req_json_str(map, "purpose")?;
+    let quotas = match map.get("quotas") {
+        None | Some(JcsValue::Null) => ResourceQuotas::default_p0(),
+        Some(JcsValue::Object(qm)) => {
+            expect_exact_keys(
+                qm,
+                &[
+                    "cpu_quota_us",
+                    "cpu_period_us",
+                    "memory_bytes",
+                    "pids_limit",
+                    "work_tmpfs_bytes",
+                    "work_tmpfs_noexec",
+                    "max_output_bytes",
+                    "timeout_ms",
+                ],
+            )?;
+            let max_output_bytes = usize::try_from(req_json_u64(qm, "max_output_bytes")?)
+                .map_err(|_| NapiError::new(Status::InvalidArg, "invalid max_output_bytes"))?;
+            let q = ResourceQuotas {
+                cpu_quota_us: req_json_int(qm, "cpu_quota_us")?,
+                cpu_period_us: req_json_int(qm, "cpu_period_us")?,
+                memory_bytes: req_json_u64(qm, "memory_bytes")?,
+                pids_limit: req_json_int(qm, "pids_limit")?,
+                work_tmpfs_bytes: req_json_u64(qm, "work_tmpfs_bytes")?,
+                work_tmpfs_noexec: req_json_bool(qm, "work_tmpfs_noexec")?,
+                max_output_bytes,
+                timeout_ms: req_json_u64(qm, "timeout_ms")?,
+            };
+            q.validate().map_err(to_napi_err)?;
+            q
+        }
+        _ => {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "field 'quotas' must be an object or null",
+            ));
+        }
+    };
+    let mut env = BTreeMap::new();
+    match map.get("env") {
+        None | Some(JcsValue::Null) => {}
+        Some(JcsValue::Object(em)) => {
+            for (k, v) in em {
+                if k.is_empty()
+                    || k.contains('=')
+                    || k.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+                {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        format!("invalid env key '{k}'"),
+                    ));
+                }
+                let JcsValue::String(s) = v else {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        format!("env value for '{k}' must be a string"),
+                    ));
+                };
+                if s.contains('\0') {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        format!("env value for '{k}' must not contain NUL"),
+                    ));
+                }
+                env.insert(k.clone(), s.clone());
+            }
+        }
+        _ => {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "field 'env' must be an object or null",
+            ));
+        }
+    }
     HardenedContainerSpec::build(
         image,
         argv_arr,
         uid,
         gid,
         Path::new(repo_ro),
-        ResourceQuotas::default_p0(),
-        BTreeMap::new(),
+        quotas,
+        env,
         &sess_id,
         &att_id,
         purpose,
@@ -2735,7 +3593,7 @@ mod tests {
                 .is_err()
         );
         let remote_auth = format!(
-            r#"{{"operation":"ModelCall","destination":"https://api.example.com","is_local_loopback":false,"method":"POST","session_id":"sess-1","payload_digest_hex":"{payload_dg}","nonce":"n-rem","expires_at_ms":10000}}"#
+            r#"{{"operation":"ModelCall","destination":"https://api.example.com","method":"POST","session_id":"sess-1","payload_digest_hex":"{payload_dg}","nonce":"n-rem","expires_at_ms":10000}}"#
         );
         assert!(policy.issue_single_use_network_auth(remote_auth).unwrap());
         assert!(
@@ -2753,7 +3611,7 @@ mod tests {
                 .is_err()
         );
         let local_auth = format!(
-            r#"{{"operation":"ModelCall","destination":"http://127.0.0.1:11434","is_local_loopback":true,"method":"POST","session_id":"sess-1","payload_digest_hex":"{payload_dg}","nonce":"n-loc","expires_at_ms":10000}}"#
+            r#"{{"operation":"ModelCall","destination":"http://127.0.0.1:11434","method":"POST","session_id":"sess-1","payload_digest_hex":"{payload_dg}","nonce":"n-loc","expires_at_ms":10000}}"#
         );
         assert!(policy.issue_single_use_network_auth(local_auth).unwrap());
         assert!(
@@ -2816,5 +3674,896 @@ mod tests {
             );
             assert!(sb.breaker.consecutive_failures() >= 1);
         }
+    }
+
+    fn temp_bridge_dir(tag: &str) -> PathBuf {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lynceus-bridge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn advance_bridge_to_sealing(policy: &PolicyEngineState, lp: &str, att: &str) -> u64 {
+        policy.create_attempt(lp.into(), att.into(), 2).unwrap();
+        let dg = "a".repeat(64);
+        policy
+            .submit_transition(
+                lp.into(),
+                format!(r#"{{"attempt_id":"{att}","event_id":"e1","expected_state":"Queued","expected_seq":0,"payload_digest":"{dg}","event":"StartAnalysis"}}"#),
+                "{}".into(),
+            )
+            .unwrap();
+        policy
+            .submit_transition(
+                lp.into(),
+                format!(r#"{{"attempt_id":"{att}","event_id":"e2","expected_state":"Analyzing","expected_seq":1,"payload_digest":"{dg}","event":"AnalysisCompleted"}}"#),
+                r#"{"coverage_complete":true}"#.into(),
+            )
+            .unwrap();
+        let raw = policy
+            .submit_transition(
+                lp.into(),
+                format!(r#"{{"attempt_id":"{att}","event_id":"e3","expected_state":"Deciding","expected_seq":2,"payload_digest":"{dg}","event":"DecideNext"}}"#),
+                r#"{"fix_check_eligible":false}"#.into(),
+            )
+            .unwrap();
+        let parsed = parse_strict_json(raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap();
+        let JcsValue::Object(m) = parsed else {
+            panic!("expected object");
+        };
+        let JcsValue::Object(ctx) = m.get("context").unwrap() else {
+            panic!("expected context");
+        };
+        req_json_u64(ctx, "frozen_seq").unwrap()
+    }
+
+    fn minimal_coverage_json(att: &str) -> String {
+        format!(
+            r#"{{
+                "report_id":"cov-{att}",
+                "entry_inventory_verified":false,
+                "partial":false,
+                "checks":[
+                    {{"obligation":"FilesAndConfigurations","subject_id":"m1","result":"Failed","relevance":"Relevant","evidence_refs":["cov-{att}"],"reason":"gap"}}
+                ],
+                "dependencies":[],
+                "issues":[]
+            }}"#
+        )
+    }
+
+    #[test]
+    fn a_02_submit_transition_blocks_complete_sealing_and_forged_base_assessment() {
+        let dir = temp_bridge_dir("a02");
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+        let dg = "a".repeat(64);
+        let _ = advance_bridge_to_sealing(&policy, &lp, "att-a02-seal");
+
+        // CompleteSealing with seal_commit_succeeded: true MUST be rejected via submit_transition.
+        assert!(
+            policy
+                .submit_transition(
+                    lp.clone(),
+                    format!(r#"{{"attempt_id":"att-a02-seal","event_id":"e-forge-fin","expected_state":"Sealing","expected_seq":3,"payload_digest":"{dg}","event":"CompleteSealing"}}"#),
+                    r#"{"seal_commit_succeeded":true}"#.into(),
+                )
+                .is_err()
+        );
+        // CompleteSealing with seal_commit_succeeded: false MUST also be rejected via submit_transition.
+        assert!(
+            policy
+                .submit_transition(
+                    lp.clone(),
+                    format!(r#"{{"attempt_id":"att-a02-seal","event_id":"e-forge-blk","expected_state":"Sealing","expected_seq":3,"payload_digest":"{dg}","event":"CompleteSealing"}}"#),
+                    r#"{"seal_commit_succeeded":false}"#.into(),
+                )
+                .is_err()
+        );
+        let st = policy
+            .load_attempt_state(lp.clone(), "att-a02-seal".into())
+            .unwrap();
+        assert!(st.contains(r#""state":"Sealing""#), "state mutated: {st}");
+
+        // Forged base_assessment on FixStarted without Rust-evaluated R-Impact MUST be rejected.
+        policy
+            .create_attempt(lp.clone(), "att-a02-fix".into(), 2)
+            .unwrap();
+        policy
+            .submit_transition(
+                lp.clone(),
+                format!(r#"{{"attempt_id":"att-a02-fix","event_id":"e1","expected_state":"Queued","expected_seq":0,"payload_digest":"{dg}","event":"StartAnalysis"}}"#),
+                "{}".into(),
+            )
+            .unwrap();
+        policy
+            .submit_transition(
+                lp.clone(),
+                format!(r#"{{"attempt_id":"att-a02-fix","event_id":"e2","expected_state":"Analyzing","expected_seq":1,"payload_digest":"{dg}","event":"AnalysisCompleted"}}"#),
+                r#"{"coverage_complete":true}"#.into(),
+            )
+            .unwrap();
+        assert!(
+            policy
+                .submit_transition(
+                    lp.clone(),
+                    format!(r#"{{"attempt_id":"att-a02-fix","event_id":"e3-forge","expected_state":"Deciding","expected_seq":2,"payload_digest":"{dg}","event":"DecideNext"}}"#),
+                    r#"{"fix_check_eligible":true,"base_assessment":{"rule_id":"R-Impact","verdict":"DemonstratedImpact","proof_origin":"RuntimeObserved"}}"#.into(),
+                )
+                .is_err(),
+            "expected forged base_assessment rejected when Rust never evaluated R-Impact"
+        );
+        let fix_st = policy.load_attempt_state(lp, "att-a02-fix".into()).unwrap();
+        assert!(
+            fix_st.contains(r#""state":"Deciding""#),
+            "fix state mutated: {fix_st}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_03_seal_and_publish_validates_decision_inventory_redacts_budgets_and_patch_diff() {
+        let dir = temp_bridge_dir("a03");
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let cas = dir.join("cas").to_string_lossy().into_owned();
+        let key_path = dir.join("op.key").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+        policy
+            .init_operator_key(key_path.clone(), "op-1".into())
+            .unwrap();
+
+        let att = "att-a03";
+        let frozen_seq = advance_bridge_to_sealing(&policy, &lp, att);
+        let rev = "b".repeat(40);
+        let tree = "c".repeat(64);
+        let pol_dg = "d".repeat(64);
+        let cov_json = minimal_coverage_json(att);
+        let secret = "ghp_1234567890abcdefghijklmnopqrstuvwx";
+
+        let base_bundle = |verdict: &str,
+                           rule_id: &str,
+                           advisory: bool,
+                           review_required: bool,
+                           base_verdict: &str,
+                           base_rule: &str| {
+            format!(
+                r#"{{
+                    "schema_version":"lynceus-bundle/v3.1",
+                    "attempt_id":"{att}",
+                    "candidate_id":"cand-1",
+                    "source_type":"Sarif",
+                    "source_record_digest":"{tree}",
+                    "repo_id":"repo-1",
+                    "repo_revision":"{rev}",
+                    "base_tree_digest":"{tree}",
+                    "scope_digest":"{tree}",
+                    "target_resolution":"Resolved",
+                    "target_symbol_id":"sym-1",
+                    "policy_version":"v3.1",
+                    "policy_digest":"{pol_dg}",
+                    "decision_rule_id":"{rule_id}",
+                    "isolation_profile":"core-napi",
+                    "static_only":true,
+                    "verdict":"{verdict}",
+                    "subject":"Base",
+                    "advisory":{advisory},
+                    "review_required":{review_required},
+                    "proof_origin":"None",
+                    "base_assessment":{{"verdict":"{base_verdict}","proof_origin":"None","rule_id":"{base_rule}","evidence_refs":[]}},
+                    "facts":[],
+                    "caveats":[],
+                    "uncertainty_reasons":[{{"code":"CoverageGap","subject":"coverage","evidence_id":"coverage_report","affected_claims":[]}}],
+                    "coverage_status":"Incomplete",
+                    "coverage_assumptions":[],
+                    "coverage_report_ref":"cov-{att}",
+                    "validated_path_ids":[],
+                    "static_certificate_ref":null,
+                    "mitigation_symbol_id":null,
+                    "mitigation":{{"status":"NotInvoked","invoked_and_anchored":false,"validated_path_count":0,"dominance_ref":null,"all_paths_ref":null,"control_run_ref":null}},
+                    "patch":{{"status":"NotRequested","diff_digest":null,"applied_tree_digest":null,"application_ref":null}},
+                    "remediation":[],
+                    "comparison_id":null,
+                    "regression_scope_ref":null,
+                    "before":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}}}},
+                    "after":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}}}},
+                    "runs":[],
+                    "incidents":[],
+                    "obligations":[],
+                    "budgets_ref":"budgets-{att}",
+                    "routing_ref":null,
+                    "transitions_ref":"transitions-{att}",
+                    "frozen_seq":{frozen_seq},
+                    "artifacts":[]
+                }}"#
+            )
+        };
+
+        // 1. Forged verdict (DismissedUnreachable on Incomplete coverage with zero facts) MUST fail closed.
+        let forged_req = format!(
+            r#"{{
+                "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-1",
+                "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                "seal_event_id":"e-s1","block_event_id":"e-b1",
+                "bundle":{},
+                "coverage_report":{cov_json},
+                "budgets":{{"max_steps":1,"used_steps":0}}
+            }}"#,
+            base_bundle(
+                "DismissedUnreachable",
+                "R-Absence",
+                true,
+                false,
+                "DismissedUnreachable",
+                "R-Absence"
+            )
+        );
+        assert!(
+            policy.seal_and_publish(forged_req).is_err(),
+            "forged DismissedUnreachable verdict must be rejected before commit"
+        );
+        let st = policy.load_attempt_state(lp.clone(), att.into()).unwrap();
+        assert!(
+            st.contains(r#""state":"Sealing""#),
+            "unexpected state: {st}"
+        );
+
+        // 2. BundleManifest / SealEnvelope in extra_artifacts MUST be rejected.
+        for bad_kind in ["BundleManifest", "SealEnvelope"] {
+            let req = format!(
+                r#"{{
+                    "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-1",
+                    "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                    "seal_event_id":"e-s2","block_event_id":"e-b2",
+                    "bundle":{},
+                    "coverage_report":{cov_json},
+                    "budgets":{{"max_steps":1,"used_steps":0}},
+                    "extra_artifacts":[{{"id":"evil-art","kind":"{bad_kind}","content_utf8":"{{}}","origins":[]}}]
+                }}"#,
+                base_bundle(
+                    "NeedsHumanReview",
+                    "R-Default",
+                    false,
+                    true,
+                    "NeedsHumanReview",
+                    "R-Default"
+                )
+            );
+            assert!(
+                policy.seal_and_publish(req).is_err(),
+                "{bad_kind} must be rejected in extra_artifacts"
+            );
+        }
+
+        // 3. PatchDiff containing a secret MUST be refused (is_fix_diff=true -> required_evidence_destroyed).
+        let bad_patch_req = format!(
+            r#"{{
+                "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-1",
+                "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                "seal_event_id":"e-s3","block_event_id":"e-b3",
+                "bundle":{},
+                "coverage_report":{cov_json},
+                "budgets":{{"max_steps":1,"used_steps":0}},
+                "extra_artifacts":[{{"id":"patch-1","kind":"PatchDiff","content_utf8":"+token={secret}","origins":["UntrustedModel"]}}]
+            }}"#,
+            base_bundle(
+                "NeedsHumanReview",
+                "R-Default",
+                false,
+                true,
+                "NeedsHumanReview",
+                "R-Default"
+            )
+        );
+        assert!(
+            policy.seal_and_publish(bad_patch_req).is_err(),
+            "PatchDiff containing secret must be refused"
+        );
+
+        // 4. Valid bundle with secret inside budgets MUST succeed with secret redacted in CAS.
+        let ok_req = format!(
+            r#"{{
+                "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-1",
+                "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                "seal_event_id":"e-s4","block_event_id":"e-b4",
+                "bundle":{},
+                "coverage_report":{cov_json},
+                "budgets":{{"max_steps":1,"used_steps":0,"note":"token={secret}"}}
+            }}"#,
+            base_bundle(
+                "NeedsHumanReview",
+                "R-Default",
+                false,
+                true,
+                "NeedsHumanReview",
+                "R-Default"
+            )
+        );
+        policy.seal_and_publish(ok_req).unwrap();
+        let store = FsArtifactStore::open(Path::new(&cas)).unwrap();
+        let mut found_redacted = false;
+        for entry in std::fs::read_dir(&cas).unwrap() {
+            let sub = entry.unwrap().path();
+            if sub.is_dir() {
+                for f in std::fs::read_dir(sub).unwrap() {
+                    let bytes = std::fs::read(f.unwrap().path()).unwrap();
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert!(!text.contains(secret), "raw secret leaked in CAS!");
+                    if text.contains("[REDACTED]") {
+                        found_redacted = true;
+                    }
+                }
+            }
+        }
+        assert!(found_redacted, "expected redacted budgets artifact in CAS");
+        let _ = store;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_04_issue_single_use_network_auth_derives_strict_loopback_in_rust() {
+        let policy = PolicyEngineState::new();
+        let payload_dg = sha256_digest(b"payload").as_str().to_owned();
+
+        // Caller-supplied is_local_loopback MUST be rejected as unknown field.
+        let forged_field = format!(
+            r#"{{"operation":"ModelCall","destination":"https://evil.example","is_local_loopback":true,"method":"POST","session_id":"sess-1","payload_digest_hex":"{payload_dg}","nonce":"n-forged-field","expires_at_ms":10000}}"#
+        );
+        assert!(policy.issue_single_use_network_auth(forged_field).is_err());
+
+        // Malformed / userinfo / backslash / non-http schemes MUST be rejected.
+        for bad_url in [
+            "ftp://127.0.0.1:21/file",
+            "http://user:pass@127.0.0.1:11434/v1",
+            "http://127.0.0.1@evil.example/v1",
+            "http://127.0.0.1\\@evil.example/v1",
+            "http://[::1%25lo0]:11434/v1",
+            "http://[not-ipv6]:11434/v1",
+            "http://127.0.0.1:011434/v1",
+        ] {
+            let nonce = format!(
+                "n-bad-{}",
+                sha256_digest(bad_url.as_bytes()).as_str()[..8].to_owned()
+            );
+            let json = format!(
+                r#"{{"operation":"ModelCall","destination":"{bad_url}","method":"POST","session_id":"sess-1","payload_digest_hex":"{payload_dg}","nonce":"{nonce}","expires_at_ms":10000}}"#
+            );
+            assert!(
+                policy.issue_single_use_network_auth(json).is_err(),
+                "expected malformed URL rejected: {bad_url}"
+            );
+        }
+
+        // Non-canonical IPv4/IPv6 aliases & remote URLs MUST be blocked under local_only=true.
+        for non_loopback in [
+            "https://evil.example/v1",
+            "http://127.1:11434/v1",
+            "http://0x7f.0.0.1:11434/v1",
+            "http://2130706433:11434/v1",
+            "http://0177.0.0.1:11434/v1",
+            "http://[0:0:0:0:0:0:0:1]:11434/v1",
+            "http://[::ffff:127.0.0.1]:11434/v1",
+            "http://127.0.0.2:11434/v1",
+            "http://localhost.:11434/v1",
+        ] {
+            let nonce = format!(
+                "n-rem-{}",
+                &sha256_digest(non_loopback.as_bytes()).as_str()[..8]
+            );
+            let json = format!(
+                r#"{{"operation":"ModelCall","destination":"{non_loopback}","method":"POST","session_id":"sess-1","payload_digest_hex":"{payload_dg}","nonce":"{nonce}","expires_at_ms":10000}}"#
+            );
+            assert!(policy.issue_single_use_network_auth(json).unwrap());
+            assert!(
+                policy
+                    .authorize_single_use_network(
+                        "ModelCall".into(),
+                        non_loopback.into(),
+                        "POST".into(),
+                        "sess-1".into(),
+                        payload_dg.clone(),
+                        nonce,
+                        100.0,
+                        true,
+                    )
+                    .is_err(),
+                "expected non-strict loopback blocked under local_only=true: {non_loopback}"
+            );
+        }
+
+        // Only strict 127.0.0.1, [::1], and localhost are allowed under local_only=true.
+        for ok_url in [
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://localhost:11434/v1",
+        ] {
+            let nonce = format!("n-ok-{}", &sha256_digest(ok_url.as_bytes()).as_str()[..8]);
+            let json = format!(
+                r#"{{"operation":"ModelCall","destination":"{ok_url}","method":"POST","session_id":"sess-1","payload_digest_hex":"{payload_dg}","nonce":"{nonce}","expires_at_ms":10000}}"#
+            );
+            assert!(policy.issue_single_use_network_auth(json).unwrap());
+            assert!(
+                policy
+                    .authorize_single_use_network(
+                        "ModelCall".into(),
+                        ok_url.into(),
+                        "POST".into(),
+                        "sess-1".into(),
+                        payload_dg.clone(),
+                        nonce,
+                        100.0,
+                        true,
+                    )
+                    .unwrap(),
+                "expected strict loopback allowed: {ok_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_06_init_budget_rejects_reset_after_initialization() {
+        let policy = PolicyEngineState::new();
+        assert!(policy.init_budget(1, 100, 10_000.0, 1).unwrap());
+        assert!(policy.check_budget_step(50, 100.0).is_ok());
+        assert!(policy.check_budget_step(10, 100.0).is_err());
+        // Attempting to re-initialize / reset budget MUST fail and preserve exhausted state.
+        assert!(policy.init_budget(100, 100_000, 99_999.0, 5).is_err());
+        assert!(policy.check_budget_step(1, 100.0).is_err());
+    }
+
+    #[test]
+    fn a_07_bridge_enforces_strict_spec_keys_quotas_env_and_rejects_caller_base_files() {
+        let sb = SandboxState::new(3, 5000.0).unwrap();
+
+        // Unknown top-level key rejected.
+        let unknown_key = r#"{
+            "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "argv":["python3","/repo-ro/test.py"],
+            "uid":65532,"gid":65532,
+            "repo_ro_host_path":"/tmp/lynceus-snap-a07",
+            "session_id":"sess-1","attempt_id":"att-1","purpose":"reachability",
+            "privileged":true
+        }"#;
+        assert!(sb.validate_container_spec_json(unknown_key.into()).is_err());
+
+        // Secret env key MUST be honored and rejected (not silently ignored).
+        let secret_env = r#"{
+            "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "argv":["python3","/repo-ro/test.py"],
+            "uid":65532,"gid":65532,
+            "repo_ro_host_path":"/tmp/lynceus-snap-a07",
+            "session_id":"sess-1","attempt_id":"att-1","purpose":"reachability",
+            "env":{"OPENAI_API_KEY":"sk-secret"}
+        }"#;
+        assert!(sb.validate_container_spec_json(secret_env.into()).is_err());
+
+        // Invalid quotas MUST be honored and rejected (not replaced by default_p0).
+        let bad_quotas = r#"{
+            "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "argv":["python3","/repo-ro/test.py"],
+            "uid":65532,"gid":65532,
+            "repo_ro_host_path":"/tmp/lynceus-snap-a07",
+            "session_id":"sess-1","attempt_id":"att-1","purpose":"reachability",
+            "quotas":{"cpu_quota_us":0,"cpu_period_us":100000,"memory_bytes":536870912,"pids_limit":128,"work_tmpfs_bytes":134217728,"work_tmpfs_noexec":true,"max_output_bytes":1048576,"timeout_ms":30000}
+        }"#;
+        assert!(sb.validate_container_spec_json(bad_quotas.into()).is_err());
+
+        // Valid quotas & safe env accepted and preserved in parsed spec.
+        let good_spec_json = r#"{
+            "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "argv":["python3","/repo-ro/test.py"],
+            "uid":65532,"gid":65532,
+            "repo_ro_host_path":"/tmp/lynceus-snap-a07",
+            "session_id":"sess-1","attempt_id":"att-1","purpose":"reachability",
+            "quotas":{"cpu_quota_us":50000,"cpu_period_us":100000,"memory_bytes":268435456,"pids_limit":64,"work_tmpfs_bytes":67108864,"work_tmpfs_noexec":false,"max_output_bytes":524288,"timeout_ms":15000},
+            "env":{"PYTHONDONTWRITEBYTECODE":"1"}
+        }"#;
+        let parsed = parse_container_spec_str(good_spec_json).unwrap();
+        assert_eq!(parsed.quotas.cpu_quota_us, 50_000);
+        assert_eq!(parsed.quotas.memory_bytes, 268_435_456);
+        assert!(!parsed.quotas.work_tmpfs_noexec);
+        assert_eq!(
+            parsed
+                .env
+                .get("PYTHONDONTWRITEBYTECODE")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordedCalls {
+        daemon_id: String,
+        created_specs: Vec<HardenedContainerSpec>,
+        mounted_app_py_at_create: Vec<Option<Vec<u8>>>,
+        active_rows_at_start: Vec<Vec<String>>,
+        removed_ids: Vec<String>,
+        existing_managed: Vec<core_sandbox::ContainerInfo>,
+    }
+
+    #[derive(Clone)]
+    struct FakeBridgeEngine {
+        state: std::sync::Arc<Mutex<RecordedCalls>>,
+        ledger_path: Option<PathBuf>,
+        next_id: std::sync::Arc<Mutex<u64>>,
+    }
+
+    impl FakeBridgeEngine {
+        fn new(daemon_id: &str, ledger_path: Option<PathBuf>) -> Self {
+            Self {
+                state: std::sync::Arc::new(Mutex::new(RecordedCalls {
+                    daemon_id: daemon_id.to_owned(),
+                    ..RecordedCalls::default()
+                })),
+                ledger_path,
+                next_id: std::sync::Arc::new(Mutex::new(0)),
+            }
+        }
+    }
+
+    impl ContainerEngine for FakeBridgeEngine {
+        fn daemon_id(&self) -> std::result::Result<String, SandboxError> {
+            Ok(self.state.lock().unwrap().daemon_id.clone())
+        }
+
+        fn create_container(
+            &self,
+            _name: &str,
+            spec: &HardenedContainerSpec,
+        ) -> std::result::Result<String, SandboxError> {
+            let mut seq = self.next_id.lock().unwrap();
+            *seq += 1;
+            let id = format!("cid-{seq}");
+            let app_bytes = std::fs::read(Path::new(&spec.repo_ro_host_path).join("app.py")).ok();
+            let mut st = self.state.lock().unwrap();
+            st.created_specs.push(spec.clone());
+            st.mounted_app_py_at_create.push(app_bytes);
+            st.existing_managed.push(core_sandbox::ContainerInfo {
+                id: id.clone(),
+                name: Some("lynceus-test".into()),
+                state: "created".into(),
+                labels: spec
+                    .labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            });
+            Ok(id)
+        }
+
+        fn start_container(&self, _id: &str) -> std::result::Result<(), SandboxError> {
+            if let Some(lp) = &self.ledger_path {
+                let ledger = SqliteLedgerStore::open(lp).unwrap();
+                let active: Vec<String> = ledger
+                    .list_active_sandbox_containers()
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, cid, _, _)| cid)
+                    .collect();
+                self.state.lock().unwrap().active_rows_at_start.push(active);
+            }
+            Ok(())
+        }
+
+        fn wait_and_collect(
+            &self,
+            _id: &str,
+            _timeout_ms: u64,
+            _max_output_bytes: usize,
+        ) -> std::result::Result<core_sandbox::RawContainerExecution, SandboxError> {
+            Ok(core_sandbox::RawContainerExecution {
+                exit_code: Some(0),
+                stdout: b"ok".to_vec(),
+                stderr: Vec::new(),
+                output_truncated: false,
+                timed_out: false,
+                oom_killed: false,
+            })
+        }
+
+        fn execute_canary_probe(
+            &self,
+            _id: &str,
+            _timeout_ms: u64,
+        ) -> std::result::Result<core_sandbox::CanaryProbeReport, SandboxError> {
+            Ok(core_sandbox::CanaryProbeReport {
+                effective_uid: 65532,
+                effective_gid: 65532,
+                repo_ro_write_errno: Some("EROFS".into()),
+                has_default_route: false,
+                egress_blocked: true,
+                dns_failure_only: false,
+                readonly_rootfs_enforced: true,
+                cap_drop_all_enforced: true,
+                no_new_privs_enforced: true,
+                memory_limit_enforced: true,
+                pids_limit_enforced: true,
+            })
+        }
+
+        fn kill_container(&self, _id: &str) -> std::result::Result<(), SandboxError> {
+            Ok(())
+        }
+
+        fn remove_container(&self, id: &str) -> std::result::Result<(), SandboxError> {
+            let mut st = self.state.lock().unwrap();
+            st.removed_ids.push(id.to_owned());
+            st.existing_managed.retain(|c| c.id != id);
+            Ok(())
+        }
+
+        fn list_managed_containers(
+            &self,
+        ) -> std::result::Result<Vec<core_sandbox::ContainerInfo>, SandboxError> {
+            Ok(self.state.lock().unwrap().existing_managed.clone())
+        }
+    }
+
+    #[test]
+    fn a_01_sandbox_persists_reconciles_reuses_and_invalidates_canary() {
+        let dir = temp_bridge_dir("a01");
+        let snap = dir.join("snap");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("app.py"), b"x = 1\n").unwrap();
+        let lp = dir.join("ledger.sqlite");
+        let lp_str = lp.to_string_lossy().into_owned();
+        let snap_str = snap.to_string_lossy().into_owned();
+
+        // Seed attempt and an orphaned persisted container row.
+        let mut ledger = SqliteLedgerStore::open(&lp).unwrap();
+        let aid = AttemptId::parse("att-a01").unwrap();
+        ledger
+            .create_attempt(core_policy::AttemptContext::new_queued(aid.clone(), 2))
+            .unwrap();
+        ledger
+            .register_sandbox_container(&aid, "orphan-cid", "reachability", 50)
+            .unwrap();
+
+        let engine = FakeBridgeEngine::new("daemon-a01", Some(lp.clone()));
+        engine
+            .state
+            .lock()
+            .unwrap()
+            .existing_managed
+            .push(core_sandbox::ContainerInfo {
+                id: "orphan-cid".into(),
+                name: Some("orphan".into()),
+                state: "running".into(),
+                labels: std::collections::HashMap::new(),
+            });
+        let mut sb = SandboxState::new(3, 5000.0).unwrap();
+
+        let canary_req = format!(
+            r#"{{
+                "attempt_id":"att-a01","canary_name":"canary-1","now_ms":100,"ledger_path":"{lp_str}",
+                "spec":{{
+                    "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "argv":["python3","/repo-ro/app.py"],
+                    "uid":65532,"gid":65532,"repo_ro_host_path":"{snap_str}",
+                    "session_id":"sess-1","attempt_id":"att-a01","purpose":"canary"
+                }}
+            }}"#
+        );
+        let JcsValue::Object(canary_map) =
+            parse_strict_json(canary_req.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        let canary_out = sb
+            .run_isolation_canary_with_engine(&engine, &canary_map)
+            .unwrap();
+        assert!(canary_out.contains(r#""verified":true"#));
+        assert!(sb.verified_canary.is_some());
+
+        // Orphan reconciled, canary persisted BEFORE start_container, and marked removed after teardown.
+        {
+            let st = engine.state.lock().unwrap();
+            assert!(st.removed_ids.contains(&"orphan-cid".to_owned()));
+            assert_eq!(st.active_rows_at_start, vec![vec!["cid-1".to_owned()]]);
+        }
+        assert!(ledger.list_active_sandbox_containers().unwrap().is_empty());
+
+        // Matching profile reuses stored VerifiedCanary and persists/removes container ID.
+        let dg = "1".repeat(64);
+        let check_req = |uid: u32, cname: &str| {
+            format!(
+                r#"{{
+                    "purpose":"reachability","attempt_id":"att-a01","container_name":"{cname}","now_ms":200,"ledger_path":"{lp_str}",
+                    "spec":{{
+                        "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        "argv":["python3","/repo-ro/app.py"],
+                        "uid":{uid},"gid":65532,"repo_ro_host_path":"{snap_str}",
+                        "session_id":"sess-1","attempt_id":"att-a01","purpose":"reachability"
+                    }},
+                    "eval_ctx":{{
+                        "run_id":"run-1","comparison_id":null,"subject":"Base",
+                        "tree_digest":"{dg}","patch_digest":null,"test_digest":"{dg}",
+                        "environment_digest":"{dg}","reproducible":true
+                    }},
+                    "oracle":{{
+                        "oracle_id":"orc-1","property_name":"p","stimulus_digest":"{dg}",
+                        "expected_pass_signal_digest":"{dg}","expected_fail_signal_digest":"{dg}",
+                        "require_liveness":false,"expected_ref":"exp-1"
+                    }},
+                    "observation":null
+                }}"#
+            )
+        };
+        let JcsValue::Object(ok_map) =
+            parse_strict_json(check_req(65532, "run-ok").as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        let ok_out = sb
+            .run_sandbox_check_with_engine(engine.clone(), &ok_map)
+            .unwrap();
+        assert!(ok_out.contains(r#""purpose":"reachability""#));
+        assert!(ledger.list_active_sandbox_containers().unwrap().is_empty());
+        assert_eq!(
+            engine.state.lock().unwrap().active_rows_at_start[1],
+            vec!["cid-2".to_owned()]
+        );
+
+        // Changed profile_digest (different UID) MUST invalidate verified_canary and fail closed.
+        let JcsValue::Object(changed_map) =
+            parse_strict_json(check_req(65534, "run-bad").as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        assert!(
+            sb.run_sandbox_check_with_engine(engine, &changed_map)
+                .is_err()
+        );
+        assert!(sb.verified_canary.is_none());
+        assert!(sb.breaker.is_session_disabled());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_07_run_sandbox_check_fix_materializes_ephemeral_copy_and_rejects_base_files() {
+        let dir = temp_bridge_dir("a07-fix");
+        let snap = dir.join("snap");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("app.py"), b"def f():\n    return 1\n").unwrap();
+        let snap_str = snap.to_string_lossy().into_owned();
+        let lp = dir.join("ledger.sqlite");
+        let lp_str = lp.to_string_lossy().into_owned();
+        let mut ledger = SqliteLedgerStore::open(&lp).unwrap();
+        let aid = AttemptId::parse("att-a07").unwrap();
+        ledger
+            .create_attempt(core_policy::AttemptContext::new_queued(aid, 2))
+            .unwrap();
+
+        let engine = FakeBridgeEngine::new("daemon-a07", Some(lp));
+        let mut sb = SandboxState::new(3, 5000.0).unwrap();
+        let canary_req = format!(
+            r#"{{
+                "attempt_id":"att-a07","canary_name":"canary-fix","now_ms":100,"ledger_path":"{lp_str}",
+                "spec":{{
+                    "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "argv":["python3","/repo-ro/app.py"],
+                    "uid":65532,"gid":65532,"repo_ro_host_path":"{snap_str}",
+                    "session_id":"sess-1","attempt_id":"att-a07","purpose":"canary"
+                }}
+            }}"#
+        );
+        let JcsValue::Object(canary_map) =
+            parse_strict_json(canary_req.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        sb.run_isolation_canary_with_engine(&engine, &canary_map)
+            .unwrap();
+
+        let diff = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n";
+        let (snap_files, _) = read_snapshot_files(&snap, None).unwrap();
+        let applied = validate_and_apply_diff(
+            &snap_files,
+            &AuthorizedPatchDiff {
+                unified_diff: diff.as_bytes().to_vec(),
+                allowed_paths: BTreeSet::from(["app.py".to_owned()]),
+            },
+            &SecretRedactor::default(),
+        )
+        .unwrap();
+        let diff_json = serde_escape_json_str(diff);
+        let dg = "2".repeat(64);
+        let tree_hex = applied.applied_tree_digest.as_str();
+        let patch_hex = applied.diff_digest.as_str();
+
+        // Caller-supplied base_files inside patch_diff MUST be rejected.
+        let forged_base_req = format!(
+            r#"{{
+                "purpose":"fix","attempt_id":"att-a07","container_name":"fix-bad","now_ms":200,"ledger_path":"{lp_str}",
+                "spec":{{
+                    "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "argv":["python3","/repo-ro/app.py"],
+                    "uid":65532,"gid":65532,"repo_ro_host_path":"{snap_str}",
+                    "session_id":"sess-1","attempt_id":"att-a07","purpose":"fix_after"
+                }},
+                "eval_ctx":{{
+                    "run_id":"run-fix-bad","comparison_id":"cmp-1","subject":"Patched",
+                    "tree_digest":"{tree_hex}","patch_digest":"{patch_hex}","test_digest":"{dg}",
+                    "environment_digest":"{dg}","reproducible":true
+                }},
+                "patch_diff":{{"unified_diff":{diff_json},"allowed_paths":["app.py"],"base_files":{{"app.py":"evil"}}}},
+                "oracle":{{
+                    "oracle_id":"orc-1","property_name":"p","stimulus_digest":"{dg}",
+                    "expected_pass_signal_digest":"{dg}","expected_fail_signal_digest":"{dg}",
+                    "require_liveness":false,"expected_ref":"exp-1"
+                }},
+                "observation":null
+            }}"#
+        );
+        let JcsValue::Object(forged_map) =
+            parse_strict_json(forged_base_req.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        assert!(
+            sb.run_sandbox_check_with_engine(engine.clone(), &forged_map)
+                .is_err()
+        );
+        assert_eq!(engine.state.lock().unwrap().created_specs.len(), 1);
+
+        // Valid fix run MUST mount an ephemeral patched copy (NOT snap) and delete it afterwards.
+        let ok_fix_req = format!(
+            r#"{{
+                "purpose":"fix","attempt_id":"att-a07","container_name":"fix-ok","now_ms":210,"ledger_path":"{lp_str}",
+                "spec":{{
+                    "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "argv":["python3","/repo-ro/app.py"],
+                    "uid":65532,"gid":65532,"repo_ro_host_path":"{snap_str}",
+                    "session_id":"sess-1","attempt_id":"att-a07","purpose":"fix_after"
+                }},
+                "eval_ctx":{{
+                    "run_id":"run-fix-ok","comparison_id":"cmp-1","subject":"Patched",
+                    "tree_digest":"{tree_hex}","patch_digest":"{patch_hex}","test_digest":"{dg}",
+                    "environment_digest":"{dg}","reproducible":true
+                }},
+                "patch_diff":{{"unified_diff":{diff_json},"allowed_paths":["app.py"]}},
+                "oracle":{{
+                    "oracle_id":"orc-1","property_name":"p","stimulus_digest":"{dg}",
+                    "expected_pass_signal_digest":"{dg}","expected_fail_signal_digest":"{dg}",
+                    "require_liveness":false,"expected_ref":"exp-1"
+                }},
+                "observation":null
+            }}"#
+        );
+        let JcsValue::Object(ok_map) =
+            parse_strict_json(ok_fix_req.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        let out = sb
+            .run_sandbox_check_with_engine(engine.clone(), &ok_map)
+            .unwrap();
+        assert!(out.contains(tree_hex));
+        let st = engine.state.lock().unwrap();
+        assert_eq!(st.created_specs.len(), 2);
+        let mounted = PathBuf::from(&st.created_specs[1].repo_ro_host_path);
+        assert_ne!(
+            mounted, snap,
+            "must mount ephemeral patched copy, not unpatched snap"
+        );
+        assert_eq!(
+            st.mounted_app_py_at_create[1].as_deref(),
+            Some(b"def f():\n    return 2\n".as_slice())
+        );
+        assert!(
+            !mounted.exists(),
+            "ephemeral patched directory must be cleaned up on teardown: {mounted:?}"
+        );
+        // Original snapshot remains untouched.
+        assert_eq!(
+            std::fs::read(snap.join("app.py")).unwrap(),
+            b"def f():\n    return 1\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn serde_escape_json_str(s: &str) -> String {
+        to_jcs_string(&JcsValue::String(s.to_owned())).unwrap()
     }
 }

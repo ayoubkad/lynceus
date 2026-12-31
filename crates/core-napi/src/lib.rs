@@ -498,6 +498,13 @@ impl SandboxBridge {
         self.inner.circuit_breaker_status()
     }
 
+    /// Binds this `SandboxBridge` to the owned immutable snapshot root of an opened
+    /// `RepoSessionBridge` so containers cannot mount paths outside that snapshot (§3.2, §7.1).
+    #[napi]
+    pub fn bind_session(&mut self, session: &RepoSessionBridge) -> Result<()> {
+        self.inner.bind_session(&session.inner)
+    }
+
     /// Validates a hardened container spec JSON against all §7.1 invariants without touching Docker.
     #[napi]
     pub fn validate_container_spec_json(&self, spec_json: String) -> Result<bool> {

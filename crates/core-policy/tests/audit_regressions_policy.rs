@@ -1850,3 +1850,76 @@ fn f_16_cas_and_load_key_reject_symlinks_non_regular_files_and_exec_mode() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// --- Wave 3A / A-02: BaseAssessmentSnapshot strict validation ---
+
+#[test]
+fn a_02_base_snapshot_rejects_rfix_validated_fix_and_mismatched_tuples() {
+    use core_policy::{BaseAssessmentSnapshot, apply_transition, decode_transition_guards};
+
+    for bad_json in [
+        r#"{"base_assessment":{"rule_id":"R-Fix","verdict":"ValidatedFix","proof_origin":"RuntimeObserved"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Fix","verdict":"DemonstratedImpact","proof_origin":"RuntimeObserved"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Impact","verdict":"ValidatedFix","proof_origin":"RuntimeObserved"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Absence","verdict":"DemonstratedImpact","proof_origin":"Static"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Impact","verdict":"DemonstratedImpact","proof_origin":"Static"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Protected","verdict":"DismissedMitigated","proof_origin":"Static"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Default","verdict":"DismissedUnreachable","proof_origin":"None"}}"#,
+    ] {
+        let res = decode_transition_guards(bad_json.as_bytes(), 64 * 1024);
+        assert!(
+            matches!(res, Err(PolicyError::InvalidSchema(_))),
+            "expected InvalidSchema for forged base_assessment {bad_json}, got {res:?}"
+        );
+    }
+
+    let ok_guards = decode_transition_guards(
+        br#"{"fix_check_eligible":true,"base_assessment":{"rule_id":"R-Impact","verdict":"DemonstratedImpact","proof_origin":"RuntimeObserved"}}"#,
+        64 * 1024,
+    )
+    .unwrap();
+    assert_eq!(
+        ok_guards.base_assessment,
+        Some(BaseAssessmentSnapshot {
+            rule_id: DecisionRuleId::RImpact,
+            verdict: FinalVerdict::DemonstratedImpact,
+            proof_origin: ProofOrigin::RuntimeObserved,
+        })
+    );
+
+    // Direct FSM call must also reject ValidatedFix / R-Fix / non-RImpact on FixStarted.
+    let mut ctx = AttemptContext::new_queued(AttemptId::parse("att-a02").unwrap(), 2);
+    ctx.state = PipelineState::Deciding;
+    ctx.seq = 3;
+    for bad_snap in [
+        BaseAssessmentSnapshot {
+            rule_id: DecisionRuleId::RFix,
+            verdict: FinalVerdict::ValidatedFix,
+            proof_origin: ProofOrigin::RuntimeObserved,
+        },
+        BaseAssessmentSnapshot {
+            rule_id: DecisionRuleId::RAbsence,
+            verdict: FinalVerdict::DismissedUnreachable,
+            proof_origin: ProofOrigin::Static,
+        },
+    ] {
+        let env = TransitionEnvelope {
+            attempt_id: ctx.attempt_id.clone(),
+            event_id: EventId::parse("e-fix").unwrap(),
+            expected_state: PipelineState::Deciding,
+            expected_seq: 3,
+            payload_digest: d('a'),
+            event: AttemptEvent::DecideNext,
+        };
+        let guards = TransitionGuards {
+            fix_check_eligible: true,
+            base_assessment: Some(bad_snap.clone()),
+            ..TransitionGuards::default()
+        };
+        let res = apply_transition(&ctx, &env, &guards);
+        assert!(
+            matches!(res, Err(PolicyError::InvalidTransition { .. })),
+            "expected InvalidTransition for FixStarted snapshot {bad_snap:?}, got {res:?}"
+        );
+    }
+}

@@ -555,7 +555,6 @@ test("F-C, F-D, F-E: real loopback HTTP server verifies redaction, single-use au
         JSON.stringify({
           operation: "ModelCall",
           destination: localDest.endpoint_url,
-          is_local_loopback: true,
           method: "POST",
           session_id: "sess-net",
           payload_digest_hex,
@@ -615,7 +614,6 @@ test("F-C, F-D, F-E: real loopback HTTP server verifies redaction, single-use au
         JSON.stringify({
           operation: "ModelCall",
           destination: redirectDest.endpoint_url,
-          is_local_loopback: true,
           method: "POST",
           session_id: "sess-net",
           payload_digest_hex: redirDigest,
@@ -651,7 +649,6 @@ test("F-C, F-D, F-E: real loopback HTTP server verifies redaction, single-use au
         JSON.stringify({
           operation: "ModelCall",
           destination: bigDest.endpoint_url,
-          is_local_loopback: true,
           method: "POST",
           session_id: "sess-net",
           payload_digest_hex: bigDigest,

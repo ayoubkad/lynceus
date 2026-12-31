@@ -1624,11 +1624,64 @@ pub(crate) fn base_snapshot_from_jcs(
     let rule_s = req_str(o, "base_assessment_snapshot", "rule_id")?;
     let rule_id = DecisionRuleId::from_policy_label(rule_s)
         .ok_or_else(|| PolicyError::InvalidSchema(format!("unknown rule_id: {rule_s}")))?;
+    let verdict = parse_verdict(req_str(o, "base_assessment_snapshot", "verdict")?)?;
+    let proof_origin = parse_origin(req_str(o, "base_assessment_snapshot", "proof_origin")?)?;
+    validate_base_snapshot_tuple(rule_id, verdict, proof_origin)?;
     Ok(BaseAssessmentSnapshot {
         rule_id,
-        verdict: parse_verdict(req_str(o, "base_assessment_snapshot", "verdict")?)?,
-        proof_origin: parse_origin(req_str(o, "base_assessment_snapshot", "proof_origin")?)?,
+        verdict,
+        proof_origin,
     })
+}
+
+fn validate_base_snapshot_tuple(
+    rule_id: DecisionRuleId,
+    verdict: FinalVerdict,
+    proof_origin: ProofOrigin,
+) -> Result<(), PolicyError> {
+    if rule_id == DecisionRuleId::RFix || verdict == FinalVerdict::ValidatedFix {
+        return Err(PolicyError::InvalidSchema(
+            "BaseAssessmentSnapshot cannot be R-Fix or ValidatedFix".into(),
+        ));
+    }
+    let valid = matches!(
+        (rule_id, verdict, proof_origin),
+        (
+            DecisionRuleId::RConflict,
+            FinalVerdict::NeedsHumanReview,
+            ProofOrigin::None
+        ) | (
+            DecisionRuleId::RImpact,
+            FinalVerdict::DemonstratedImpact,
+            ProofOrigin::RuntimeObserved | ProofOrigin::Both
+        ) | (
+            DecisionRuleId::RMitigation,
+            FinalVerdict::NeedsHumanReview,
+            ProofOrigin::None
+        ) | (
+            DecisionRuleId::RProtected,
+            FinalVerdict::DismissedMitigated,
+            ProofOrigin::Both
+        ) | (
+            DecisionRuleId::RAbsence,
+            FinalVerdict::DismissedUnreachable,
+            ProofOrigin::Static
+        ) | (
+            DecisionRuleId::RReachable,
+            FinalVerdict::ConfirmedReachable,
+            ProofOrigin::Static | ProofOrigin::RuntimeObserved | ProofOrigin::Both
+        ) | (
+            DecisionRuleId::RDefault,
+            FinalVerdict::NeedsHumanReview,
+            ProofOrigin::None
+        )
+    );
+    if !valid {
+        return Err(PolicyError::InvalidSchema(
+            "BaseAssessmentSnapshot rule_id/verdict/proof_origin mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn transition_effect_to_jcs(effect: &TransitionEffect) -> JcsValue {

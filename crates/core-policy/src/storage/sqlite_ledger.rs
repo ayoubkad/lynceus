@@ -1111,6 +1111,62 @@ pub fn publish_bundle_atomic(
     seal_event_id: EventId,
     block_event_id: EventId,
 ) -> Result<(SealedVerdictRecord, Vec<u8>, Vec<u8>), PolicyError> {
+    publish_bundle_atomic_inner(
+        ledger,
+        cas,
+        signer,
+        bundle_without_transitions,
+        sealed_at_rfc3339,
+        seal_event_id,
+        block_event_id,
+        None,
+    )
+}
+
+/// Variant of [`publish_bundle_atomic`] that runs full offline bundle verification
+/// (`verify_bundle_offline`) against the materialized CAS artifacts, manifest, seal,
+/// and transition prefix BEFORE committing `Finalized` in SQLite (§9.3, §10.3).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors publish_bundle_atomic plus explicit pre-commit verification policy"
+)]
+pub fn publish_bundle_atomic_verified(
+    ledger: &mut SqliteLedgerStore,
+    cas: &mut dyn ArtifactStore,
+    signer: &dyn SealProvider,
+    bundle_without_transitions: &EvidenceBundle,
+    sealed_at_rfc3339: NonEmptyString,
+    seal_event_id: EventId,
+    block_event_id: EventId,
+    trust_policy: &TrustPolicy,
+    expectations: &VerificationExpectations,
+) -> Result<(SealedVerdictRecord, Vec<u8>, Vec<u8>), PolicyError> {
+    publish_bundle_atomic_inner(
+        ledger,
+        cas,
+        signer,
+        bundle_without_transitions,
+        sealed_at_rfc3339,
+        seal_event_id,
+        block_event_id,
+        Some((trust_policy, expectations)),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared atomic publication implementation"
+)]
+fn publish_bundle_atomic_inner(
+    ledger: &mut SqliteLedgerStore,
+    cas: &mut dyn ArtifactStore,
+    signer: &dyn SealProvider,
+    bundle_without_transitions: &EvidenceBundle,
+    sealed_at_rfc3339: NonEmptyString,
+    seal_event_id: EventId,
+    block_event_id: EventId,
+    verify_cfg: Option<(&TrustPolicy, &VerificationExpectations)>,
+) -> Result<(SealedVerdictRecord, Vec<u8>, Vec<u8>), PolicyError> {
     let attempt_id = &bundle_without_transitions.attempt_id;
     let ctx = ledger
         .load_attempt(attempt_id)?
@@ -1225,6 +1281,22 @@ pub fn publish_bundle_atomic(
     {
         block_publication(ledger, &ctx, block_event_id, &bundle_digest)?;
         return Err(err);
+    }
+
+    // 4b. Pre-commit offline verification before committing Finalized in SQLite.
+    if let Some((trust_policy, expectations)) = verify_cfg
+        && let VerificationResult::InvalidEvidence(reason) = verify_bundle_offline(
+            &manifest_bytes,
+            &seal_bytes,
+            cas,
+            trust_policy,
+            expectations,
+        )
+    {
+        block_publication(ledger, &ctx, block_event_id, &bundle_digest)?;
+        return Err(PolicyError::InvalidSchema(format!(
+            "pre-commit offline bundle verification failed: {reason:?}"
+        )));
     }
 
     // 5. Commit sealed verdict + Finalized transition + attempt projection atomically.
