@@ -1,0 +1,20 @@
+[package]
+name = "core-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hardened ephemeral Docker sandbox runner (bollard), startup isolation canary, independent out-of-band oracle, 2x2 differential fix comparison, bounded repair loop, and in-memory circuit breaker for Lynceus."
+
+[lints]
+workspace = true
+
+[dependencies]
+bollard = { version = "=0.22.0", default-features = false, features = ["pipe"] }
+core-policy = { path = "../core-policy" }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+getrandom = { version = "=0.4.4" }
+tokio = { version = "=1.55.1", default-features = false, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }

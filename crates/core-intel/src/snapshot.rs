@@ -504,12 +504,15 @@ impl RepoSession {
         reconcile_dir_with_manifest(archive_dir, &self.entries)
     }
 
-    /// Invalidates all capability handles issued by this session (§3.2).
+    /// Invalidates all capability handles issued by this session and best-effort removes
+    /// the owned read-only materialized snapshot directory (§3.2).
     pub fn close(&mut self) {
         self.closed = true;
+        let _ = remove_readonly_tree(&self.snapshot_dir);
     }
 
-    /// Closes the session and removes the temporary materialized snapshot directory.
+    /// Closes the session and removes the temporary materialized snapshot directory,
+    /// returning any cleanup error explicitly.
     pub fn close_and_cleanup(mut self) -> Result<(), IntelError> {
         self.closed = true;
         remove_readonly_tree(&self.snapshot_dir)
@@ -537,6 +540,13 @@ impl RepoSession {
             ));
         }
         Ok(())
+    }
+}
+
+impl Drop for RepoSession {
+    fn drop(&mut self) {
+        self.closed = true;
+        let _ = remove_readonly_tree(&self.snapshot_dir);
     }
 }
 

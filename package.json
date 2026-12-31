@@ -12,5 +12,11 @@
     "check:rust": "cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
     "check:js": "eslint . && tsc --noEmit",
     "check": "pnpm run check:rust && pnpm run check:js"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.17.0",
+    "fast-check": "5.0.1",
+    "typescript": "7.1.2"
   }
 }
