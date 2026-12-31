@@ -158,4 +158,4 @@ llm:
 
 Contributions, benchmark cases, and false-positive/false-negative test fixtures are welcome. Run `pnpm run check` before opening a pull request so both Rust policy invariants and TypeScript boundary rules pass.
 
-Licensed under the [Apache-2.0 License](LICENSE).
+This project is licensed under the [MIT License](LICENSE).
