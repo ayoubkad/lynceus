@@ -12,7 +12,11 @@ use crate::canonical::{
 use crate::coverage::recompute_coverage_status;
 use crate::decision::{
     DecisionEngine, DecisionInput, DecisionOutput, FixComparisonInput, MitigationEvidence,
-    ObligationState, PolicySpec, PureDecisionEngine,
+    ObligationState, PolicySpec, PureDecisionEngine, is_claim_origin_compatible,
+};
+use crate::fsm::{
+    AttemptContext, AttemptEvent, PipelineState, SandboxPurpose, TransitionEffect,
+    TransitionEnvelope, TransitionGuards, apply_transition,
 };
 use crate::ports::ArtifactStore;
 use crate::sealing::{
@@ -21,8 +25,8 @@ use crate::sealing::{
 };
 use crate::types::{
     ArtifactId, ArtifactKind, AttemptId, CandidateId, ComparisonId, EVIDENCE_BUNDLE_SCHEMA_V3_1,
-    EvidenceBundle, FinalVerdict, GitCommitSha, MitigationStatus, NonEmptyString, PatchStatus,
-    PolicyVersion, RunRecord, Sha256Digest,
+    EvidenceBundle, FactStatus, FinalVerdict, GitCommitSha, MitigationStatus, NonEmptyString,
+    PatchStatus, PolicyVersion, RemediationAdvice, RunRecord, Sha256Digest,
 };
 
 /// Independently trusted verifier configuration held outside the evidence bundle (§9.1, §9.3).
@@ -260,34 +264,36 @@ fn verify_inner(
     let tr_bytes = art_bytes
         .get(&bundle.transitions_ref)
         .ok_or_else(|| InvalidEvidenceReason::ArtifactMissing(bundle.transitions_ref.clone()))?;
-    verify_transition_prefix(&bundle, tr_bytes, trust_policy.max_artifact_bytes)?;
 
     let coverage_report = decode_coverage_report(cov_bytes, trust_policy.max_artifact_bytes)
         .map_err(|e| InvalidEvidenceReason::SchemaInvalid(e.to_string()))?;
 
-    // Check optional references resolve inside inventory.
-    for opt_ref in [
-        bundle.static_certificate_ref.as_ref(),
-        bundle.mitigation.dominance_ref.as_ref(),
-        bundle.mitigation.all_paths_ref.as_ref(),
-        bundle.patch.application_ref.as_ref(),
-        bundle.regression_scope_ref.as_ref(),
-        bundle.routing_ref.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !art_map.contains_key(opt_ref) {
-            return Err(InvalidEvidenceReason::ArtifactMissing(opt_ref.clone()));
-        }
-    }
+    // Check optional and nested references resolve inside the verified inventory.
+    verify_all_artifact_refs(&bundle, &art_map)?;
 
-    // 4. Load locally authorized exact policy and replay coverage + decision matrix.
+    // 4. Load locally authorized exact policy and replay transitions, coverage, and decision matrix.
     let policy_spec = trust_policy
         .trusted_policies
         .get(&(bundle.policy_version.clone(), bundle.policy_digest.clone()))
         .ok_or(InvalidEvidenceReason::UnknownPolicy)?
         .clone();
+
+    verify_transition_prefix(
+        &bundle,
+        tr_bytes,
+        trust_policy.max_artifact_bytes,
+        policy_spec.max_seal_retries,
+    )?;
+
+    for f in &bundle.facts {
+        if f.status == FactStatus::Admissible
+            && (f.evidence_refs.is_empty() || !is_claim_origin_compatible(f.claim, f.origin))
+        {
+            return Err(InvalidEvidenceReason::DecisionMismatch(
+                "inadmissible fact claim/origin or empty evidence_refs",
+            ));
+        }
+    }
 
     let recomputed_cov = recompute_coverage_status(&coverage_report);
     if recomputed_cov != bundle.coverage_status {
@@ -371,10 +377,75 @@ fn verify_inner(
     Ok(reproduced)
 }
 
+fn verify_all_artifact_refs(
+    bundle: &EvidenceBundle,
+    art_map: &BTreeMap<ArtifactId, &crate::types::ArtifactRecord>,
+) -> Result<(), InvalidEvidenceReason> {
+    let ensure_present = |id: &ArtifactId| {
+        if art_map.contains_key(id) {
+            Ok(())
+        } else {
+            Err(InvalidEvidenceReason::ArtifactMissing(id.clone()))
+        }
+    };
+
+    for opt_ref in [
+        bundle.static_certificate_ref.as_ref(),
+        bundle.mitigation.dominance_ref.as_ref(),
+        bundle.mitigation.all_paths_ref.as_ref(),
+        bundle.patch.application_ref.as_ref(),
+        bundle.regression_scope_ref.as_ref(),
+        bundle.routing_ref.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure_present(opt_ref)?;
+    }
+
+    for fact in &bundle.facts {
+        for r in &fact.evidence_refs {
+            ensure_present(r)?;
+        }
+    }
+    for r in &bundle.base_assessment.evidence_refs {
+        ensure_present(r)?;
+    }
+    for run in bundle
+        .runs
+        .iter()
+        .chain(&bundle.before_security.runs)
+        .chain(&bundle.before_regression.runs)
+        .chain(&bundle.after_security.runs)
+        .chain(&bundle.after_regression.runs)
+    {
+        ensure_present(&run.expected_ref)?;
+        if let Some(obs) = &run.observed_ref {
+            ensure_present(obs)?;
+        }
+    }
+    for rem in &bundle.remediation {
+        match rem {
+            RemediationAdvice::Tier1Upgrade { .. } => {}
+            RemediationAdvice::Tier2VerifiedPatch { patch_ref, .. } => {
+                ensure_present(patch_ref)?;
+            }
+            RemediationAdvice::Tier3UnverifiedGuidance { guidance_ref } => {
+                ensure_present(guidance_ref)?;
+            }
+        }
+    }
+    for caveat in &bundle.caveats {
+        ensure_present(&caveat.evidence_id)?;
+    }
+    Ok(())
+}
+
 fn verify_transition_prefix(
     bundle: &EvidenceBundle,
     bytes: &[u8],
     max_bytes: usize,
+    max_seal_retries: u32,
 ) -> Result<(), InvalidEvidenceReason> {
     let transitions = decode_transitions_prefix(bytes, max_bytes).map_err(|_| {
         InvalidEvidenceReason::TransitionPrefixInvalid("malformed transition prefix")
@@ -384,7 +455,7 @@ fn verify_transition_prefix(
             "empty transition prefix",
         ));
     }
-    let mut prev_seq = 0u64;
+    let mut ctx = AttemptContext::new_queued(bundle.attempt_id.clone(), max_seal_retries);
     let mut seen_events = BTreeSet::new();
     for t in &transitions {
         if t.attempt_id != bundle.attempt_id {
@@ -392,9 +463,15 @@ fn verify_transition_prefix(
                 "transition belongs to another attempt",
             ));
         }
-        if t.seq <= prev_seq || t.seq > bundle.frozen_seq {
+        let expected_seq =
+            ctx.seq
+                .checked_add(1)
+                .ok_or(InvalidEvidenceReason::TransitionPrefixInvalid(
+                    "transition sequence overflow",
+                ))?;
+        if t.seq != expected_seq || t.seq > bundle.frozen_seq {
             return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
-                "transition sequence not strictly increasing within frozen_seq",
+                "transition sequence not contiguous within frozen_seq",
             ));
         }
         if !seen_events.insert(t.event_id.clone()) {
@@ -402,14 +479,227 @@ fn verify_transition_prefix(
                 "duplicate event_id in transition prefix",
             ));
         }
-        prev_seq = t.seq;
+
+        let (event, guards) = resolve_replay_event_and_guards(&ctx, &t.effect)?;
+        let env = TransitionEnvelope {
+            attempt_id: t.attempt_id.clone(),
+            event_id: t.event_id.clone(),
+            expected_state: ctx.state,
+            expected_seq: ctx.seq,
+            payload_digest: t.payload_digest.clone(),
+            event,
+        };
+        let outcome = apply_transition(&ctx, &env, &guards).map_err(|_| {
+            InvalidEvidenceReason::TransitionPrefixInvalid("illegal FSM transition in prefix")
+        })?;
+        if outcome.replayed_duplicate || outcome.effect != t.effect || outcome.context.seq != t.seq
+        {
+            return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
+                "replayed FSM effect does not match transition prefix",
+            ));
+        }
+        ctx = outcome.context;
     }
-    if prev_seq != bundle.frozen_seq {
+    if ctx.seq != bundle.frozen_seq {
         return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
             "last transition seq does not equal frozen_seq",
         ));
     }
+    if ctx.state != PipelineState::Sealing {
+        return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
+            "transition prefix must terminate in Sealing",
+        ));
+    }
     Ok(())
+}
+
+fn resolve_replay_event_and_guards(
+    ctx: &AttemptContext,
+    effect: &TransitionEffect,
+) -> Result<(AttemptEvent, TransitionGuards), InvalidEvidenceReason> {
+    if ctx.state.is_terminal() {
+        return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
+            "transition after terminal state",
+        ));
+    }
+    match effect {
+        TransitionEffect::VerdictFinalized | TransitionEffect::PublicationAborted => {
+            Err(InvalidEvidenceReason::TransitionPrefixInvalid(
+                "terminal transition forbidden in sealing prefix",
+            ))
+        }
+        TransitionEffect::SchedulingClosed {
+            to: PipelineState::Deciding,
+        } => Ok((AttemptEvent::PriorityStop, TransitionGuards::default())),
+        TransitionEffect::SchedulingClosed { .. } => Err(
+            InvalidEvidenceReason::TransitionPrefixInvalid("invalid SchedulingClosed destination"),
+        ),
+        TransitionEffect::FixStarted { frozen_base } => Ok((
+            AttemptEvent::DecideNext,
+            TransitionGuards {
+                fix_check_eligible: true,
+                base_assessment: Some(frozen_base.clone()),
+                ..TransitionGuards::default()
+            },
+        )),
+        TransitionEffect::SealRetry { retry_count } => {
+            if ctx.state != PipelineState::PublicationBlocked
+                || *retry_count != ctx.seal_retry_count.saturating_add(1)
+                || *retry_count > ctx.max_seal_retries
+            {
+                return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
+                    "invalid or excessive SealRetry in prefix",
+                ));
+            }
+            Ok((
+                AttemptEvent::RetrySealing,
+                TransitionGuards {
+                    frozen_content_reproducible: true,
+                    ..TransitionGuards::default()
+                },
+            ))
+        }
+        TransitionEffect::Moved { to } => {
+            if to.is_terminal() {
+                return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
+                    "terminal state forbidden in sealing prefix",
+                ));
+            }
+            let pair = match (ctx.state, *to) {
+                (PipelineState::Queued, PipelineState::Analyzing) => {
+                    (AttemptEvent::StartAnalysis, TransitionGuards::default())
+                }
+                (PipelineState::Analyzing, PipelineState::UnknownCoverageGap) => (
+                    AttemptEvent::AnalysisCompleted,
+                    TransitionGuards {
+                        coverage_complete: false,
+                        ..TransitionGuards::default()
+                    },
+                ),
+                (PipelineState::Analyzing, PipelineState::Deciding) => (
+                    AttemptEvent::AnalysisCompleted,
+                    TransitionGuards {
+                        coverage_complete: true,
+                        ..TransitionGuards::default()
+                    },
+                ),
+                (PipelineState::Analyzing, PipelineState::StaticReachable) => (
+                    AttemptEvent::AnalysisCompleted,
+                    TransitionGuards {
+                        coverage_complete: true,
+                        feasible_path_proven: true,
+                        ..TransitionGuards::default()
+                    },
+                ),
+                (PipelineState::Analyzing, PipelineState::Investigating) => (
+                    AttemptEvent::AnalysisCompleted,
+                    TransitionGuards {
+                        coverage_complete: true,
+                        target_resolved: true,
+                        investigation_allowed: true,
+                        ..TransitionGuards::default()
+                    },
+                ),
+                (
+                    PipelineState::StaticReachable | PipelineState::UnknownCoverageGap,
+                    PipelineState::Investigating,
+                ) => (
+                    AttemptEvent::DecideNext,
+                    TransitionGuards {
+                        investigation_allowed: true,
+                        target_resolved: true,
+                        ..TransitionGuards::default()
+                    },
+                ),
+                (
+                    PipelineState::StaticReachable | PipelineState::UnknownCoverageGap,
+                    PipelineState::Deciding,
+                ) => (AttemptEvent::DecideNext, TransitionGuards::default()),
+                (PipelineState::Investigating, PipelineState::MitigationPendingVerification) => {
+                    (AttemptEvent::MitigationInvoked, TransitionGuards::default())
+                }
+                (PipelineState::Investigating, PipelineState::LikelyReachable) => (
+                    AttemptEvent::HypothesisLikelyReachable,
+                    TransitionGuards::default(),
+                ),
+                (PipelineState::Investigating, PipelineState::Deciding) => (
+                    AttemptEvent::InvestigationFinished,
+                    TransitionGuards::default(),
+                ),
+                (
+                    PipelineState::MitigationPendingVerification,
+                    PipelineState::SandboxPending(SandboxPurpose::Mitigation),
+                ) => (
+                    AttemptEvent::EvaluateMitigationPlan,
+                    TransitionGuards {
+                        mitigation_check_authorized: true,
+                        ..TransitionGuards::default()
+                    },
+                ),
+                (
+                    PipelineState::MitigationPendingVerification,
+                    PipelineState::SandboxPending(SandboxPurpose::Reachability),
+                ) => (
+                    AttemptEvent::EvaluateMitigationPlan,
+                    TransitionGuards {
+                        reachability_sandbox_authorized: true,
+                        ..TransitionGuards::default()
+                    },
+                ),
+                (PipelineState::MitigationPendingVerification, PipelineState::Deciding) => (
+                    AttemptEvent::EvaluateMitigationPlan,
+                    TransitionGuards::default(),
+                ),
+                (
+                    PipelineState::LikelyReachable,
+                    PipelineState::SandboxPending(SandboxPurpose::Reachability),
+                ) => (
+                    AttemptEvent::EvaluateReachabilityPlan,
+                    TransitionGuards {
+                        reachability_sandbox_authorized: true,
+                        ..TransitionGuards::default()
+                    },
+                ),
+                (PipelineState::LikelyReachable, PipelineState::Deciding) => (
+                    AttemptEvent::EvaluateReachabilityPlan,
+                    TransitionGuards::default(),
+                ),
+                (
+                    PipelineState::SandboxPending(SandboxPurpose::Mitigation),
+                    PipelineState::Deciding,
+                ) => (
+                    AttemptEvent::MitigationCheckFinished(MitigationStatus::Incomplete),
+                    TransitionGuards::default(),
+                ),
+                (
+                    PipelineState::SandboxPending(SandboxPurpose::Reachability),
+                    PipelineState::Deciding,
+                ) => (
+                    AttemptEvent::ReachabilityCheckFinished,
+                    TransitionGuards::default(),
+                ),
+                (PipelineState::SandboxPending(SandboxPurpose::Fix), PipelineState::Deciding) => {
+                    (AttemptEvent::FixCheckFinished, TransitionGuards::default())
+                }
+                (PipelineState::Deciding, PipelineState::Sealing) => {
+                    (AttemptEvent::DecideNext, TransitionGuards::default())
+                }
+                (PipelineState::Sealing, PipelineState::PublicationBlocked) => (
+                    AttemptEvent::CompleteSealing,
+                    TransitionGuards {
+                        seal_commit_succeeded: false,
+                        ..TransitionGuards::default()
+                    },
+                ),
+                _ => {
+                    return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
+                        "illegal FSM transition in prefix",
+                    ));
+                }
+            };
+            Ok(pair)
+        }
+    }
 }
 
 fn build_fix_comparison(
@@ -490,8 +780,10 @@ fn compare_reproduced_with_bundle(
             "ValidatedFix without DemonstratedImpact base",
         ));
     }
-    if bundle.mitigation.status == MitigationStatus::NotInvoked
-        && bundle.mitigation.invoked_and_anchored
+    if (bundle.mitigation.status == MitigationStatus::NotInvoked
+        && bundle.mitigation.invoked_and_anchored)
+        || (bundle.mitigation.status != MitigationStatus::NotInvoked
+            && !bundle.mitigation.invoked_and_anchored)
     {
         return Err(InvalidEvidenceReason::DecisionMismatch(
             "mitigation status inconsistency",

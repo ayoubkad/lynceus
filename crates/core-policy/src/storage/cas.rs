@@ -1,13 +1,16 @@
 //! Immutable local SHA-256 content-addressed storage (`docs/Architecture.md` §10.1, §10.3).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::canonical::sha256_digest;
 use crate::error::PolicyError;
 use crate::ports::ArtifactStore;
+use crate::sealing::{is_symlink_loop, open_nofollow_nonblock};
 use crate::types::{ArtifactId, ArtifactKind, ArtifactRecord, Provenance, Sha256Digest};
+
+const DEFAULT_MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Filesystem-backed immutable CAS rooted at a caller-supplied directory
 /// (default `~/.local/share/lynceus/objects/sha256/`).
@@ -15,18 +18,31 @@ use crate::types::{ArtifactId, ArtifactKind, ArtifactRecord, Provenance, Sha256D
 pub struct FsArtifactStore {
     root: PathBuf,
     tmp_dir: PathBuf,
+    max_object_bytes: usize,
 }
 
 impl FsArtifactStore {
-    /// Opens or initializes a CAS rooted at `root`.
+    /// Opens or initializes a CAS rooted at `root` with the default 64 MiB object cap.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PolicyError> {
+        Self::open_with_max_object_bytes(root, DEFAULT_MAX_OBJECT_BYTES)
+    }
+
+    /// Opens or initializes a CAS rooted at `root` with an explicit pre-read object byte cap.
+    pub fn open_with_max_object_bytes(
+        root: impl Into<PathBuf>,
+        max_object_bytes: usize,
+    ) -> Result<Self, PolicyError> {
         let root = root.into();
         let tmp_dir = root.join(".tmp");
         fs::create_dir_all(&root)
             .map_err(|e| PolicyError::AdapterFailure(format!("cas root: {e}")))?;
         fs::create_dir_all(&tmp_dir)
             .map_err(|e| PolicyError::AdapterFailure(format!("cas tmp dir: {e}")))?;
-        Ok(Self { root, tmp_dir })
+        Ok(Self {
+            root,
+            tmp_dir,
+            max_object_bytes,
+        })
     }
 
     /// Returns the root path of this CAS.
@@ -75,14 +91,47 @@ impl FsArtifactStore {
         path: &Path,
         expected_digest: &Sha256Digest,
         expected_len: Option<usize>,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, PolicyError> {
-        let data = fs::read(path).map_err(|e| {
+        let file = open_nofollow_nonblock(path).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 PolicyError::NotFound("artifact")
+            } else if is_symlink_loop(&e) {
+                PolicyError::ArtifactIntegrityConflict("CAS object must not be a symlink")
             } else {
-                PolicyError::AdapterFailure(format!("cas read-back: {e}"))
+                PolicyError::AdapterFailure(format!("cas open: {e}"))
             }
         })?;
+        let meta = file
+            .metadata()
+            .map_err(|e| PolicyError::AdapterFailure(format!("cas stat: {e}")))?;
+        if !meta.file_type().is_file() {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "CAS object is not a regular file",
+            ));
+        }
+        let cap = expected_len.unwrap_or(max_bytes);
+        if let Some(len) = expected_len
+            && meta.len() != len as u64
+        {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "stored artifact length mismatch",
+            ));
+        }
+        if meta.len() > cap as u64 {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "stored artifact exceeds maximum allowed size",
+            ));
+        }
+        let mut data = Vec::new();
+        file.take((cap as u64).saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(|e| PolicyError::AdapterFailure(format!("cas read-back: {e}")))?;
+        if data.len() > cap {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "stored artifact exceeds maximum allowed size",
+            ));
+        }
         if let Some(len) = expected_len
             && data.len() != len
         {
@@ -130,9 +179,14 @@ impl ArtifactStore for FsArtifactStore {
         }
 
         let final_path = self.object_path(expected_digest);
-        if final_path.exists() {
-            // §10.3 step 1: verify existing object content & length before reuse.
-            Self::verify_file_exact(&final_path, expected_digest, Some(bytes.len()))?;
+        if fs::symlink_metadata(&final_path).is_ok() {
+            // §10.3 step 1: verify existing object content, file type, & length before reuse.
+            Self::verify_file_exact(
+                &final_path,
+                expected_digest,
+                Some(bytes.len()),
+                self.max_object_bytes,
+            )?;
             return Ok(ArtifactRecord {
                 id,
                 kind,
@@ -168,7 +222,12 @@ impl ArtifactStore for FsArtifactStore {
         }
 
         // Mandatory read-back verification of length and digest (§10.3 step 1).
-        Self::verify_file_exact(&final_path, expected_digest, Some(bytes.len()))?;
+        Self::verify_file_exact(
+            &final_path,
+            expected_digest,
+            Some(bytes.len()),
+            self.max_object_bytes,
+        )?;
 
         Ok(ArtifactRecord {
             id,
@@ -181,10 +240,47 @@ impl ArtifactStore for FsArtifactStore {
 
     fn get_verified(&self, digest: &Sha256Digest) -> Result<Vec<u8>, PolicyError> {
         let path = self.object_path(digest);
-        Self::verify_file_exact(&path, digest, None)
+        Self::verify_file_exact(&path, digest, None, self.max_object_bytes)
     }
 
     fn exists(&self, digest: &Sha256Digest) -> Result<bool, PolicyError> {
-        Ok(self.object_path(digest).is_file())
+        Ok(fs::symlink_metadata(self.object_path(digest)).is_ok_and(|m| m.file_type().is_file()))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::types::{NonEmptyString, TrustLevel};
+
+    #[test]
+    fn verify_file_exact_enforces_pre_read_byte_cap() {
+        let dir = std::env::temp_dir().join(format!("lynceus-cas-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cas = FsArtifactStore::open_with_max_object_bytes(&dir, 16).unwrap();
+        let big = vec![b'x'; 64];
+        let dg = sha256_digest(&big);
+        let prov = Provenance::new(
+            [TrustLevel::UntrustedRepo],
+            Vec::<ArtifactId>::new(),
+            NonEmptyString::parse("test").unwrap(),
+            NonEmptyString::parse("1").unwrap(),
+        );
+        cas.put_immutable(
+            ArtifactId::parse("big").unwrap(),
+            ArtifactKind::StaticEvidence,
+            &big,
+            &dg,
+            prov,
+        )
+        .unwrap();
+        assert_eq!(
+            cas.get_verified(&dg),
+            Err(PolicyError::ArtifactIntegrityConflict(
+                "stored artifact exceeds maximum allowed size"
+            ))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

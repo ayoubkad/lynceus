@@ -20,20 +20,21 @@ pub struct SanitizedOutput {
 /// - Removes all Markdown images `![alt](target)`.
 /// - Permits Markdown links `[label](url)` only when `url` is `http://` or `https://`
 ///   without userinfo and its host matches `allowed_hosts`; otherwise emits escaped `label`.
-/// - Escapes active HTML characters (`&`, `<`, `>`, `"`) in emitted prose.
+/// - Escapes active HTML characters (`&`, `<`, `>`, `"`, `'`) in emitted prose.
 /// - Bounds output to `max_bytes` on a UTF-8 char boundary.
 pub fn sanitize_markdown(input: &str, allowed_hosts: &[&str], max_bytes: usize) -> SanitizedOutput {
     let mut modified = false;
     let without_blocks = strip_dangerous_html_blocks(input, &mut modified);
-    let mut out = String::with_capacity(without_blocks.len());
-    let chars: Vec<char> = without_blocks.chars().collect();
+    let without_defs = strip_markdown_reference_definitions(&without_blocks, &mut modified);
+    let mut out = String::with_capacity(without_defs.len());
+    let chars: Vec<char> = without_defs.chars().collect();
     let mut i = 0usize;
 
     while i < chars.len() {
-        // Remove Markdown image syntax `![alt](target)`.
+        // Remove Markdown image syntax (inline `![alt](target)`, full/collapsed `![alt][ref]`, shortcut `![alt]`).
         if chars[i] == '!'
             && chars.get(i + 1) == Some(&'[')
-            && let Some(end) = skip_markdown_link_or_image(&chars, i + 1)
+            && let Some(end) = skip_markdown_image(&chars, i + 1)
         {
             modified = true;
             i = end;
@@ -44,7 +45,7 @@ pub fn sanitize_markdown(input: &str, allowed_hosts: &[&str], max_bytes: usize) 
         if chars[i] == '['
             && let Some((label, url, end)) = parse_markdown_link(&chars, i)
         {
-            let safe_label = escape_html_text(&label, &mut modified);
+            let safe_label = sanitize_link_label(&label, &mut modified, 0);
             if is_allowed_http_url(&url, allowed_hosts) {
                 out.push('[');
                 out.push_str(&safe_label);
@@ -75,6 +76,10 @@ pub fn sanitize_markdown(input: &str, allowed_hosts: &[&str], max_bytes: usize) 
             }
             '"' => {
                 out.push_str("&quot;");
+                modified = true;
+            }
+            '\'' => {
+                out.push_str("&#x27;");
                 modified = true;
             }
             c if is_bidi_or_zero_width(c) => {
@@ -178,69 +183,222 @@ pub const fn is_bidi_or_zero_width(ch: char) -> bool {
     )
 }
 
+const BLOCK_TAGS: &[&str] = &["script", "iframe", "style", "svg", "object", "embed"];
+
 fn strip_dangerous_html_blocks(input: &str, modified: &mut bool) -> String {
-    const TAGS: &[&str] = &["script", "iframe", "style", "svg", "object", "embed"];
-    let mut current = input.to_owned();
-    for &tag in TAGS {
-        let open_needle = format!("<{tag}");
-        let close_needle = format!("</{tag}>");
-        let mut search_from = 0usize;
-        loop {
-            let lower = current.to_ascii_lowercase();
-            let Some(rel_start) = lower.get(search_from..).and_then(|s| s.find(&open_needle))
-            else {
-                break;
-            };
-            let start = search_from + rel_start;
-            let after_name = start + open_needle.len();
-            let valid_tag_boundary = lower
-                .as_bytes()
-                .get(after_name)
-                .is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'));
-            if !valid_tag_boundary {
-                search_from = after_name;
-                continue;
-            }
-            *modified = true;
-            let end = if let Some(rel_close) =
-                lower.get(after_name..).and_then(|s| s.find(&close_needle))
-            {
-                after_name + rel_close + close_needle.len()
-            } else if let Some(rel_gt) = lower.get(after_name..).and_then(|s| s.find('>')) {
-                after_name + rel_gt + 1
-            } else {
-                current.len()
-            };
-            current.replace_range(start..end, "");
-            search_from = start;
-        }
-    }
-    // Strip standalone <img ...> tags outright.
-    let mut search_from = 0usize;
-    loop {
-        let lower = current.to_ascii_lowercase();
-        let Some(rel_start) = lower.get(search_from..).and_then(|s| s.find("<img")) else {
-            break;
-        };
-        let start = search_from + rel_start;
-        let after_name = start + 4;
-        if !lower
-            .as_bytes()
-            .get(after_name)
-            .is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'))
-        {
-            search_from = after_name;
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut copy_from = 0usize;
+    // Monotonic search cursors prevent O(N^2) rescanning on repeated unclosed tags.
+    let mut close_exhausted = [false; BLOCK_TAGS.len()];
+    let mut cached_close: [Option<(usize, usize)>; BLOCK_TAGS.len()] = [None; BLOCK_TAGS.len()];
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
             continue;
         }
-        *modified = true;
-        let end = lower
-            .get(after_name..)
-            .and_then(|s| s.find('>'))
-            .map_or(current.len(), |r| after_name + r + 1);
-        current.replace_range(start..end, "");
-        search_from = start;
+        let after_lt = i + 1;
+        if starts_with_tag_ci(bytes, after_lt, b"img") {
+            let after_name = after_lt + 3;
+            out.push_str(&input[copy_from..i]);
+            *modified = true;
+            let end = find_byte_from(bytes, after_name, b'>').map_or(bytes.len(), |p| p + 1);
+            i = end;
+            copy_from = end;
+            continue;
+        }
+        if let Some((tag_idx, tag)) = BLOCK_TAGS
+            .iter()
+            .enumerate()
+            .find(|(_, t)| starts_with_tag_ci(bytes, after_lt, t.as_bytes()))
+        {
+            let after_name = after_lt + tag.len();
+            out.push_str(&input[copy_from..i]);
+            *modified = true;
+
+            let close_end = if close_exhausted[tag_idx] {
+                None
+            } else if let Some((cstart, cend)) = cached_close[tag_idx]
+                && cstart >= after_name
+            {
+                Some(cend)
+            } else if let Some((cstart, cend)) =
+                find_closing_tag_ci(bytes, after_name, tag.as_bytes())
+            {
+                cached_close[tag_idx] = Some((cstart, cend));
+                Some(cend)
+            } else {
+                close_exhausted[tag_idx] = true;
+                cached_close[tag_idx] = None;
+                None
+            };
+
+            let end = if let Some(cend) = close_end {
+                cend
+            } else if let Some(gt) = find_byte_from(bytes, after_name, b'>') {
+                gt + 1
+            } else {
+                bytes.len()
+            };
+            i = end;
+            copy_from = end;
+            continue;
+        }
+        i += 1;
     }
-    current
+
+    if copy_from < input.len() {
+        out.push_str(&input[copy_from..]);
+    }
+    out
+}
+
+fn is_tag_boundary(b: u8) -> bool {
+    matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn starts_with_tag_ci(bytes: &[u8], start: usize, tag: &[u8]) -> bool {
+    let end = start + tag.len();
+    if let Some(slice) = bytes.get(start..end)
+        && slice.eq_ignore_ascii_case(tag)
+        && let Some(&next) = bytes.get(end)
+    {
+        return is_tag_boundary(next);
+    }
+    false
+}
+
+fn find_byte_from(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
+    bytes
+        .get(start..)?
+        .iter()
+        .position(|&b| b == needle)
+        .map(|rel| start + rel)
+}
+
+fn find_closing_tag_ci(bytes: &[u8], start: usize, tag: &[u8]) -> Option<(usize, usize)> {
+    let mut pos = start;
+    while pos + 2 + tag.len() < bytes.len() {
+        if bytes[pos] == b'<'
+            && bytes[pos + 1] == b'/'
+            && bytes[pos + 2..pos + 2 + tag.len()].eq_ignore_ascii_case(tag)
+        {
+            let after_name = pos + 2 + tag.len();
+            if let Some(&b) = bytes.get(after_name)
+                && (b == b'>' || matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+                && let Some(gt) = find_byte_from(bytes, after_name, b'>')
+            {
+                return Some((pos, gt + 1));
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn strip_markdown_reference_definitions(input: &str, modified: &mut bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut lines = input.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let stripped_eol = line.trim_end_matches(['\r', '\n']);
+        if let Some(after_colon) = match_reference_definition_prefix(stripped_eol) {
+            *modified = true;
+            // CommonMark permits the URL destination on the immediately following line.
+            if after_colon.trim().is_empty()
+                && let Some(&next_line) = lines.peek()
+                && !next_line.trim_end_matches(['\r', '\n']).trim().is_empty()
+            {
+                lines.next();
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn match_reference_definition_prefix(line: &str) -> Option<&str> {
+    let mut s = line;
+    // Strip optional blockquote markers and up to 3 leading spaces.
+    loop {
+        let mut spaces = 0usize;
+        let bytes = s.as_bytes();
+        while spaces < 3 && bytes.get(spaces) == Some(&b' ') {
+            spaces += 1;
+        }
+        let rest = &s[spaces..];
+        if let Some(after_bq) = rest.strip_prefix('>') {
+            s = after_bq;
+        } else {
+            s = rest;
+            break;
+        }
+    }
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    if chars.first().map(|(_, c)| *c) != Some('[') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut idx = 1usize;
+    while idx < chars.len() {
+        let (_, ch) = chars[idx];
+        if ch == '\\' {
+            idx += 2;
+            continue;
+        }
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    if depth != 0 || idx == 1 {
+        return None;
+    }
+    let (_, next_ch) = *chars.get(idx + 1)?;
+    if next_ch != ':' {
+        return None;
+    }
+    let after_colon_byte = chars[idx + 1].0 + ':'.len_utf8();
+    Some(&s[after_colon_byte..])
+}
+
+fn sanitize_link_label(label: &str, modified: &mut bool, depth: usize) -> String {
+    if depth > 8 {
+        return escape_html_text(label, modified);
+    }
+    let chars: Vec<char> = label.chars().collect();
+    let mut stripped = String::with_capacity(label.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '!'
+            && chars.get(i + 1) == Some(&'[')
+            && let Some(end) = skip_markdown_image(&chars, i + 1)
+        {
+            *modified = true;
+            i = end;
+            continue;
+        }
+        if chars[i] == '['
+            && let Some((inner, _, end)) = parse_markdown_link(&chars, i)
+        {
+            *modified = true;
+            stripped.push_str(&sanitize_link_label(&inner, modified, depth + 1));
+            i = end;
+            continue;
+        }
+        stripped.push(chars[i]);
+        i += 1;
+    }
+    escape_html_text(&stripped, modified)
 }
 
 fn escape_html_text(s: &str, modified: &mut bool) -> String {
@@ -263,6 +421,10 @@ fn escape_html_text(s: &str, modified: &mut bool) -> String {
                 out.push_str("&quot;");
                 *modified = true;
             }
+            '\'' => {
+                out.push_str("&#x27;");
+                *modified = true;
+            }
             c if is_bidi_or_zero_width(c) => {
                 *modified = true;
             }
@@ -272,26 +434,58 @@ fn escape_html_text(s: &str, modified: &mut bool) -> String {
     out
 }
 
-fn skip_markdown_link_or_image(chars: &[char], bracket_pos: usize) -> Option<usize> {
-    parse_markdown_link(chars, bracket_pos).map(|(_, _, end)| end)
-}
-
-fn parse_markdown_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
+fn find_matching_bracket(chars: &[char], start: usize) -> Option<usize> {
     if chars.get(start) != Some(&'[') {
         return None;
     }
+    let mut depth = 1usize;
     let mut i = start + 1;
-    while i < chars.len() && chars[i] != ']' {
-        if chars[i] == '\n' {
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\n' {
             return None;
+        }
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
-    if chars.get(i) != Some(&']') || chars.get(i + 1) != Some(&'(') {
+    None
+}
+
+fn skip_markdown_image(chars: &[char], bracket_pos: usize) -> Option<usize> {
+    if let Some((_, _, end)) = parse_markdown_link(chars, bracket_pos) {
+        return Some(end);
+    }
+    let close = find_matching_bracket(chars, bracket_pos)?;
+    // Full or collapsed reference-style image: `![alt][ref]` / `![alt][]`.
+    if chars.get(close + 1) == Some(&'[')
+        && let Some(ref_close) = find_matching_bracket(chars, close + 1)
+    {
+        return Some(ref_close + 1);
+    }
+    // Shortcut reference-style image: `![alt]`.
+    Some(close + 1)
+}
+
+fn parse_markdown_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
+    let close = find_matching_bracket(chars, start)?;
+    if chars.get(close + 1) != Some(&'(') {
         return None;
     }
-    let label: String = chars[start + 1..i].iter().collect();
-    let url_start = i + 2;
+    let label: String = chars[start + 1..close].iter().collect();
+    let url_start = close + 2;
     let mut j = url_start;
     let mut paren_depth = 0usize;
     while j < chars.len() {
@@ -313,7 +507,7 @@ fn parse_markdown_link(chars: &[char], start: usize) -> Option<(String, String, 
 fn is_allowed_http_url(raw_url: &str, allowed_hosts: &[&str]) -> bool {
     if raw_url
         .bytes()
-        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'<' | b'>'))
+        .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'"' | b'\'' | b'<' | b'>'))
     {
         return false;
     }
@@ -329,7 +523,24 @@ fn is_allowed_http_url(raw_url: &str, allowed_hosts: &[&str]) -> bool {
     if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return false;
     }
-    let host = authority.split(':').next().unwrap_or("");
+    let host = match authority.split_once(':') {
+        None => authority,
+        Some((h, port_str)) => {
+            if port_str.is_empty()
+                || port_str.starts_with('0')
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+            let Ok(port) = port_str.parse::<u16>() else {
+                return false;
+            };
+            if port == 0 {
+                return false;
+            }
+            h
+        }
+    };
     if host.is_empty() {
         return false;
     }

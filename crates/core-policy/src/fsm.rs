@@ -329,7 +329,10 @@ pub fn apply_transition(
                 next.state = PipelineState::Deciding;
             } else if guards.feasible_path_proven {
                 next.state = PipelineState::StaticReachable;
-            } else if guards.investigation_allowed && !next.scheduling_closed {
+            } else if guards.investigation_allowed
+                && guards.target_resolved
+                && !next.scheduling_closed
+            {
                 next.state = PipelineState::Investigating;
             } else {
                 next.state = PipelineState::Deciding;

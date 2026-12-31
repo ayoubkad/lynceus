@@ -195,7 +195,12 @@ impl DecisionEngine for PureDecisionEngine {
 
         let admissible: Vec<&Fact> = facts
             .iter()
-            .filter(|f| f.status == FactStatus::Admissible && f.subject == VerdictSubject::Base)
+            .filter(|f| {
+                f.status == FactStatus::Admissible
+                    && f.subject == VerdictSubject::Base
+                    && !f.evidence_refs.is_empty()
+                    && is_claim_origin_compatible(f.claim, f.origin)
+            })
             .collect();
 
         let static_witness_refs = collect_refs(&admissible, FactClaim::StaticReachableWitness);
@@ -241,10 +246,8 @@ impl DecisionEngine for PureDecisionEngine {
             MitigationStatus::NotInvoked
         };
 
-        // Compute or reuse frozen base_assessment (rules 1–7, first match wins).
-        let base_assessment = if let Some(frozen) = &input.frozen_base_assessment {
-            frozen.clone()
-        } else if conflict {
+        // Always compute base_assessment from pure rules 1–7, then verify any frozen snapshot.
+        let computed_base = if conflict {
             add_uncertainty(
                 &mut uncertainties,
                 UncertaintyCode::ConflictingEvidence,
@@ -361,6 +364,24 @@ impl DecisionEngine for PureDecisionEngine {
                 rule_id: DecisionRuleId::RDefault,
                 evidence_refs: BTreeSet::new(),
             }
+        };
+
+        let base_assessment = if let Some(frozen) = &input.frozen_base_assessment {
+            if frozen.verdict == FinalVerdict::ValidatedFix
+                || frozen.rule_id == DecisionRuleId::RFix
+            {
+                return Err(PolicyError::InvalidSchema(
+                    "frozen_base_assessment cannot be ValidatedFix or R-Fix".into(),
+                ));
+            }
+            if frozen != &computed_base {
+                return Err(PolicyError::InvalidSchema(
+                    "frozen_base_assessment does not match recomputed base assessment".into(),
+                ));
+            }
+            frozen.clone()
+        } else {
+            computed_base
         };
 
         // Ensure coverage gaps stay explicitly surfaced even when a positive witness survives (C-B).
@@ -492,8 +513,20 @@ fn collect_refs(admissible: &[&Fact], claim: FactClaim) -> BTreeSet<ArtifactId> 
     out
 }
 
+pub(crate) const fn is_claim_origin_compatible(claim: FactClaim, origin: ProofOrigin) -> bool {
+    match claim {
+        FactClaim::StaticReachableWitness | FactClaim::StaticAbsenceProof => {
+            matches!(origin, ProofOrigin::Static)
+        }
+        FactClaim::RuntimeReachable
+        | FactClaim::RuntimeImpact
+        | FactClaim::MitigationControlVerified => matches!(origin, ProofOrigin::RuntimeObserved),
+        FactClaim::AttributionDisputed => true,
+    }
+}
+
 fn is_mitigation_verified(m: &MitigationEvidence, base_tree_digest: &Sha256Digest) -> bool {
-    if m.status != MitigationStatus::Verified {
+    if !m.invoked_and_anchored || m.status != MitigationStatus::Verified {
         return false;
     }
     if m.validated_path_count == 0 || m.dominance_ref.is_none() || m.all_paths_ref.is_none() {
@@ -513,6 +546,10 @@ fn is_mitigation_verified(m: &MitigationEvidence, base_tree_digest: &Sha256Diges
 }
 
 fn is_valid_fix_comparison(comp: &FixComparisonInput, base_tree_digest: &Sha256Digest) -> bool {
+    // A patch comparison must evaluate a tree that differs from the unmodified base.
+    if &comp.applied_tree_digest == base_tree_digest {
+        return false;
+    }
     // §7.3 exact 2x2 table.
     if comp.before_security.status != TestStatus::Fail
         || comp.after_security.status != TestStatus::Pass
@@ -603,7 +640,18 @@ fn is_valid_fix_comparison(comp: &FixComparisonInput, base_tree_digest: &Sha256D
             .chain(&comp.before_regression.runs)
             .chain(&comp.after_regression.runs)
             .all(|r| r.environment_digest == sb.environment_digest)
-        && sb.stimulus_digest == sa.stimulus_digest
+        && comp
+            .before_security
+            .runs
+            .iter()
+            .chain(&comp.after_security.runs)
+            .all(|r| r.stimulus_digest == sb.stimulus_digest)
+        && comp
+            .before_regression
+            .runs
+            .iter()
+            .chain(&comp.after_regression.runs)
+            .all(|r| r.stimulus_digest == rb.stimulus_digest)
         && sb.test_digest == sa.test_digest
         && sb.oracle_digest == sa.oracle_digest
         && rb.test_digest == ra.test_digest

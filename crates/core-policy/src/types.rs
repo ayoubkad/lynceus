@@ -794,7 +794,8 @@ pub enum RemediationAdvice {
 }
 
 impl RemediationAdvice {
-    /// Validates strict grammar on Tier 1 display fields (no whitespace, newlines, or control chars; W-C).
+    /// Validates strict npm/PyPI package identifier, SemVer 2.0.0 / PEP 440 version, and
+    /// specifier range grammars on Tier 1 display fields (no free text, whitespace, or control chars; W-C).
     pub fn tier1_upgrade(
         package: impl Into<String>,
         installed: impl Into<String>,
@@ -802,11 +803,11 @@ impl RemediationAdvice {
         fixed_version: Option<String>,
         direct: bool,
     ) -> Result<Self, PolicyError> {
-        let package = validate_strict_token("package", package.into())?;
-        let installed = validate_strict_token("installed", installed.into())?;
-        let fixed_range = validate_strict_token("fixed_range", fixed_range.into())?;
+        let package = validate_package_name("package", package.into())?;
+        let installed = validate_version("installed", installed.into())?;
+        let fixed_range = validate_version_range("fixed_range", fixed_range.into())?;
         let fixed_version = match fixed_version {
-            Some(v) => Some(validate_strict_token("fixed_version", v)?),
+            Some(v) => Some(validate_version("fixed_version", v)?),
             None => None,
         };
         Ok(Self::Tier1Upgrade {
@@ -828,34 +829,313 @@ impl RemediationAdvice {
     }
 }
 
-fn validate_strict_token(field: &'static str, value: String) -> Result<String, PolicyError> {
+fn validate_package_name(field: &'static str, value: String) -> Result<String, PolicyError> {
     if value.is_empty() || value.len() > 128 {
         return Err(PolicyError::InvalidRemediationField { field, value });
     }
-    let valid = value.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'.' | b'-'
-                    | b'_'
-                    | b'@'
-                    | b'/'
-                    | b'+'
-                    | b'<'
-                    | b'>'
-                    | b'='
-                    | b','
-                    | b'^'
-                    | b'~'
-                    | b'!'
-                    | b'*'
-            )
-    });
+    let valid = if let Some(rest) = value.strip_prefix('@') {
+        // Scoped npm package: `@<scope>/<name>`, lowercase ASCII only, no leading `.`/`_`/`-`.
+        if let Some((scope, name)) = rest.split_once('/') {
+            !name.contains('/') && is_npm_segment(scope) && is_npm_segment(name)
+        } else {
+            false
+        }
+    } else {
+        // Unscoped npm or PyPI (PEP 508) package identifier.
+        is_unscoped_pkg_name(&value)
+    };
     if valid {
         Ok(value)
     } else {
         Err(PolicyError::InvalidRemediationField { field, value })
     }
+}
+
+fn is_npm_segment(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    if !(last.is_ascii_lowercase() || last.is_ascii_digit()) {
+        return false;
+    }
+    !s.contains("..")
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+fn is_unscoped_pkg_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && last.is_ascii_alphanumeric()
+        && !s.contains("..")
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn validate_version(field: &'static str, value: String) -> Result<String, PolicyError> {
+    if !value.is_empty() && value.len() <= 128 && is_valid_version(&value) {
+        Ok(value)
+    } else {
+        Err(PolicyError::InvalidRemediationField { field, value })
+    }
+}
+
+fn validate_version_range(field: &'static str, value: String) -> Result<String, PolicyError> {
+    if value.is_empty() || value.len() > 128 {
+        return Err(PolicyError::InvalidRemediationField { field, value });
+    }
+    let valid = value.split(',').all(is_valid_range_clause);
+    if valid {
+        Ok(value)
+    } else {
+        Err(PolicyError::InvalidRemediationField { field, value })
+    }
+}
+
+fn is_valid_range_clause(clause: &str) -> bool {
+    if clause.is_empty() {
+        return false;
+    }
+    if let Some(rest) = clause.strip_prefix("===") {
+        return is_valid_version(rest);
+    }
+    if let Some(rest) = clause
+        .strip_prefix("==")
+        .or_else(|| clause.strip_prefix("!="))
+    {
+        return is_valid_version(rest) || is_valid_pep440_wildcard(rest);
+    }
+    if let Some(rest) = clause.strip_prefix("~=") {
+        return is_valid_pep440_compatible(rest);
+    }
+    if let Some(rest) = clause
+        .strip_prefix(">=")
+        .or_else(|| clause.strip_prefix("<="))
+        .or_else(|| clause.strip_prefix('>'))
+        .or_else(|| clause.strip_prefix('<'))
+    {
+        return is_valid_version(rest);
+    }
+    if let Some(rest) = clause
+        .strip_prefix('^')
+        .or_else(|| clause.strip_prefix('~'))
+        .or_else(|| clause.strip_prefix('='))
+    {
+        return is_valid_semver(rest);
+    }
+    is_valid_version(clause)
+}
+
+fn is_valid_version(s: &str) -> bool {
+    is_valid_semver(s) || is_valid_pep440(s)
+}
+
+fn is_non_leading_zero_uint(s: &str) -> bool {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    s.len() == 1 || !s.starts_with('0')
+}
+
+fn is_valid_semver(s: &str) -> bool {
+    if s.is_empty() || !s.is_ascii() {
+        return false;
+    }
+    let (without_build, build) = match s.split_once('+') {
+        Some((l, r)) => (l, Some(r)),
+        None => (s, None),
+    };
+    if let Some(b) = build
+        && (b.contains('+')
+            || b.is_empty()
+            || !b.split('.').all(|id| {
+                !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            }))
+    {
+        return false;
+    }
+    let (core, pre) = match without_build.split_once('-') {
+        Some((l, r)) => (l, Some(r)),
+        None => (without_build, None),
+    };
+    if let Some(p) = pre
+        && (p.is_empty()
+            || !p.split('.').all(|id| {
+                if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+                    return false;
+                }
+                if id.bytes().all(|c| c.is_ascii_digit()) {
+                    is_non_leading_zero_uint(id)
+                } else {
+                    true
+                }
+            }))
+    {
+        return false;
+    }
+    let mut parts = core.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && is_non_leading_zero_uint(major)
+        && is_non_leading_zero_uint(minor)
+        && is_non_leading_zero_uint(patch)
+}
+
+fn is_valid_pep440(s: &str) -> bool {
+    parse_pep440_release_count(s).is_some()
+}
+
+fn is_valid_pep440_compatible(s: &str) -> bool {
+    if s.contains('+') {
+        return false;
+    }
+    parse_pep440_release_count(s).is_some_and(|n| n >= 2)
+}
+
+fn is_valid_pep440_wildcard(s: &str) -> bool {
+    let Some(prefix) = s.strip_suffix(".*") else {
+        return false;
+    };
+    !prefix.is_empty() && prefix.split('.').all(is_non_leading_zero_uint)
+}
+
+fn parse_pep440_release_count(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.is_ascii() || s.contains('!') {
+        return None;
+    }
+    let (main, local) = match s.split_once('+') {
+        Some((l, r)) => (l, Some(r)),
+        None => (s, None),
+    };
+    if let Some(loc) = local
+        && (loc.is_empty()
+            || loc.contains('+')
+            || !loc
+                .split(['.', '-', '_'])
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric())))
+    {
+        return None;
+    }
+
+    // Release segment: N(.N)* with no leading zeros.
+    let mut rem = main;
+    let mut release_count = 0usize;
+    loop {
+        let len = take_ascii_digits(rem);
+        if len == 0 || !is_non_leading_zero_uint(&rem[..len]) {
+            return None;
+        }
+        release_count += 1;
+        rem = &rem[len..];
+        if let Some(after_dot) = rem.strip_prefix('.')
+            && after_dot.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            rem = after_dot;
+            continue;
+        }
+        break;
+    }
+
+    // Optional pre-release: [._-]?(alpha|beta|preview|pre|rc|a|b|c)[._-]?N
+    rem = consume_pep440_pre(rem);
+    // Optional post-release: -N | [._-]?(post|rev|r)[._-]?N
+    rem = consume_pep440_post(rem);
+    // Optional dev-release: [._-]?dev[._-]?N
+    rem = consume_pep440_dev(rem);
+
+    if rem.is_empty() {
+        Some(release_count)
+    } else {
+        None
+    }
+}
+
+fn take_ascii_digits(s: &str) -> usize {
+    s.bytes().take_while(u8::is_ascii_digit).count()
+}
+
+fn strip_opt_sep(s: &str) -> &str {
+    s.strip_prefix(['.', '-', '_']).unwrap_or(s)
+}
+
+fn strip_tag_ci<'a>(s: &'a str, tags: &[&str]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    for &tag in tags {
+        let tb = tag.as_bytes();
+        if let Some(prefix) = bytes.get(..tb.len())
+            && prefix.eq_ignore_ascii_case(tb)
+        {
+            return Some(&s[tb.len()..]);
+        }
+    }
+    None
+}
+
+fn consume_pep440_pre(s: &str) -> &str {
+    let after_sep = strip_opt_sep(s);
+    const PRE_TAGS: &[&str] = &["preview", "alpha", "beta", "pre", "rc", "a", "b", "c"];
+    if let Some(after_tag) = strip_tag_ci(after_sep, PRE_TAGS) {
+        let after_tag_sep = strip_opt_sep(after_tag);
+        let digits = take_ascii_digits(after_tag_sep);
+        if digits > 0 && is_non_leading_zero_uint(&after_tag_sep[..digits]) {
+            return &after_tag_sep[digits..];
+        }
+    }
+    s
+}
+
+fn consume_pep440_post(s: &str) -> &str {
+    if let Some(after_dash) = s.strip_prefix('-') {
+        let digits = take_ascii_digits(after_dash);
+        if digits > 0 && is_non_leading_zero_uint(&after_dash[..digits]) {
+            return &after_dash[digits..];
+        }
+    }
+    let after_sep = strip_opt_sep(s);
+    const POST_TAGS: &[&str] = &["post", "rev", "r"];
+    if let Some(after_tag) = strip_tag_ci(after_sep, POST_TAGS) {
+        let after_tag_sep = strip_opt_sep(after_tag);
+        let digits = take_ascii_digits(after_tag_sep);
+        if digits > 0 && is_non_leading_zero_uint(&after_tag_sep[..digits]) {
+            return &after_tag_sep[digits..];
+        }
+    }
+    s
+}
+
+fn consume_pep440_dev(s: &str) -> &str {
+    let after_sep = strip_opt_sep(s);
+    if let Some(after_tag) = strip_tag_ci(after_sep, &["dev"]) {
+        let after_tag_sep = strip_opt_sep(after_tag);
+        let digits = take_ascii_digits(after_tag_sep);
+        if digits > 0 && is_non_leading_zero_uint(&after_tag_sep[..digits]) {
+            return &after_tag_sep[digits..];
+        }
+    }
+    s
 }
 
 /// Content-addressed artifact kind stored in CAS (§9.1, §10.3).

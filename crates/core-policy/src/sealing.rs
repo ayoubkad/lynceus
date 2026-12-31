@@ -118,20 +118,28 @@ impl Ed25519SealProvider {
         })
     }
 
-    /// Loads an existing 32-byte `operator.key`, rejecting symlinks and group/world-accessible
-    /// permissions on Unix (§10.1).
+    /// Loads an existing 32-byte `operator.key` using `O_NOFOLLOW | O_NONBLOCK` and open-fd
+    /// metadata checks, rejecting symlinks, non-regular files, and non-`0600`/`0400` modes (§10.1).
     pub fn load_key(path: &Path, key_id: NonEmptyString) -> Result<Self, PolicyError> {
-        let meta = fs::symlink_metadata(path)
+        let file = open_nofollow_nonblock(path).map_err(|e| {
+            if is_symlink_loop(&e) {
+                PolicyError::InvalidKeyFile("key file must not be a symlink".into())
+            } else {
+                PolicyError::InvalidKeyFile(format!("cannot open key file: {e}"))
+            }
+        })?;
+        let meta = file
+            .metadata()
             .map_err(|e| PolicyError::InvalidKeyFile(format!("cannot stat key file: {e}")))?;
-        if meta.file_type().is_symlink() {
+        if !meta.file_type().is_file() {
             return Err(PolicyError::InvalidKeyFile(
-                "key file must not be a symlink".into(),
+                "key file must be a regular file".into(),
             ));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
+            if meta.permissions().mode() & 0o177 != 0 {
                 return Err(PolicyError::InvalidKeyFile(
                     "key file permissions too permissive (expected 0600)".into(),
                 ));
@@ -143,11 +151,18 @@ impl Ed25519SealProvider {
                 meta.len()
             )));
         }
-        let mut seed = Zeroizing::new([0u8; 32]);
-        let mut file = fs::File::open(path)
-            .map_err(|e| PolicyError::InvalidKeyFile(format!("cannot open key file: {e}")))?;
-        file.read_exact(&mut *seed)
+        let mut buf = Zeroizing::new(Vec::with_capacity(33));
+        file.take(33)
+            .read_to_end(&mut buf)
             .map_err(|e| PolicyError::InvalidKeyFile(format!("cannot read key file: {e}")))?;
+        if buf.len() != 32 {
+            return Err(PolicyError::InvalidKeyFile(format!(
+                "expected 32-byte Ed25519 seed, found {} bytes",
+                buf.len()
+            )));
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&buf);
         let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
         Ok(Self {
@@ -283,4 +298,111 @@ fn validate_seal_headers(
         ));
     }
     validate_rfc3339_utc(sealed_at.as_str())
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_ELOOP: i32 = 62;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    target_arch = "aarch64"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(target_arch = "aarch64")
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNIX_ELOOP: i32 = 40;
+
+pub(crate) fn open_nofollow_nonblock(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "symlink not allowed",
+            ));
+        }
+    }
+    opts.open(path)
+}
+
+pub(crate) fn is_symlink_loop(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(UNIX_ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        err.kind() == std::io::ErrorKind::InvalidInput
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc8032_test_vector_1_full_signature_bytes() {
+        let seed: [u8; 32] = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
+            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
+            0x1c, 0xae, 0x7f, 0x60,
+        ];
+        let expected_sig: [u8; 64] = [
+            0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e,
+            0x82, 0x8a, 0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65,
+            0x22, 0x49, 0x01, 0x55, 0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e,
+            0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b, 0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24,
+            0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+        ];
+        let key = SigningKey::from_bytes(&seed);
+        let sig = key.sign(b"");
+        assert_eq!(sig.to_bytes(), expected_sig);
+        key.verifying_key().verify_strict(b"", &sig).unwrap();
+    }
 }

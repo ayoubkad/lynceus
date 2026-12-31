@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_policy::{
     ArtifactId, ArtifactKind, ArtifactRecord, ArtifactStore, AttemptContext, AttemptEvent,
-    AttemptId, BundleMitigation, BundleObligation, BundlePatch, CandidateId, CheckResult,
-    CoverageCheck, CoverageReport, DecisionEngine, DecisionInput, DecisionRuleId, DependencyRecord,
+    AttemptId, BundleMitigation, BundlePatch, CandidateId, CheckResult, CoverageCheck,
+    CoverageReport, DecisionEngine, DecisionInput, DecisionRuleId, DependencyRecord,
     DependencyTreatment, EVIDENCE_BUNDLE_SCHEMA_V3_1, Ed25519SealProvider, EventId, EvidenceBundle,
     Fact, FactClaim, FactStatus, FinalVerdict, FsArtifactStore, GitCommitSha,
     InvalidEvidenceReason, JcsValue, LedgerStore, MitigationStatus, NonEmptyString, ObligationKind,
@@ -1275,17 +1275,6 @@ fn operator_key_enforces_0600_and_rejects_symlinks() {
 }
 
 #[test]
-fn bundle_obligation_struct_is_unused_warning_free() {
-    let ob = BundleObligation {
-        name: ne("o1"),
-        open: false,
-        required_for_dismissal: true,
-        affected_by_failure: false,
-    };
-    assert!(!ob.open);
-}
-
-#[test]
 fn independent_golden_vectors_rfc8785_rfc8032_and_nist_sha256() {
     // NIST FIPS 180-4 SHA-256 golden vectors.
     assert_eq!(
@@ -1324,4 +1313,47 @@ fn independent_golden_vectors_rfc8785_rfc8032_and_nist_sha256() {
     ];
     let provider = Ed25519SealProvider::from_seed_bytes(ne("rfc8032-tv1"), &seed);
     assert_eq!(provider.public_key_bytes(), expected_pk);
+
+    // Sign a canonical unsigned envelope with the RFC 8032 TV1 key and verify strict acceptance
+    // plus rejection of a single flipped signature bit.
+    let tv1_seal = provider
+        .sign_envelope(&SealEnvelope {
+            domain: SEAL_DOMAIN.into(),
+            canonicalization_version: SEAL_CANONICALIZATION.into(),
+            hash_algorithm: SEAL_HASH_ALGORITHM.into(),
+            signature_algorithm: SEAL_SIGNATURE_ALGORITHM.into(),
+            key_id: ne("rfc8032-tv1"),
+            sealed_at_rfc3339: ne("2026-12-30T16:45:00Z"),
+            bundle_digest: d('a'),
+        })
+        .unwrap();
+    assert_eq!(
+        core_policy::verify_seal_with_public_key(
+            &expected_pk,
+            &ne("rfc8032-tv1"),
+            &d('a'),
+            &tv1_seal
+        ),
+        Ok(())
+    );
+    let mut flipped_b64 = tv1_seal.signature_b64.as_str().to_owned();
+    let flip = if flipped_b64.starts_with('A') {
+        'B'
+    } else {
+        'A'
+    };
+    flipped_b64.replace_range(0..1, &flip.to_string());
+    let mut bad_seal = tv1_seal;
+    bad_seal.signature_b64 = ne(&flipped_b64);
+    assert_eq!(
+        core_policy::verify_seal_with_public_key(
+            &expected_pk,
+            &ne("rfc8032-tv1"),
+            &d('a'),
+            &bad_seal
+        ),
+        Err(PolicyError::InvalidSignature(
+            "Ed25519 signature verification failed"
+        ))
+    );
 }
