@@ -4,5 +4,11 @@
     "noEmit": true
   },
   "files": [],
-  "include": []
+  "include": [],
+  "references": [
+    { "path": "./packages/agent-runtime" },
+    { "path": "./packages/model-transport" },
+    { "path": "./packages/intake" },
+    { "path": "./packages/cli" }
+  ]
 }
