@@ -187,7 +187,12 @@ proptest! {
                     let err = non_daemon_error(kind);
                     prop_assert!(!err.counts_toward_circuit_breaker());
                     breaker.record_error(&err, now_ms);
-                    prop_assert_eq!(breaker.state(), prev_state);
+                    let expected_state = if prev_state == (BreakerState::HalfOpen { probe_in_flight: true }) {
+                        BreakerState::HalfOpen { probe_in_flight: false }
+                    } else {
+                        prev_state
+                    };
+                    prop_assert_eq!(breaker.state(), expected_state);
                     prop_assert_eq!(breaker.consecutive_failures(), prev_failures);
                     prop_assert_eq!(breaker.is_session_disabled(), prev_disabled);
                 }

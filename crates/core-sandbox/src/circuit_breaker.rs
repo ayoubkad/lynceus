@@ -138,6 +138,18 @@ impl CircuitBreaker {
             return;
         }
         if !err.counts_toward_circuit_breaker() {
+            // A9 / W-F: release the single HalfOpen probe on non-daemon failures
+            // (Timeout, CleanupUnconfirmed, hook Io, etc.) so the breaker never deadlocks.
+            if matches!(
+                self.state,
+                BreakerState::HalfOpen {
+                    probe_in_flight: true
+                }
+            ) {
+                self.state = BreakerState::HalfOpen {
+                    probe_in_flight: false,
+                };
+            }
             return;
         }
         match self.state {

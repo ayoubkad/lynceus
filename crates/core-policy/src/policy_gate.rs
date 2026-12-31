@@ -30,24 +30,106 @@ pub enum NetworkMethod {
 }
 
 /// Capability grant issued by Rust and bound to a session, role, attempt, and revision (§3.2).
+///
+/// Fields are private so callers must use [`CapabilityGrant::issue`] (which rejects
+/// `Role::Quarantined` and zero limits/expiry) and [`CapabilityGrant::revoke`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityGrant {
-    /// Bound session identifier.
-    pub session_id: SessionId,
-    /// Bound role (`Quarantined` cannot hold executable/tool grants).
-    pub role: Role,
-    /// Bound attempt identifier.
-    pub attempt_id: AttemptId,
-    /// Bound immutable Git commit revision.
-    pub revision: GitCommitSha,
-    /// Permitted operation.
-    pub operation: Operation,
-    /// Maximum read units/bytes allowed per call.
-    pub max_read_limit: u64,
-    /// Expiry timestamp in monotonic milliseconds supplied by caller.
-    pub expires_at_ms: u64,
-    /// Whether this capability was revoked (e.g., on session close).
-    pub revoked: bool,
+    session_id: SessionId,
+    role: Role,
+    attempt_id: AttemptId,
+    revision: GitCommitSha,
+    operation: Operation,
+    max_read_limit: u64,
+    expires_at_ms: u64,
+    revoked: bool,
+}
+
+impl CapabilityGrant {
+    /// Issues a validated capability grant bound to session, role, attempt, and revision (§3.2).
+    ///
+    /// Rejects `Role::Quarantined` (zero tool access, §5.1), zero `max_read_limit`, and
+    /// zero `expires_at_ms`.
+    pub fn issue(
+        session_id: SessionId,
+        role: Role,
+        attempt_id: AttemptId,
+        revision: GitCommitSha,
+        operation: Operation,
+        max_read_limit: u64,
+        expires_at_ms: u64,
+    ) -> Result<Self, PolicyError> {
+        if role == Role::Quarantined {
+            return Err(PolicyError::CapabilityDenied(
+                "quarantined role has zero tool access",
+            ));
+        }
+        if max_read_limit == 0 {
+            return Err(PolicyError::CapabilityDenied(
+                "max_read_limit must be positive",
+            ));
+        }
+        if expires_at_ms == 0 {
+            return Err(PolicyError::CapabilityDenied(
+                "expires_at_ms must be positive",
+            ));
+        }
+        Ok(Self {
+            session_id,
+            role,
+            attempt_id,
+            revision,
+            operation,
+            max_read_limit,
+            expires_at_ms,
+            revoked: false,
+        })
+    }
+
+    /// Borrows the bound session identifier.
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Returns the bound role.
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
+    /// Borrows the bound attempt identifier.
+    pub fn attempt_id(&self) -> &AttemptId {
+        &self.attempt_id
+    }
+
+    /// Borrows the bound Git commit revision.
+    pub fn revision(&self) -> &GitCommitSha {
+        &self.revision
+    }
+
+    /// Returns the permitted operation.
+    pub const fn operation(&self) -> Operation {
+        self.operation
+    }
+
+    /// Returns the maximum read units/bytes allowed per call.
+    pub const fn max_read_limit(&self) -> u64 {
+        self.max_read_limit
+    }
+
+    /// Returns the expiry timestamp in monotonic milliseconds.
+    pub const fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+
+    /// Returns whether this capability has been revoked.
+    pub const fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+
+    /// Permanently revokes this capability grant.
+    pub const fn revoke(&mut self) {
+        self.revoked = true;
+    }
 }
 
 /// Request checked against a [`CapabilityGrant`] (F-C).
@@ -70,7 +152,7 @@ pub struct CapabilityRequest {
 }
 
 /// Single-use authorization binding outbound payload digest, destination, and nonce (§3.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct SingleUseAuth {
     /// Authorized operation.
     pub operation: Operation,
@@ -276,15 +358,19 @@ impl Budgets {
                 "token reservation already settled",
             ));
         }
-        reservation.settled = true;
         let charge = attested_usage.unwrap_or(reservation.reserved);
-        self.reserved_tokens = self.reserved_tokens.saturating_sub(reservation.reserved);
-        self.committed_tokens = self.committed_tokens.saturating_add(charge);
-        if self.committed_tokens > self.max_tokens {
+        let next_reserved = self.reserved_tokens.saturating_sub(reservation.reserved);
+        let next_committed = self.committed_tokens.saturating_add(charge);
+        if next_committed > self.max_tokens
+            || next_committed.saturating_add(next_reserved) > self.max_tokens
+        {
             return Err(PolicyError::BudgetExhausted(
                 "attested tokens exceeded max_tokens",
             ));
         }
+        reservation.settled = true;
+        self.reserved_tokens = next_reserved;
+        self.committed_tokens = next_committed;
         Ok(())
     }
 

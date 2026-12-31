@@ -9,14 +9,15 @@ use crate::canonical::{
     decode_coverage_report, decode_evidence_bundle, decode_seal, decode_transitions_prefix,
     encode_evidence_bundle, sha256_digest,
 };
-use crate::coverage::recompute_coverage_status;
+use crate::coverage::{CoverageReport, recompute_coverage_status};
 use crate::decision::{
     DecisionEngine, DecisionInput, DecisionOutput, FixComparisonInput, MitigationEvidence,
     ObligationState, PolicySpec, PureDecisionEngine, is_claim_origin_compatible,
 };
+use crate::error::PolicyError;
 use crate::fsm::{
-    AttemptContext, AttemptEvent, PipelineState, SandboxPurpose, TransitionEffect,
-    TransitionEnvelope, TransitionGuards, apply_transition,
+    AttemptContext, AttemptEvent, BaseAssessmentSnapshot, PipelineState, SandboxPurpose,
+    TransitionEffect, TransitionEnvelope, TransitionGuards, apply_transition,
 };
 use crate::ports::ArtifactStore;
 use crate::sealing::{
@@ -269,7 +270,7 @@ fn verify_inner(
         .map_err(|e| InvalidEvidenceReason::SchemaInvalid(e.to_string()))?;
 
     // Check optional and nested references resolve inside the verified inventory.
-    verify_all_artifact_refs(&bundle, &art_map)?;
+    verify_all_artifact_refs(&bundle, &coverage_report, &art_map)?;
 
     // 4. Load locally authorized exact policy and replay transitions, coverage, and decision matrix.
     let policy_spec = trust_policy
@@ -278,7 +279,7 @@ fn verify_inner(
         .ok_or(InvalidEvidenceReason::UnknownPolicy)?
         .clone();
 
-    verify_transition_prefix(
+    let prefix_summary = verify_transition_prefix(
         &bundle,
         tr_bytes,
         trust_policy.max_artifact_bytes,
@@ -370,15 +371,50 @@ fn verify_inner(
 
     let reproduced = PureDecisionEngine
         .evaluate(&decision_input)
-        .map_err(|e| InvalidEvidenceReason::RemediationMismatch(e.to_string()))?;
+        .map_err(|e| match e {
+            PolicyError::Tier3ForbiddenInWatch
+            | PolicyError::DuplicateRemediationTier
+            | PolicyError::InvalidRemediationField { .. } => {
+                InvalidEvidenceReason::RemediationMismatch(e.to_string())
+            }
+            PolicyError::FactIdentityMismatch(field) => {
+                InvalidEvidenceReason::DecisionMismatch(field)
+            }
+            PolicyError::InvalidSchema(msg) => InvalidEvidenceReason::SchemaInvalid(msg),
+            PolicyError::InvalidCanonicalJson(msg) => {
+                InvalidEvidenceReason::CanonicalJsonInvalid(msg)
+            }
+            _ => InvalidEvidenceReason::DecisionMismatch("decision engine rejected bundle inputs"),
+        })?;
+
+    for frozen in &prefix_summary.frozen_bases {
+        if frozen.rule_id != reproduced.base_assessment.rule_id
+            || frozen.verdict != reproduced.base_assessment.verdict
+            || frozen.proof_origin != reproduced.base_assessment.proof_origin
+        {
+            return Err(InvalidEvidenceReason::DecisionMismatch(
+                "FixStarted.frozen_base disagrees with recomputed base_assessment",
+            ));
+        }
+    }
+    if bundle.verdict == FinalVerdict::ValidatedFix && prefix_summary.frozen_bases.is_empty() {
+        return Err(InvalidEvidenceReason::DecisionMismatch(
+            "ValidatedFix requires FixStarted transition in prefix",
+        ));
+    }
 
     compare_reproduced_with_bundle(&reproduced, &bundle)?;
 
     Ok(reproduced)
 }
 
+struct TransitionPrefixSummary {
+    frozen_bases: Vec<BaseAssessmentSnapshot>,
+}
+
 fn verify_all_artifact_refs(
     bundle: &EvidenceBundle,
+    coverage_report: &CoverageReport,
     art_map: &BTreeMap<ArtifactId, &crate::types::ArtifactRecord>,
 ) -> Result<(), InvalidEvidenceReason> {
     let ensure_present = |id: &ArtifactId| {
@@ -388,6 +424,28 @@ fn verify_all_artifact_refs(
             Err(InvalidEvidenceReason::ArtifactMissing(id.clone()))
         }
     };
+
+    for rec in &bundle.artifacts {
+        for parent in rec.provenance.parent_refs() {
+            ensure_present(parent)?;
+        }
+    }
+
+    for check in &coverage_report.checks {
+        for r in &check.evidence_refs {
+            ensure_present(r)?;
+        }
+    }
+    for dep in &coverage_report.dependencies {
+        if let Some(r) = &dep.evidence_ref {
+            ensure_present(r)?;
+        }
+    }
+    for issue in &coverage_report.issues {
+        if let Some(r) = &issue.justification_ref {
+            ensure_present(r)?;
+        }
+    }
 
     for opt_ref in [
         bundle.static_certificate_ref.as_ref(),
@@ -426,9 +484,35 @@ fn verify_all_artifact_refs(
     }
     for rem in &bundle.remediation {
         match rem {
-            RemediationAdvice::Tier1Upgrade { .. } => {}
-            RemediationAdvice::Tier2VerifiedPatch { patch_ref, .. } => {
-                ensure_present(patch_ref)?;
+            RemediationAdvice::Tier1Upgrade(_) => {}
+            RemediationAdvice::Tier2VerifiedPatch {
+                patch_ref,
+                diff_digest,
+            } => {
+                let rec = art_map
+                    .get(patch_ref)
+                    .ok_or_else(|| InvalidEvidenceReason::ArtifactMissing(patch_ref.clone()))?;
+                if rec.kind != ArtifactKind::PatchDiff {
+                    return Err(InvalidEvidenceReason::RemediationMismatch(
+                        "Tier2VerifiedPatch patch_ref must reference ArtifactKind::PatchDiff"
+                            .into(),
+                    ));
+                }
+                if &rec.digest != diff_digest {
+                    return Err(InvalidEvidenceReason::RemediationMismatch(
+                        "Tier2VerifiedPatch diff_digest does not match referenced artifact digest"
+                            .into(),
+                    ));
+                }
+                if bundle.verdict != FinalVerdict::ValidatedFix
+                    || bundle.patch.status != PatchStatus::Validated
+                    || bundle.patch.diff_digest.as_ref() != Some(diff_digest)
+                {
+                    return Err(InvalidEvidenceReason::RemediationMismatch(
+                        "Tier2VerifiedPatch requires ValidatedFix verdict and matching patch diff_digest"
+                            .into(),
+                    ));
+                }
             }
             RemediationAdvice::Tier3UnverifiedGuidance { guidance_ref } => {
                 ensure_present(guidance_ref)?;
@@ -446,7 +530,7 @@ fn verify_transition_prefix(
     bytes: &[u8],
     max_bytes: usize,
     max_seal_retries: u32,
-) -> Result<(), InvalidEvidenceReason> {
+) -> Result<TransitionPrefixSummary, InvalidEvidenceReason> {
     let transitions = decode_transitions_prefix(bytes, max_bytes).map_err(|_| {
         InvalidEvidenceReason::TransitionPrefixInvalid("malformed transition prefix")
     })?;
@@ -457,6 +541,7 @@ fn verify_transition_prefix(
     }
     let mut ctx = AttemptContext::new_queued(bundle.attempt_id.clone(), max_seal_retries);
     let mut seen_events = BTreeSet::new();
+    let mut frozen_bases = Vec::new();
     for t in &transitions {
         if t.attempt_id != bundle.attempt_id {
             return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
@@ -480,7 +565,25 @@ fn verify_transition_prefix(
             ));
         }
 
-        let (event, guards) = resolve_replay_event_and_guards(&ctx, &t.effect)?;
+        if bundle.static_only
+            && matches!(
+                &t.effect,
+                TransitionEffect::FixStarted { .. }
+                    | TransitionEffect::Moved {
+                        to: PipelineState::Investigating
+                            | PipelineState::MitigationPendingVerification
+                            | PipelineState::LikelyReachable
+                            | PipelineState::SandboxPending(_),
+                    }
+            )
+        {
+            return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
+                "static_only bundle cannot contain model, sandbox, or fix transitions",
+            ));
+        }
+
+        let (event, guards) =
+            resolve_replay_event_and_guards(&ctx, &t.effect, bundle.mitigation.status)?;
         let env = TransitionEnvelope {
             attempt_id: t.attempt_id.clone(),
             event_id: t.event_id.clone(),
@@ -498,6 +601,9 @@ fn verify_transition_prefix(
                 "replayed FSM effect does not match transition prefix",
             ));
         }
+        if let TransitionEffect::FixStarted { frozen_base } = &outcome.effect {
+            frozen_bases.push(frozen_base.clone());
+        }
         ctx = outcome.context;
     }
     if ctx.seq != bundle.frozen_seq {
@@ -510,12 +616,13 @@ fn verify_transition_prefix(
             "transition prefix must terminate in Sealing",
         ));
     }
-    Ok(())
+    Ok(TransitionPrefixSummary { frozen_bases })
 }
 
 fn resolve_replay_event_and_guards(
     ctx: &AttemptContext,
     effect: &TransitionEffect,
+    mitigation_status: MitigationStatus,
 ) -> Result<(AttemptEvent, TransitionGuards), InvalidEvidenceReason> {
     if ctx.state.is_terminal() {
         return Err(InvalidEvidenceReason::TransitionPrefixInvalid(
@@ -668,7 +775,7 @@ fn resolve_replay_event_and_guards(
                     PipelineState::SandboxPending(SandboxPurpose::Mitigation),
                     PipelineState::Deciding,
                 ) => (
-                    AttemptEvent::MitigationCheckFinished(MitigationStatus::Incomplete),
+                    AttemptEvent::MitigationCheckFinished(mitigation_status),
                     TransitionGuards::default(),
                 ),
                 (
@@ -787,6 +894,21 @@ fn compare_reproduced_with_bundle(
     {
         return Err(InvalidEvidenceReason::DecisionMismatch(
             "mitigation status inconsistency",
+        ));
+    }
+    if bundle.mitigation.status == MitigationStatus::NotInvoked
+        && bundle.mitigation.validated_path_count != 0
+    {
+        return Err(InvalidEvidenceReason::DecisionMismatch(
+            "NotInvoked mitigation must have validated_path_count == 0",
+        ));
+    }
+    if (bundle.mitigation.status == MitigationStatus::Verified
+        || (bundle.mitigation.invoked_and_anchored && bundle.mitigation.validated_path_count > 0))
+        && bundle.mitigation.validated_path_count as usize != bundle.validated_path_ids.len()
+    {
+        return Err(InvalidEvidenceReason::DecisionMismatch(
+            "mitigation.validated_path_count does not match validated_path_ids length",
         ));
     }
     if reproduced.remediation != bundle.remediation {

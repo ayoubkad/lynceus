@@ -179,3 +179,99 @@ fn x_15_markdown_sanitizer_rejects_backslash_and_userinfo_in_url_authority() {
         "b1 b2 b3 b4 u1 [ok](https://docs.example.org/safe)"
     );
 }
+
+// --- Wave 4A / P1: redaction.rs & output_sanitize.rs hardening ---
+
+#[test]
+fn p1_redaction_pgp_basic_urls_tab_bearer_trailing_dot_jwt_long_entropy_and_nan_threshold() {
+    let redactor = SecretRedactor::default();
+    let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\naaaa bbbb cccc dddd\n-----END PGP PRIVATE KEY BLOCK-----";
+    let basic_space = "Authorization: Basic dXNlcjpwYXNz";
+    let basic_tab = "Authorization: Basic\tYWRtaW46c2VjcmV0";
+    let pg_url = "postgres://admin:s3cr3tPass@db.internal:5432/app";
+    let redis_url = "redis://:redisPw99@cache.internal:6379";
+    let mongo_url = "mongodb+srv://svc:mongoPw88@cluster.internal/db";
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.TJVA95OrM7E2cBab30RMHrHDcEfxjoYZgeFONFh7HgQ";
+    let tab_bearer = "Bearer\tmySecretBearerTokenValue123";
+    let long_entropy: String = (0..640)
+        .map(|i| {
+            const ALPH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            ALPH[(i * 37 + 13) % ALPH.len()] as char
+        })
+        .collect();
+
+    let raw = format!(
+        "{pgp}\n{basic_space}\n{basic_tab}\n{pg_url}\n{redis_url}\n{mongo_url}\n{tab_bearer}\ntoken {jwt}.\nbig={long_entropy}\nprose=basic configuration\n"
+    );
+    let res = redactor.redact(raw.as_bytes(), false, &[]);
+    let out = String::from_utf8(res.redacted_bytes).unwrap();
+
+    assert!(
+        !out.contains("aaaa bbbb") && !out.contains("BEGIN PGP PRIVATE KEY BLOCK"),
+        "PGP leaked: {out}"
+    );
+    assert!(!out.contains("dXNlcjpwYXNz"), "Basic space leaked: {out}");
+    assert!(!out.contains("YWRtaW46c2VjcmV0"), "Basic tab leaked: {out}");
+    assert!(!out.contains("s3cr3tPass"), "postgres pw leaked: {out}");
+    assert!(!out.contains("redisPw99"), "redis pw leaked: {out}");
+    assert!(!out.contains("mongoPw88"), "mongo pw leaked: {out}");
+    assert!(
+        !out.contains("mySecretBearerTokenValue123"),
+        "tab Bearer leaked: {out}"
+    );
+    assert!(
+        !out.contains("TJVA95OrM7E2cBab"),
+        "trailing-dot JWT leaked: {out}"
+    );
+    assert!(
+        !out.contains(&long_entropy[..64]),
+        "long >512B entropy token leaked"
+    );
+    assert!(
+        out.contains("basic configuration"),
+        "prose false positive: {out}"
+    );
+
+    // Invalid entropy thresholds (NaN, Inf, <=0, >8) must fall back safely.
+    let entropy = "z9Q2mK7xP4wL8vR1nB6tY3jH5cF0dG";
+    for bad_threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0, 99.0] {
+        let r = SecretRedactor::new(bad_threshold, 24, 4096);
+        let out =
+            String::from_utf8(r.redact(entropy.as_bytes(), false, &[]).redacted_bytes).unwrap();
+        assert_eq!(
+            out, "[REDACTED]",
+            "threshold {bad_threshold} failed to redact high-entropy token"
+        );
+    }
+}
+
+#[test]
+fn p1_output_sanitize_multiline_markdown_links_images_and_c1_controls() {
+    for payload in [
+        "[click\nhere](javascript:alert(1))",
+        "[click](https://evil.example/\npayload)",
+        "![alt\ntext](https://evil.example/pixel.png)",
+    ] {
+        let res = sanitize_markdown(payload, &["docs.example.org"], 1024);
+        assert!(res.modified, "expected modified for {payload:?}");
+        assert!(
+            !res.text.contains("javascript:") && !res.text.contains("evil.example"),
+            "multiline payload leaked for {payload:?}: {:?}",
+            res.text
+        );
+    }
+
+    // C1 control characters U+0080..=U+009F stripped in both sanitize_log and sanitize_markdown.
+    let mut c1 = String::from("pre");
+    for code in 0x80u32..=0x9fu32 {
+        c1.push(char::from_u32(code).unwrap());
+    }
+    c1.push_str("post");
+    let log_res = sanitize_log(&c1, 256);
+    assert!(log_res.modified);
+    assert_eq!(log_res.text, "prepost");
+
+    let md_res = sanitize_markdown(&c1, &[], 256);
+    assert!(md_res.modified);
+    assert_eq!(md_res.text, "prepost");
+}

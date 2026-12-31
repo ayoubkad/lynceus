@@ -612,3 +612,57 @@ fn a_21e_parse_local_docker_host_rejects_query_fragment_ctl_nul_and_parent_dir()
         "/run/user/1000/docker.sock"
     );
 }
+
+// --- Wave 4A / A9 / W-F: HalfOpen probe release on non-daemon error ---
+
+#[test]
+fn a_09_circuit_breaker_half_open_releases_probe_on_non_daemon_error() {
+    use core_sandbox::{BreakerState, CircuitBreaker};
+
+    let mut breaker = CircuitBreaker::new(2, 100).unwrap();
+    breaker.record_error(&SandboxError::DaemonError("d1".into()), 10);
+    breaker.record_error(&SandboxError::DaemonError("d2".into()), 20);
+    assert_eq!(breaker.state(), BreakerState::Open { opened_at_ms: 20 });
+    assert_eq!(breaker.consecutive_failures(), 2);
+
+    for (idx, non_daemon) in [
+        SandboxError::Timeout("probe timeout".into()),
+        SandboxError::CleanupUnconfirmed {
+            container_ids: vec!["c-1".into()],
+            detail: "stuck".into(),
+        },
+        SandboxError::Io("hook io".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now = 120 + (idx as u64) * 10;
+        assert_eq!(breaker.before_call(now), Ok(true));
+        assert_eq!(
+            breaker.state(),
+            BreakerState::HalfOpen {
+                probe_in_flight: true
+            }
+        );
+        // Concurrent second caller is still blocked while probe is in flight.
+        assert!(matches!(
+            breaker.before_call(now),
+            Err(SandboxError::CircuitBreakerOpen { .. })
+        ));
+        breaker.record_error(&non_daemon, now);
+        assert_eq!(
+            breaker.state(),
+            BreakerState::HalfOpen {
+                probe_in_flight: false
+            },
+            "non-daemon error {non_daemon:?} must release probe_in_flight"
+        );
+        assert_eq!(breaker.consecutive_failures(), 2);
+    }
+
+    // Recovery probe succeeds and closes circuit.
+    assert_eq!(breaker.before_call(200), Ok(true));
+    breaker.record_success();
+    assert_eq!(breaker.state(), BreakerState::Closed);
+    assert_eq!(breaker.consecutive_failures(), 0);
+}

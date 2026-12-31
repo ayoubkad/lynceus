@@ -79,7 +79,7 @@ pub use types::{
     ObligationKind, OpaqueSymbolId, PatchStatus, PolicyVersion, ProofOrigin, Provenance, Relevance,
     RemediationAdvice, RemediationTier, RepoId, Reproducibility, Role, RunRecord, SafeJsonInt,
     Seal, SessionId, Sha256Digest, SourceType, TargetResolution, TestRecord, TestStatus,
-    TrustLevel, UncertaintyCode, UncertaintyReason, VerdictSubject,
+    Tier1Upgrade, TrustLevel, UncertaintyCode, UncertaintyReason, VerdictSubject,
 };
 pub use verifier::{
     InvalidEvidenceReason, TrustPolicy, VerificationExpectations, VerificationResult,

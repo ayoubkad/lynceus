@@ -64,8 +64,15 @@ impl SecretRedactor {
         min_entropy_token_len: usize,
         max_output_bytes: usize,
     ) -> Self {
+        let valid_threshold =
+            if entropy_threshold.is_finite() && entropy_threshold > 0.0 && entropy_threshold <= 8.0
+            {
+                entropy_threshold.max(2.5)
+            } else {
+                Self::default().entropy_threshold
+            };
         Self {
-            entropy_threshold,
+            entropy_threshold: valid_threshold,
             min_entropy_token_len: min_entropy_token_len.max(12),
             max_output_bytes,
         }
@@ -86,6 +93,7 @@ impl SecretRedactor {
 
         scan_pem_blocks(text, &mut hits);
         scan_prefixed_tokens(text, &mut hits);
+        scan_url_credentials(text, &mut hits);
         scan_bearer_and_jwt(text, &mut hits);
         scan_generic_assignments(text, &mut hits);
         scan_high_entropy(
@@ -313,23 +321,30 @@ fn truncate_utf8_bytes(mut bytes: Vec<u8>, max_bytes: usize) -> (Vec<u8>, bool) 
 
 fn scan_pem_blocks(text: &str, hits: &mut Vec<RedactionHit>) {
     const BEGIN: &str = "-----BEGIN ";
-    const PRIV: &str = "PRIVATE KEY-----";
+    const FOOTER_PREFIX: &str = "-----END ";
+    const KINDS: &[(&str, &str)] = &[
+        ("PRIVATE KEY-----", "pem_private_key"),
+        ("PGP PRIVATE KEY BLOCK-----", "pgp_private_key"),
+    ];
     let mut search = 0usize;
     while let Some(rel) = text.get(search..).and_then(|s| s.find(BEGIN)) {
         let start = search + rel;
         let Some(rest) = text.get(start..) else {
             break;
         };
-        let Some(header_end_rel) = rest.find(PRIV) else {
+        let found = KINDS
+            .iter()
+            .filter_map(|(marker, rule)| rest.find(marker).map(|pos| (pos, *marker, *rule)))
+            .min_by_key(|(pos, _, _)| *pos);
+        let Some((header_end_rel, marker, rule)) = found else {
             search = start + BEGIN.len();
             continue;
         };
-        let header_end = start + header_end_rel + PRIV.len();
-        let footer = "-----END ";
-        let end = if let Some(f_rel) = text.get(header_end..).and_then(|s| s.find(footer)) {
+        let header_end = start + header_end_rel + marker.len();
+        let end = if let Some(f_rel) = text.get(header_end..).and_then(|s| s.find(FOOTER_PREFIX)) {
             let f_start = header_end + f_rel;
-            if let Some(tail_rel) = text.get(f_start..).and_then(|s| s.find(PRIV)) {
-                f_start + tail_rel + PRIV.len()
+            if let Some(tail_rel) = text.get(f_start..).and_then(|s| s.find(marker)) {
+                f_start + tail_rel + marker.len()
             } else {
                 text.len()
             }
@@ -337,10 +352,65 @@ fn scan_pem_blocks(text: &str, hits: &mut Vec<RedactionHit>) {
             text.len()
         };
         hits.push(RedactionHit {
-            rule: "pem_private_key",
+            rule,
             raw_span: start..end,
         });
         search = end;
+    }
+}
+
+fn scan_url_credentials(text: &str, hits: &mut Vec<RedactionHit>) {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = text.get(pos..).and_then(|s| s.find("://")) {
+        let sep = pos + rel;
+        let mut s_start = sep;
+        while s_start > 0
+            && (bytes[s_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[s_start - 1], b'+' | b'.' | b'-'))
+        {
+            s_start -= 1;
+        }
+        let valid_scheme = s_start < sep && bytes[s_start].is_ascii_alphabetic();
+        let auth_start = sep + 3;
+        let auth_end = auth_start
+            + take_while(bytes.get(auth_start..).unwrap_or(&[]), 0, |b| {
+                !matches!(
+                    b,
+                    b'/' | b'?'
+                        | b'#'
+                        | b' '
+                        | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b'"'
+                        | b'\''
+                        | b'<'
+                        | b'>'
+                        | b')'
+                        | b']'
+                        | b'}'
+                        | b','
+                        | b';'
+                )
+            });
+        if valid_scheme
+            && let Some(authority) = bytes.get(auth_start..auth_end)
+            && let Some(at_rel) = authority.iter().rposition(|&b| b == b'@')
+        {
+            let userinfo = &authority[..at_rel];
+            if let Some(colon_rel) = userinfo.iter().position(|&b| b == b':') {
+                let pass_start = auth_start + colon_rel + 1;
+                let pass_end = auth_start + at_rel;
+                if pass_end > pass_start && !is_placeholder(&bytes[pass_start..pass_end]) {
+                    hits.push(RedactionHit {
+                        rule: "url_credentials",
+                        raw_span: pass_start..pass_end,
+                    });
+                }
+            }
+        }
+        pos = auth_end.max(auth_start);
     }
 }
 
@@ -414,28 +484,87 @@ fn match_prefix(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
     None
 }
 
+fn is_auth_header_prefix(lower_bytes: &[u8], scheme_start: usize) -> bool {
+    let win_start = scheme_start.saturating_sub(32);
+    let prefix = lower_bytes[win_start..scheme_start].trim_ascii_end();
+    prefix.ends_with(b"authorization:")
+        || prefix.ends_with(b"proxy-authorization:")
+        || prefix.ends_with(b"auth:")
+}
+
 fn scan_bearer_and_jwt(text: &str, hits: &mut Vec<RedactionHit>) {
     let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
     let bytes = text.as_bytes();
+
+    // Bearer <token> (allows spaces or tabs).
     let mut pos = 0usize;
-    while let Some(rel) = lower.get(pos..).and_then(|s| s.find("bearer ")) {
-        let start = pos + rel + 7;
-        let Some(rest) = bytes.get(start..) else {
-            break;
-        };
-        let len = take_while(rest, 0, |b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'~' | b'+' | b'/' | b'=')
+    while let Some(rel) = lower.get(pos..).and_then(|s| s.find("bearer")) {
+        let kstart = pos + rel;
+        let kend = kstart + 6;
+        let at_start = kstart == 0 || !is_ident_byte(bytes[kstart - 1]);
+        let ws_len = take_while(bytes.get(kend..).unwrap_or(&[]), 0, |b| {
+            matches!(b, b' ' | b'\t')
         });
-        if len >= 12 && !is_placeholder(&bytes[start..start + len]) {
-            hits.push(RedactionHit {
-                rule: "bearer_token",
-                raw_span: start..start + len,
+        if at_start && ws_len > 0 {
+            let start = kend + ws_len;
+            let rest = bytes.get(start..).unwrap_or(&[]);
+            let len = take_while(rest, 0, |b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'.' | b'-' | b'_' | b'~' | b'+' | b'/' | b'=')
             });
+            if len >= 12 && !is_placeholder(&bytes[start..start + len]) {
+                hits.push(RedactionHit {
+                    rule: "bearer_token",
+                    raw_span: start..start + len,
+                });
+            }
+            pos = start + len.max(1);
+        } else {
+            pos = kend;
         }
-        pos = start + len.max(1);
     }
 
-    // JWT: three base64url segments starting with "eyJ".
+    // HTTP Basic <credentials> (allows spaces or tabs; avoids matching plain prose like "basic configuration").
+    let mut bpos = 0usize;
+    while let Some(rel) = lower.get(bpos..).and_then(|s| s.find("basic")) {
+        let kstart = bpos + rel;
+        let kend = kstart + 5;
+        let at_start = kstart == 0 || !is_ident_byte(bytes[kstart - 1]);
+        let ws_len = take_while(bytes.get(kend..).unwrap_or(&[]), 0, |b| {
+            matches!(b, b' ' | b'\t')
+        });
+        if at_start && ws_len > 0 {
+            let start = kend + ws_len;
+            let rest = bytes.get(start..).unwrap_or(&[]);
+            let len = take_while(rest, 0, |b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'.' | b'-' | b'_' | b'~' | b'+' | b'/' | b'=' | b':')
+            });
+            if len >= 4 {
+                let tok = &bytes[start..start + len];
+                let looks_like_creds = is_auth_header_prefix(lower_bytes, kstart)
+                    || tok.contains(&b':')
+                    || (len >= 8
+                        && tok.iter().any(|b| {
+                            b.is_ascii_uppercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'+' | b'/' | b'=')
+                        }));
+                if looks_like_creds && !is_placeholder(tok) {
+                    hits.push(RedactionHit {
+                        rule: "basic_auth",
+                        raw_span: start..start + len,
+                    });
+                }
+            }
+            bpos = start + len.max(1);
+        } else {
+            bpos = kend;
+        }
+    }
+
+    // JWT: three base64url segments starting with "eyJ" (ignoring trailing sentence dots).
     let mut i = 0usize;
     while let Some(rel) = text.get(i..).and_then(|s| s.find("eyJ")) {
         let start = i + rel;
@@ -447,9 +576,13 @@ fn scan_bearer_and_jwt(text: &str, hits: &mut Vec<RedactionHit>) {
         let Some(rest) = bytes.get(start..) else {
             break;
         };
-        let len = take_while(rest, 0, |b| {
+        let raw_len = take_while(rest, 0, |b| {
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')
         });
+        let mut len = raw_len;
+        while len > 0 && rest[len - 1] == b'.' {
+            len -= 1;
+        }
         let candidate = &rest[..len];
         let dot_count = candidate.iter().filter(|b| **b == b'.').count();
         if dot_count == 2 && len >= 30 {
@@ -462,7 +595,7 @@ fn scan_bearer_and_jwt(text: &str, hits: &mut Vec<RedactionHit>) {
                     rule: "jwt_token",
                     raw_span: start..start + len,
                 });
-                i = start + len;
+                i = start + raw_len;
                 continue;
             }
         }
@@ -632,6 +765,36 @@ fn scan_high_entropy(text: &str, threshold: f64, min_len: usize, hits: &mut Vec<
         }
         let tok = &bytes[start..i];
         if tok.len() > 512 {
+            // Scan oversized tokens in overlapping 512-byte windows (step 256) so padded/long
+            // secrets cannot bypass entropy detection while remaining strictly linear-time.
+            let mut ws = 0usize;
+            while ws < tok.len() {
+                let we = (ws + 512).min(tok.len());
+                let win = &tok[ws..we];
+                if !is_placeholder(win) {
+                    let win_hex = win.iter().all(|b| b.is_ascii_hexdigit());
+                    if win_hex && win.len() >= 32 {
+                        if !has_digest_context_before(bytes, start) && shannon_entropy(win) >= 3.5 {
+                            hits.push(RedactionHit {
+                                rule: "hex_secret",
+                                raw_span: start + ws..start + we,
+                            });
+                        }
+                    } else if win.len() >= min_len
+                        && char_class_count(win) >= 3
+                        && shannon_entropy(win) >= threshold
+                    {
+                        hits.push(RedactionHit {
+                            rule: "high_entropy_token",
+                            raw_span: start + ws..start + we,
+                        });
+                    }
+                }
+                if we == tok.len() {
+                    break;
+                }
+                ws += 256;
+            }
             continue;
         }
         if is_uuid(tok) || is_placeholder(tok) {

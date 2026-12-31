@@ -2387,21 +2387,18 @@ pub fn encode_evidence_bundle(bundle: &EvidenceBundle) -> Result<Vec<u8>, Policy
         let mut rm = BTreeMap::new();
         rm.insert("tier".into(), int_val(item.tier() as u64)?);
         match item {
-            RemediationAdvice::Tier1Upgrade {
-                package,
-                installed,
-                fixed_range,
-                fixed_version,
-                direct,
-            } => {
-                rm.insert("package".into(), JcsValue::String(package));
-                rm.insert("installed".into(), JcsValue::String(installed));
-                rm.insert("fixed_range".into(), JcsValue::String(fixed_range));
+            RemediationAdvice::Tier1Upgrade(u) => {
+                rm.insert("package".into(), JcsValue::String(u.package().to_owned()));
                 rm.insert(
-                    "fixed_version".into(),
-                    opt_str_val(fixed_version.as_deref()),
+                    "installed".into(),
+                    JcsValue::String(u.installed().to_owned()),
                 );
-                rm.insert("direct".into(), JcsValue::Bool(direct));
+                rm.insert(
+                    "fixed_range".into(),
+                    JcsValue::String(u.fixed_range().to_owned()),
+                );
+                rm.insert("fixed_version".into(), opt_str_val(u.fixed_version()));
+                rm.insert("direct".into(), JcsValue::Bool(u.direct()));
             }
             RemediationAdvice::Tier2VerifiedPatch {
                 patch_ref,
@@ -3780,21 +3777,18 @@ fn remediation_to_jcs(item: &RemediationAdvice) -> Result<JcsValue, PolicyError>
     let mut rm = BTreeMap::new();
     rm.insert("tier".into(), int_val(item.tier() as u64)?);
     match item {
-        RemediationAdvice::Tier1Upgrade {
-            package,
-            installed,
-            fixed_range,
-            fixed_version,
-            direct,
-        } => {
-            rm.insert("package".into(), JcsValue::String(package.clone()));
-            rm.insert("installed".into(), JcsValue::String(installed.clone()));
-            rm.insert("fixed_range".into(), JcsValue::String(fixed_range.clone()));
+        RemediationAdvice::Tier1Upgrade(u) => {
+            rm.insert("package".into(), JcsValue::String(u.package().to_owned()));
             rm.insert(
-                "fixed_version".into(),
-                opt_str_val(fixed_version.as_deref()),
+                "installed".into(),
+                JcsValue::String(u.installed().to_owned()),
             );
-            rm.insert("direct".into(), JcsValue::Bool(*direct));
+            rm.insert(
+                "fixed_range".into(),
+                JcsValue::String(u.fixed_range().to_owned()),
+            );
+            rm.insert("fixed_version".into(), opt_str_val(u.fixed_version()));
+            rm.insert("direct".into(), JcsValue::Bool(u.direct()));
         }
         RemediationAdvice::Tier2VerifiedPatch {
             patch_ref,

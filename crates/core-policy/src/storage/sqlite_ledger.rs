@@ -414,6 +414,24 @@ impl SqliteLedgerStore {
         load_seal_intent_conn(&self.conn, attempt_id)
     }
 
+    /// Looks up the SHA-256 digest of an artifact linked to `attempt_id`, if present.
+    pub fn lookup_artifact_digest(
+        &self,
+        attempt_id: &AttemptId,
+        artifact_id: &ArtifactId,
+    ) -> Result<Option<Sha256Digest>, PolicyError> {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT digest FROM attempt_artifacts WHERE attempt_id = ?1 AND artifact_id = ?2",
+                params![attempt_id.as_str(), artifact_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| PolicyError::AdapterFailure(e.to_string()))?;
+        row.map(Sha256Digest::parse).transpose()
+    }
+
     /// Persists an active sandbox container ID linked to `attempt_id` so orphan
     /// reconciliation works across process restarts (X-09).
     pub fn register_sandbox_container(
@@ -968,6 +986,16 @@ impl LedgerStore for SqliteLedgerStore {
                 actual: record.attempt_id,
             });
         }
+        if record.manifest_digest != record.seal.bundle_digest {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "seal_final_verdict manifest_digest does not match seal.bundle_digest",
+            ));
+        }
+        if final_envelope.payload_digest != record.manifest_digest {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "seal_final_verdict envelope payload_digest does not match manifest_digest",
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1208,12 +1236,12 @@ fn publish_bundle_atomic_inner(
     };
     ledger.record_artifact_link(attempt_id, &prefix_rec)?;
 
-    // Assemble final manifest containing the verified `transitions_ref` artifact.
+    // Assemble final manifest containing the verified `transitions_ref` artifact
+    // (replacing any stale or duplicate pre-existing entry with the same ID).
     let mut bundle = bundle_without_transitions.clone();
     bundle.frozen_seq = frozen_seq;
-    if !bundle.artifacts.iter().any(|a| a.id == prefix_rec.id) {
-        bundle.artifacts.push(prefix_rec);
-    }
+    bundle.artifacts.retain(|a| a.id != prefix_rec.id);
+    bundle.artifacts.push(prefix_rec);
 
     let manifest_bytes = encode_evidence_bundle(&bundle)?;
     let bundle_digest = sha256_digest(&manifest_bytes);

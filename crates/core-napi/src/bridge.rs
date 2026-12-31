@@ -700,7 +700,7 @@ struct MutablePolicyState {
     budgets: Option<Budgets>,
     token_tickets: BTreeMap<String, TokenReservation>,
     next_ticket_seq: u64,
-    evaluated_base_by_attempt: BTreeMap<AttemptId, BaseAssessmentSnapshot>,
+    evaluated_base_by_attempt: BTreeMap<(PathBuf, AttemptId), BaseAssessmentSnapshot>,
 }
 
 /// Stateful host-side policy bridge holding issued grants, single-use auths, consumed nonces,
@@ -944,17 +944,16 @@ impl PolicyEngineState {
             ],
         )?;
         let grant_id = req_json_str(&map, "grant_id")?.to_owned();
-        let grant = CapabilityGrant {
-            session_id: SessionId::parse(req_json_str(&map, "session_id")?).map_err(to_napi_err)?,
-            role: parse_role(req_json_str(&map, "role")?)?,
-            attempt_id: AttemptId::parse(req_json_str(&map, "attempt_id")?).map_err(to_napi_err)?,
-            revision: GitCommitSha::parse(req_json_str(&map, "revision_hex")?)
-                .map_err(to_napi_err)?,
-            operation: parse_operation(req_json_str(&map, "operation")?)?,
-            max_read_limit: req_json_u64(&map, "max_read_limit")?,
-            expires_at_ms: req_json_u64(&map, "expires_at_ms")?,
-            revoked: false,
-        };
+        let grant = CapabilityGrant::issue(
+            SessionId::parse(req_json_str(&map, "session_id")?).map_err(to_napi_err)?,
+            parse_role(req_json_str(&map, "role")?)?,
+            AttemptId::parse(req_json_str(&map, "attempt_id")?).map_err(to_napi_err)?,
+            GitCommitSha::parse(req_json_str(&map, "revision_hex")?).map_err(to_napi_err)?,
+            parse_operation(req_json_str(&map, "operation")?)?,
+            req_json_u64(&map, "max_read_limit")?,
+            req_json_u64(&map, "expires_at_ms")?,
+        )
+        .map_err(to_napi_err)?;
         let mut st = self
             .inner
             .lock()
@@ -975,7 +974,7 @@ impl PolicyEngineState {
             .lock()
             .map_err(|_| NapiError::new(Status::GenericFailure, "policy state lock poisoned"))?;
         if let Some(grant) = st.grants.get_mut(&grant_id) {
-            grant.revoked = true;
+            grant.revoke();
             Ok(true)
         } else {
             Ok(false)
@@ -1292,18 +1291,24 @@ impl PolicyEngineState {
             ));
         }
         if is_fix_start_attempt {
+            let canon_ledger = std::fs::canonicalize(Path::new(&ledger_path)).map_err(|e| {
+                NapiError::new(
+                    Status::InvalidArg,
+                    format!("ledger_path must exist and be canonicalizable for FixStarted: {e}"),
+                )
+            })?;
             let evaluated = {
                 let st = self.inner.lock().map_err(|_| {
                     NapiError::new(Status::GenericFailure, "policy state lock poisoned")
                 })?;
                 st.evaluated_base_by_attempt
-                    .get(&envelope.attempt_id)
+                    .get(&(canon_ledger, envelope.attempt_id.clone()))
                     .cloned()
             }
             .ok_or_else(|| {
                 NapiError::new(
                     Status::InvalidArg,
-                    "FixStarted requires a prior Rust-evaluated R-Impact base assessment for this attempt",
+                    "FixStarted requires a prior Rust-evaluated R-Impact base assessment for this ledger and attempt",
                 )
             })?;
             if evaluated.rule_id != DecisionRuleId::RImpact
@@ -1342,24 +1347,111 @@ impl PolicyEngineState {
         to_jcs_string(&JcsValue::Object(obj))
     }
 
-    pub(crate) fn evaluate_decision(&self, input_json: String) -> Result<String> {
+    pub(crate) fn evaluate_decision(
+        &self,
+        input_json: String,
+        ledger_path: Option<String>,
+        cas_root: Option<String>,
+    ) -> Result<String> {
         let input = decode_decision_input(input_json.as_bytes(), MAX_FFI_JSON_BYTES)
             .map_err(to_napi_err)?;
         let output =
             core_policy::DecisionEngine::evaluate(&core_policy::PureDecisionEngine, &input)
                 .map_err(to_napi_err)?;
-        {
-            let mut st = self.inner.lock().map_err(|_| {
-                NapiError::new(Status::GenericFailure, "policy state lock poisoned")
-            })?;
-            st.evaluated_base_by_attempt.insert(
-                input.attempt_id,
-                BaseAssessmentSnapshot {
+        match (ledger_path, cas_root) {
+            (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "evaluate_decision requires both ledger_path and cas_root when caching evaluated base assessment",
+                ));
+            }
+            (Some(lp), Some(cr)) => {
+                let canon_ledger = std::fs::canonicalize(Path::new(&lp)).map_err(|e| {
+                    NapiError::new(
+                        Status::InvalidArg,
+                        format!("ledger_path must exist and be canonicalizable: {e}"),
+                    )
+                })?;
+                let cas_path = Path::new(&cr);
+                if !cas_path.is_dir() {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "cas_root must be an existing directory",
+                    ));
+                }
+                let ledger = SqliteLedgerStore::open(&canon_ledger).map_err(to_napi_err)?;
+                let ctx = ledger
+                    .load_attempt(&input.attempt_id)
+                    .map_err(to_napi_err)?
+                    .ok_or_else(|| {
+                        NapiError::new(
+                            Status::InvalidArg,
+                            "attempt not found in ledger for evaluate_decision",
+                        )
+                    })?;
+                let cas = FsArtifactStore::open(cas_path).map_err(to_napi_err)?;
+
+                let mut required_refs: BTreeSet<ArtifactId> =
+                    output.base_assessment.evidence_refs.clone();
+                for fact in &output.facts {
+                    if fact.status == FactStatus::Admissible {
+                        required_refs.extend(fact.evidence_refs.iter().cloned());
+                    }
+                }
+                for art_id in &required_refs {
+                    let digest = ledger
+                        .lookup_artifact_digest(&input.attempt_id, art_id)
+                        .map_err(to_napi_err)?
+                        .ok_or_else(|| {
+                            NapiError::new(
+                                Status::InvalidArg,
+                                format!(
+                                    "referenced fact artifact '{}' is not linked to attempt in ledger",
+                                    art_id.as_str()
+                                ),
+                            )
+                        })?;
+                    let _ = cas.get_verified(&digest).map_err(|e| {
+                        NapiError::new(
+                            Status::InvalidArg,
+                            format!(
+                                "referenced fact artifact '{}' failed CAS verification: {e}",
+                                art_id.as_str()
+                            ),
+                        )
+                    })?;
+                }
+
+                let snapshot = BaseAssessmentSnapshot {
                     rule_id: output.base_assessment.rule_id,
                     verdict: output.base_assessment.verdict,
                     proof_origin: output.base_assessment.proof_origin,
-                },
-            );
+                };
+                if let Some(frozen) = &ctx.frozen_base_assessment
+                    && frozen != &snapshot
+                {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "attempt base assessment is already frozen in ledger with a different snapshot",
+                    ));
+                }
+
+                let key = (canon_ledger, input.attempt_id);
+                let mut st = self.inner.lock().map_err(|_| {
+                    NapiError::new(Status::GenericFailure, "policy state lock poisoned")
+                })?;
+                if let Some(existing) = st.evaluated_base_by_attempt.get(&key) {
+                    if existing != &snapshot {
+                        return Err(NapiError::new(
+                            Status::InvalidArg,
+                            "evaluated base assessment is write-once and already frozen for this ledger and attempt",
+                        ));
+                    }
+                } else {
+                    st.evaluated_base_by_attempt.insert(key, snapshot);
+                }
+            }
         }
         let bytes = encode_decision_output(&output).map_err(to_napi_err)?;
         String::from_utf8(bytes)
@@ -1398,7 +1490,18 @@ impl PolicyEngineState {
                 "missing required field 'coverage_report'",
             )
         })?;
-        let cov_report = decode_coverage_report(&to_jcs_bytes(cov_val), MAX_FFI_JSON_BYTES)
+        let cov_raw_report = decode_coverage_report(&to_jcs_bytes(cov_val), MAX_FFI_JSON_BYTES)
+            .map_err(to_napi_err)?;
+        let cov_raw_bytes = encode_coverage_report(&cov_raw_report).map_err(to_napi_err)?;
+        // S8 / F-E: Redact serialized coverage_report bytes before persisting to CAS.
+        let cov_red = SecretRedactor::default().redact(&cov_raw_bytes, false, &[]);
+        if cov_red.required_evidence_destroyed || cov_red.truncated {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "coverage_report redaction destroyed required evidence or truncated JSON; refusing to seal",
+            ));
+        }
+        let cov_report = decode_coverage_report(&cov_red.redacted_bytes, MAX_FFI_JSON_BYTES)
             .map_err(to_napi_err)?;
         let cov_bytes = encode_coverage_report(&cov_report).map_err(to_napi_err)?;
 
@@ -1460,7 +1563,16 @@ impl PolicyEngineState {
         let routing_bytes = match (bundle.routing_ref.as_ref(), map.get("routing")) {
             (Some(routing_id), Some(routing_val)) if !matches!(routing_val, JcsValue::Null) => {
                 insert_planned(&mut planned_ids, routing_id)?;
-                Some((routing_id.clone(), to_jcs_bytes(routing_val)))
+                // S8 / F-E: Redact serialized routing bytes before persisting to CAS.
+                let raw = to_jcs_bytes(routing_val);
+                let red = SecretRedactor::default().redact(&raw, false, &[]);
+                if red.required_evidence_destroyed || red.truncated {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "routing payload redaction destroyed required evidence or truncated JSON; refusing to seal",
+                    ));
+                }
+                Some((routing_id.clone(), red.redacted_bytes))
             }
             _ => None,
         };
@@ -1470,7 +1582,16 @@ impl PolicyEngineState {
         ) {
             (Some(cert_id), Some(cert_val)) if !matches!(cert_val, JcsValue::Null) => {
                 insert_planned(&mut planned_ids, cert_id)?;
-                Some((cert_id.clone(), to_jcs_bytes(cert_val)))
+                // S8 / F-E: Redact serialized static_certificate bytes before persisting to CAS.
+                let raw = to_jcs_bytes(cert_val);
+                let red = SecretRedactor::default().redact(&raw, false, &[]);
+                if red.required_evidence_destroyed || red.truncated {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "static_certificate payload redaction destroyed required evidence or truncated JSON; refusing to seal",
+                    ));
+                }
+                Some((cert_id.clone(), red.redacted_bytes))
             }
             _ => None,
         };
@@ -2763,7 +2884,7 @@ fn precheck_bundle_before_seal(
     }
     for rem in &bundle.remediation {
         match rem {
-            RemediationAdvice::Tier1Upgrade { .. } => {}
+            RemediationAdvice::Tier1Upgrade(_) => {}
             RemediationAdvice::Tier2VerifiedPatch { patch_ref, .. } => {
                 ensure_present(patch_ref)?;
             }
@@ -3527,7 +3648,8 @@ mod tests {
         let q_grant = format!(
             r#"{{"grant_id":"g-q","session_id":"sess-1","role":"Quarantined","attempt_id":"att-1","revision_hex":"{rev}","operation":"ReadSymbolSlice","max_read_limit":1000,"expires_at_ms":10000}}"#
         );
-        assert!(policy.issue_capability_grant(q_grant).unwrap());
+        // Quarantined role cannot even be issued a capability grant (§5.1).
+        assert!(policy.issue_capability_grant(q_grant).is_err());
         assert!(
             policy
                 .authorize_tool_capability(
@@ -4565,5 +4687,322 @@ mod tests {
 
     fn serde_escape_json_str(s: &str) -> String {
         to_jcs_string(&JcsValue::String(s.to_owned())).unwrap()
+    }
+
+    // --- Wave 4A / S8 / F-E: Redact coverage_report, routing, static_certificate before CAS ---
+
+    #[test]
+    fn s_08_seal_and_publish_redacts_coverage_routing_and_static_certificate_in_cas() {
+        let dir = temp_bridge_dir("s08");
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let cas_path = dir.join("cas");
+        let cas = cas_path.to_string_lossy().into_owned();
+        let key_path = dir.join("op.key").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+        policy
+            .init_operator_key(key_path.clone(), "op-s8".into())
+            .unwrap();
+
+        let att = "att-s08";
+        let frozen_seq = advance_bridge_to_sealing(&policy, &lp, att);
+        let rev = "b".repeat(40);
+        let tree = "c".repeat(64);
+        let pol_dg = "d".repeat(64);
+        let sec_cov = "ghp_111111111111111111111111111111111111";
+        let sec_route = "AKIAIOSFODNN7EXAMPLE";
+        let sec_cert = "sk-proj-22222222222222222222222222222222";
+
+        let cov_json = format!(
+            r#"{{
+                "report_id":"cov-{att}",
+                "entry_inventory_verified":false,
+                "partial":false,
+                "checks":[
+                    {{"obligation":"FilesAndConfigurations","subject_id":"m1","result":"Failed","relevance":"Relevant","evidence_refs":["cov-{att}"],"reason":"leak {sec_cov}"}}
+                ],
+                "dependencies":[],
+                "issues":[]
+            }}"#
+        );
+        let req = format!(
+            r#"{{
+                "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-s8",
+                "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                "seal_event_id":"e-s8-fin","block_event_id":"e-s8-blk",
+                "bundle":{{
+                    "schema_version":"lynceus-bundle/v3.1",
+                    "attempt_id":"{att}",
+                    "candidate_id":"cand-1",
+                    "source_type":"Sarif",
+                    "source_record_digest":"{tree}",
+                    "repo_id":"repo-1",
+                    "repo_revision":"{rev}",
+                    "base_tree_digest":"{tree}",
+                    "scope_digest":"{tree}",
+                    "target_resolution":"Resolved",
+                    "target_symbol_id":"sym-1",
+                    "policy_version":"v3.1",
+                    "policy_digest":"{pol_dg}",
+                    "decision_rule_id":"R-Default",
+                    "isolation_profile":"core-napi",
+                    "static_only":true,
+                    "verdict":"NeedsHumanReview",
+                    "subject":"Base",
+                    "advisory":false,
+                    "review_required":true,
+                    "proof_origin":"None",
+                    "base_assessment":{{"verdict":"NeedsHumanReview","proof_origin":"None","rule_id":"R-Default","evidence_refs":[]}},
+                    "facts":[],
+                    "caveats":[],
+                    "uncertainty_reasons":[{{"code":"CoverageGap","subject":"coverage","evidence_id":"coverage_report","affected_claims":[]}}],
+                    "coverage_status":"Incomplete",
+                    "coverage_assumptions":[],
+                    "coverage_report_ref":"cov-{att}",
+                    "validated_path_ids":[],
+                    "static_certificate_ref":"cert-{att}",
+                    "mitigation_symbol_id":null,
+                    "mitigation":{{"status":"NotInvoked","invoked_and_anchored":false,"validated_path_count":0,"dominance_ref":null,"all_paths_ref":null,"control_run_ref":null}},
+                    "patch":{{"status":"NotRequested","diff_digest":null,"applied_tree_digest":null,"application_ref":null}},
+                    "remediation":[],
+                    "comparison_id":null,
+                    "regression_scope_ref":null,
+                    "before":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}}}},
+                    "after":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}}}},
+                    "runs":[],
+                    "incidents":[],
+                    "obligations":[],
+                    "budgets_ref":"budgets-{att}",
+                    "routing_ref":"routing-{att}",
+                    "transitions_ref":"transitions-{att}",
+                    "frozen_seq":{frozen_seq},
+                    "artifacts":[]
+                }},
+                "coverage_report":{cov_json},
+                "budgets":{{"max_steps":1,"used_steps":0}},
+                "routing":{{"model":"local","api_key":"{sec_route}"}},
+                "static_certificate":{{"note":"found {sec_cert}"}}
+            }}"#
+        );
+        let out_raw = policy.seal_and_publish(req).unwrap();
+        let JcsValue::Object(out_map) =
+            parse_strict_json(out_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        let JcsValue::String(manifest_json) = out_map.get("manifest_json").unwrap() else {
+            panic!("expected manifest_json");
+        };
+        let bundle = decode_evidence_bundle(manifest_json.as_bytes(), MAX_FFI_JSON_BYTES).unwrap();
+        let store = FsArtifactStore::open(&cas_path).unwrap();
+        for (art_id, secret) in [
+            (format!("cov-{att}"), sec_cov),
+            (format!("routing-{att}"), sec_route),
+            (format!("cert-{att}"), sec_cert),
+        ] {
+            let rec = bundle
+                .artifacts
+                .iter()
+                .find(|a| a.id.as_str() == art_id)
+                .unwrap();
+            let raw = String::from_utf8(store.get_verified(&rec.digest).unwrap()).unwrap();
+            assert!(
+                !raw.contains(secret),
+                "artifact '{art_id}' leaked raw secret in CAS: {raw}"
+            );
+            assert!(
+                raw.contains("[REDACTED]"),
+                "artifact '{art_id}' missing [REDACTED] marker: {raw}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Wave 4A / O1 / D6: Cross-ledger evaluated_base_by_attempt poisoning ---
+
+    #[test]
+    fn o_01_evaluated_base_scoped_by_canonical_ledger_write_once_and_cas_checked() {
+        let dir = temp_bridge_dir("o01");
+        let lp_a = dir.join("a/ledger.sqlite");
+        let lp_b = dir.join("b/ledger.sqlite");
+        let cas_a = dir.join("a/cas");
+        let lp_a_str = lp_a.to_string_lossy().into_owned();
+        let lp_b_str = lp_b.to_string_lossy().into_owned();
+        let _cas_a_str = cas_a.to_string_lossy().into_owned();
+
+        let policy = PolicyEngineState::new();
+        let att = "att-shared";
+        let dg = "a".repeat(64);
+        let rev = "b".repeat(40);
+        let tree = "c".repeat(64);
+        let pol_dg = "d".repeat(64);
+
+        // Seed identical attempt ID in BOTH ledger A and ledger B in Deciding state.
+        for lp in [&lp_a_str, &lp_b_str] {
+            policy.create_attempt(lp.clone(), att.into(), 2).unwrap();
+            policy
+                .submit_transition(
+                    lp.clone(),
+                    format!(r#"{{"attempt_id":"{att}","event_id":"e1","expected_state":"Queued","expected_seq":0,"payload_digest":"{dg}","event":"StartAnalysis"}}"#),
+                    "{}".into(),
+                )
+                .unwrap();
+            policy
+                .submit_transition(
+                    lp.clone(),
+                    format!(r#"{{"attempt_id":"{att}","event_id":"e2","expected_state":"Analyzing","expected_seq":1,"payload_digest":"{dg}","event":"AnalysisCompleted"}}"#),
+                    r#"{"coverage_complete":true}"#.into(),
+                )
+                .unwrap();
+        }
+
+        // Persist real fact artifact in ledger A + CAS A.
+        let mut ledger_a = SqliteLedgerStore::open(&lp_a).unwrap();
+        let mut store_a = FsArtifactStore::open(&cas_a).unwrap();
+        let ev_bytes = br#"{"impact":true}"#;
+        let ev_dg = sha256_digest(ev_bytes);
+        let ev_rec = store_a
+            .put_immutable(
+                ArtifactId::parse("imp-1").unwrap(),
+                ArtifactKind::StaticEvidence,
+                ev_bytes,
+                &ev_dg,
+                Provenance::new(
+                    [TrustLevel::UntrustedSandboxOutput],
+                    Vec::<ArtifactId>::new(),
+                    NonEmptyString::parse("sandbox").unwrap(),
+                    NonEmptyString::parse("1").unwrap(),
+                ),
+            )
+            .unwrap();
+        ledger_a
+            .record_artifact_link(&AttemptId::parse(att).unwrap(), &ev_rec)
+            .unwrap();
+
+        let impact_input = format!(
+            r#"{{
+                "attempt_id":"{att}",
+                "candidate_id":"cand-1",
+                "repo_revision":"{rev}",
+                "base_tree_digest":"{tree}",
+                "scope_digest":"{tree}",
+                "target_resolution":"Resolved",
+                "target_symbol_id":"sym-1",
+                "policy":{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}},
+                "coverage":{{"report_id":"cov-1","entry_inventory_verified":true,"partial":false,"checks":[
+                    {{"obligation":"FilesAndConfigurations","subject_id":"m","result":"Satisfied","relevance":"Relevant","evidence_refs":["imp-1"],"reason":null}},
+                    {{"obligation":"EntryPoints","subject_id":"m","result":"Satisfied","relevance":"Relevant","evidence_refs":["imp-1"],"reason":null}},
+                    {{"obligation":"Dependencies","subject_id":"m","result":"Satisfied","relevance":"Relevant","evidence_refs":["imp-1"],"reason":null}},
+                    {{"obligation":"Resolution","subject_id":"m","result":"Satisfied","relevance":"Relevant","evidence_refs":["imp-1"],"reason":null}},
+                    {{"obligation":"IndirectCalls","subject_id":"m","result":"Satisfied","relevance":"Relevant","evidence_refs":["imp-1"],"reason":null}},
+                    {{"obligation":"GraphClosure","subject_id":"m","result":"Satisfied","relevance":"Relevant","evidence_refs":["imp-1"],"reason":null}},
+                    {{"obligation":"DataflowAndAliases","subject_id":"m","result":"Satisfied","relevance":"Relevant","evidence_refs":["imp-1"],"reason":null}}
+                ],"dependencies":[],"issues":[]}},
+                "facts":[{{
+                    "attempt_id":"{att}","candidate_id":"cand-1","repo_revision":"{rev}","base_tree_digest":"{tree}","scope_digest":"{tree}",
+                    "claim":"RuntimeImpact","subject":"Base","origin":"RuntimeObserved","status":"Admissible","evidence_refs":["imp-1"]
+                }}],
+                "obligations":[],"incidents":[],"static_only":false,"mitigation":null,"frozen_base_assessment":null,
+                "patch_status":"NotRequested","fix_comparison":null,"remediation":[],"caveats":[],"uncertainty_reasons":[]
+            }}"#
+        );
+
+        let cas_a_str = cas_a.to_string_lossy().into_owned();
+        let lp_a_noncanon = dir
+            .join("a/../a/ledger.sqlite")
+            .to_string_lossy()
+            .into_owned();
+
+        // 1. Half-supplied (Some, None) MUST fail closed.
+        assert!(
+            policy
+                .evaluate_decision(impact_input.clone(), Some(lp_a_str.clone()), None)
+                .is_err()
+        );
+
+        // 2. Pure (None, None) evaluates cleanly but MUST NOT cache for FixStarted.
+        let _ = policy
+            .evaluate_decision(impact_input.clone(), None, None)
+            .unwrap();
+        assert!(
+            policy
+                .submit_transition(
+                    lp_a_str.clone(),
+                    format!(r#"{{"attempt_id":"{att}","event_id":"e3-nocache","expected_state":"Deciding","expected_seq":2,"payload_digest":"{dg}","event":"DecideNext"}}"#),
+                    r#"{"fix_check_eligible":true,"base_assessment":{"rule_id":"R-Impact","verdict":"DemonstratedImpact","proof_origin":"RuntimeObserved"}}"#.into(),
+                )
+                .is_err(),
+            "pure (None, None) evaluate_decision must not cache base assessment"
+        );
+
+        // 3. Missing CAS/ledger artifact link for ledger B MUST fail closed and NOT cache.
+        assert!(
+            policy
+                .evaluate_decision(
+                    impact_input.clone(),
+                    Some(lp_b_str.clone()),
+                    Some(cas_a_str.clone())
+                )
+                .is_err(),
+            "unlinked fact artifact in ledger B must fail closed"
+        );
+
+        // 4. Valid (ledger_a, cas_a) caches cleanly.
+        let _ = policy
+            .evaluate_decision(
+                impact_input.clone(),
+                Some(lp_a_str.clone()),
+                Some(cas_a_str.clone()),
+            )
+            .unwrap();
+
+        // 5. Write-once: conflicting decision for (ledger_a, att) MUST fail closed!
+        let default_input = impact_input
+            .replace("RuntimeImpact", "StaticAbsenceProof")
+            .replace("RuntimeObserved", "Static");
+        let conflicting_input = default_input
+            .replace(
+                "\"claim\":\"StaticAbsenceProof\"",
+                "\"claim\":\"AttributionDisputed\"",
+            )
+            .replace("\"origin\":\"Static\"", "\"origin\":\"None\"");
+        assert!(
+            policy
+                .evaluate_decision(
+                    conflicting_input,
+                    Some(lp_a_str.clone()),
+                    Some(cas_a_str.clone())
+                )
+                .is_err(),
+            "write-once cache must reject overwriting frozen base assessment with a different snapshot"
+        );
+        // Identical snapshot replay is idempotent.
+        let _ = policy
+            .evaluate_decision(impact_input, Some(lp_a_str), Some(cas_a_str))
+            .unwrap();
+
+        // 6. Cross-ledger FixStarted on ledger B using ledger A's cached attempt_id MUST fail closed!
+        assert!(
+            policy
+                .submit_transition(
+                    lp_b_str.clone(),
+                    format!(r#"{{"attempt_id":"{att}","event_id":"e3-cross","expected_state":"Deciding","expected_seq":2,"payload_digest":"{dg}","event":"DecideNext"}}"#),
+                    r#"{"fix_check_eligible":true,"base_assessment":{"rule_id":"R-Impact","verdict":"DemonstratedImpact","proof_origin":"RuntimeObserved"}}"#.into(),
+                )
+                .is_err(),
+            "cross-ledger FixStarted must NOT succeed using another ledger's evaluated base"
+        );
+
+        // 7. Non-canonical path referring to the SAME ledger A matches canonical cache key and succeeds.
+        assert!(
+            policy
+                .submit_transition(
+                    lp_a_noncanon,
+                    format!(r#"{{"attempt_id":"{att}","event_id":"e3-ok","expected_state":"Deciding","expected_seq":2,"payload_digest":"{dg}","event":"DecideNext"}}"#),
+                    r#"{"fix_check_eligible":true,"base_assessment":{"rule_id":"R-Impact","verdict":"DemonstratedImpact","proof_origin":"RuntimeObserved"}}"#.into(),
+                )
+                .is_ok(),
+            "non-canonical path to ledger A must resolve to the same canonical key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

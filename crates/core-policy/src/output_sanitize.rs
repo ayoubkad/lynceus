@@ -82,7 +82,7 @@ pub fn sanitize_markdown(input: &str, allowed_hosts: &[&str], max_bytes: usize) 
                 out.push_str("&#x27;");
                 modified = true;
             }
-            c if is_bidi_or_zero_width(c) => {
+            c if is_bidi_or_zero_width(c) || is_c1_control(c) => {
                 modified = true;
             }
             c => out.push(c),
@@ -153,7 +153,7 @@ pub fn sanitize_log(input: &str, max_bytes: usize) -> SanitizedOutput {
                 out.push_str("\\t");
                 modified = true;
             }
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+            c if (c as u32) < 0x20 || c == '\u{7f}' || is_c1_control(c) => {
                 modified = true;
             }
             c if is_bidi_or_zero_width(c) => {
@@ -169,6 +169,11 @@ pub fn sanitize_log(input: &str, max_bytes: usize) -> SanitizedOutput {
         modified,
         truncated,
     }
+}
+
+/// Returns `true` if `ch` is a Unicode C1 control character (`U+0080..=U+009F`).
+pub const fn is_c1_control(ch: char) -> bool {
+    matches!(ch, '\u{80}'..='\u{9f}')
 }
 
 /// Returns `true` if `ch` is a Unicode bidi override/isolate or invisible zero-width control.
@@ -425,7 +430,7 @@ fn escape_html_text(s: &str, modified: &mut bool) -> String {
                 out.push_str("&#x27;");
                 *modified = true;
             }
-            c if is_bidi_or_zero_width(c) => {
+            c if is_bidi_or_zero_width(c) || is_c1_control(c) => {
                 *modified = true;
             }
             c => out.push(c),
@@ -434,15 +439,31 @@ fn escape_html_text(s: &str, modified: &mut bool) -> String {
     out
 }
 
+const MAX_MARKDOWN_LINK_SPAN: usize = 4096;
+
+fn is_blank_line_break(chars: &[char], idx: usize) -> bool {
+    if chars.get(idx) != Some(&'\n') {
+        return false;
+    }
+    let mut k = idx + 1;
+    while matches!(chars.get(k), Some(' ' | '\t' | '\r')) {
+        k += 1;
+    }
+    chars.get(k) == Some(&'\n')
+}
+
 fn find_matching_bracket(chars: &[char], start: usize) -> Option<usize> {
     if chars.get(start) != Some(&'[') {
         return None;
     }
+    let limit = chars
+        .len()
+        .min(start.saturating_add(MAX_MARKDOWN_LINK_SPAN));
     let mut depth = 1usize;
     let mut i = start + 1;
-    while i < chars.len() {
+    while i < limit {
         let ch = chars[i];
-        if ch == '\n' {
+        if is_blank_line_break(chars, i) {
             return None;
         }
         if ch == '\\' {
@@ -486,9 +507,15 @@ fn parse_markdown_link(chars: &[char], start: usize) -> Option<(String, String, 
     }
     let label: String = chars[start + 1..close].iter().collect();
     let url_start = close + 2;
+    let limit = chars
+        .len()
+        .min(url_start.saturating_add(MAX_MARKDOWN_LINK_SPAN));
     let mut j = url_start;
     let mut paren_depth = 0usize;
-    while j < chars.len() {
+    while j < limit {
+        if is_blank_line_break(chars, j) {
+            return None;
+        }
         match chars[j] {
             '(' => paren_depth += 1,
             ')' if paren_depth == 0 => {
@@ -496,7 +523,6 @@ fn parse_markdown_link(chars: &[char], start: usize) -> Option<(String, String, 
                 return Some((label, url.trim().to_owned(), j + 1));
             }
             ')' => paren_depth -= 1,
-            '\n' => return None,
             _ => {}
         }
         j += 1;

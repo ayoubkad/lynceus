@@ -110,7 +110,23 @@ impl FsArtifactStore {
                 "CAS object is not a regular file",
             ));
         }
-        let cap = expected_len.unwrap_or(max_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 {
+                return Err(PolicyError::ArtifactIntegrityConflict(
+                    "CAS object must not have executable permissions",
+                ));
+            }
+        }
+        if let Some(len) = expected_len
+            && len > max_bytes
+        {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "stored artifact exceeds maximum allowed size",
+            ));
+        }
+        let cap = expected_len.map_or(max_bytes, |len| len.min(max_bytes));
         if let Some(len) = expected_len
             && meta.len() != len as u64
         {
@@ -171,6 +187,11 @@ impl ArtifactStore for FsArtifactStore {
         expected_digest: &Sha256Digest,
         provenance: Provenance,
     ) -> Result<ArtifactRecord, PolicyError> {
+        if bytes.len() > self.max_object_bytes {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "stored artifact exceeds maximum allowed size",
+            ));
+        }
         let computed = sha256_digest(bytes);
         if &computed != expected_digest {
             return Err(PolicyError::ArtifactIntegrityConflict(
@@ -199,8 +220,12 @@ impl ArtifactStore for FsArtifactStore {
         let Some(shard_dir) = final_path.parent() else {
             return Err(PolicyError::AdapterFailure("invalid CAS shard path".into()));
         };
+        let shard_existed = fs::symlink_metadata(shard_dir).is_ok();
         fs::create_dir_all(shard_dir)
             .map_err(|e| PolicyError::AdapterFailure(format!("cas shard mkdir: {e}")))?;
+        if !shard_existed {
+            Self::sync_dir(&self.root)?;
+        }
 
         let tmp_path = self.create_temp_file(bytes)?;
         // Atomic non-overwriting install: hard-link fails with AlreadyExists if raced.
@@ -267,20 +292,64 @@ mod tests {
             NonEmptyString::parse("test").unwrap(),
             NonEmptyString::parse("1").unwrap(),
         );
-        cas.put_immutable(
-            ArtifactId::parse("big").unwrap(),
-            ArtifactKind::StaticEvidence,
-            &big,
-            &dg,
-            prov,
-        )
-        .unwrap();
+        assert_eq!(
+            cas.put_immutable(
+                ArtifactId::parse("big").unwrap(),
+                ArtifactKind::StaticEvidence,
+                &big,
+                &dg,
+                prov,
+            ),
+            Err(PolicyError::ArtifactIntegrityConflict(
+                "stored artifact exceeds maximum allowed size"
+            ))
+        );
+        assert!(!cas.exists(&dg).unwrap());
+
+        // Even if an oversized object is placed directly on disk, get_verified rejects it.
+        let shard = dir.join(&dg.as_str()[..2]);
+        fs::create_dir_all(&shard).unwrap();
+        let obj_path = shard.join(dg.as_str());
+        fs::write(&obj_path, &big).unwrap();
         assert_eq!(
             cas.get_verified(&dg),
             Err(PolicyError::ArtifactIntegrityConflict(
                 "stored artifact exceeds maximum allowed size"
             ))
         );
+
+        // On Unix, executable mode bits on a valid-size CAS object MUST be rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let small = b"hello";
+            let sdg = sha256_digest(small);
+            let sprov = Provenance::new(
+                [TrustLevel::UntrustedRepo],
+                Vec::<ArtifactId>::new(),
+                NonEmptyString::parse("test").unwrap(),
+                NonEmptyString::parse("1").unwrap(),
+            );
+            cas.put_immutable(
+                ArtifactId::parse("small").unwrap(),
+                ArtifactKind::StaticEvidence,
+                small,
+                &sdg,
+                sprov,
+            )
+            .unwrap();
+            let spath = dir.join(&sdg.as_str()[..2]).join(sdg.as_str());
+            for mode in [0o700, 0o610, 0o601] {
+                fs::set_permissions(&spath, fs::Permissions::from_mode(mode)).unwrap();
+                assert_eq!(
+                    cas.get_verified(&sdg),
+                    Err(PolicyError::ArtifactIntegrityConflict(
+                        "CAS object must not have executable permissions"
+                    )),
+                    "expected mode {mode:o} rejected"
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

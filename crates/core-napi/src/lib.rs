@@ -421,9 +421,18 @@ impl PolicyEngineBridge {
     }
 
     /// Runs the pure deterministic `core-policy` decision matrix (§8.1–§8.2).
+    ///
+    /// When both `ledger_path` and `cas_root` are supplied, verifies referenced fact artifacts
+    /// exist in CAS and caches the base assessment write-once scoped to `(canonical_ledger_path, attempt_id)`.
     #[napi]
-    pub fn evaluate_decision(&self, input_json: String) -> Result<String> {
-        self.inner.evaluate_decision(input_json)
+    pub fn evaluate_decision(
+        &self,
+        input_json: String,
+        ledger_path: Option<String>,
+        cas_root: Option<String>,
+    ) -> Result<String> {
+        self.inner
+            .evaluate_decision(input_json, ledger_path, cas_root)
     }
 
     /// Persists filtered CAS artifacts, freezes transition prefix, signs Ed25519 seal, and commits (§10.3).

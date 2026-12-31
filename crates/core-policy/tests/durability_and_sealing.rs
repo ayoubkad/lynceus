@@ -1414,3 +1414,150 @@ fn x_09_sandbox_containers_registry_persists_across_ledger_reopen() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// --- Wave 4A / P1: seal_final_verdict digest parity & stale transitions_ref ---
+
+#[test]
+fn p1_seal_final_verdict_enforces_digest_parity_and_publish_replaces_stale_transitions_ref() {
+    let dir = temp_dir("p1-ledger");
+    let mut cas = FsArtifactStore::open(dir.join("objects/sha256")).unwrap();
+    let mut ledger = SqliteLedgerStore::open(dir.join("ledger.sqlite")).unwrap();
+    let signer = Ed25519SealProvider::generate(ne("op-p1")).unwrap();
+
+    // 1. seal_final_verdict rejects manifest_digest != seal.bundle_digest and
+    //    final_envelope.payload_digest != manifest_digest with zero DB mutation.
+    let att_par = AttemptId::parse("att-p1-parity").unwrap();
+    let ctx = advance_to_sealing(&mut ledger, &att_par);
+    let frozen_seq = ctx.frozen_seq.unwrap();
+    let real_md = d('1');
+    let wrong_bd = d('2');
+    let bad_seal = signer
+        .sign_envelope(&SealEnvelope {
+            domain: SEAL_DOMAIN.into(),
+            canonicalization_version: SEAL_CANONICALIZATION.into(),
+            hash_algorithm: SEAL_HASH_ALGORITHM.into(),
+            signature_algorithm: SEAL_SIGNATURE_ALGORITHM.into(),
+            key_id: signer.public_key_id().clone(),
+            sealed_at_rfc3339: ne("2026-12-31T12:00:00Z"),
+            bundle_digest: wrong_bd,
+        })
+        .unwrap();
+    let env_match_md = TransitionEnvelope {
+        attempt_id: att_par.clone(),
+        event_id: EventId::parse("e-par-1").unwrap(),
+        expected_state: PipelineState::Sealing,
+        expected_seq: ctx.seq,
+        payload_digest: real_md.clone(),
+        event: AttemptEvent::CompleteSealing,
+    };
+    let fin_guards = TransitionGuards {
+        seal_commit_succeeded: true,
+        ..TransitionGuards::default()
+    };
+    assert!(matches!(
+        ledger.seal_final_verdict(
+            SealedVerdictRecord {
+                attempt_id: att_par.clone(),
+                manifest_digest: real_md.clone(),
+                seal: bad_seal,
+                frozen_seq,
+            },
+            &env_match_md,
+            &fin_guards,
+        ),
+        Err(PolicyError::ArtifactIntegrityConflict(_))
+    ));
+    assert_eq!(
+        ledger.load_attempt(&att_par).unwrap().unwrap().state,
+        PipelineState::Sealing
+    );
+    assert!(ledger.load_verdict(&att_par).unwrap().is_none());
+
+    let ok_seal = signer
+        .sign_envelope(&SealEnvelope {
+            domain: SEAL_DOMAIN.into(),
+            canonicalization_version: SEAL_CANONICALIZATION.into(),
+            hash_algorithm: SEAL_HASH_ALGORITHM.into(),
+            signature_algorithm: SEAL_SIGNATURE_ALGORITHM.into(),
+            key_id: signer.public_key_id().clone(),
+            sealed_at_rfc3339: ne("2026-12-31T12:00:00Z"),
+            bundle_digest: real_md.clone(),
+        })
+        .unwrap();
+    let env_wrong_pd = TransitionEnvelope {
+        attempt_id: att_par.clone(),
+        event_id: EventId::parse("e-par-2").unwrap(),
+        expected_state: PipelineState::Sealing,
+        expected_seq: ctx.seq,
+        payload_digest: d('3'),
+        event: AttemptEvent::CompleteSealing,
+    };
+    assert!(matches!(
+        ledger.seal_final_verdict(
+            SealedVerdictRecord {
+                attempt_id: att_par.clone(),
+                manifest_digest: real_md,
+                seal: ok_seal,
+                frozen_seq,
+            },
+            &env_wrong_pd,
+            &fin_guards,
+        ),
+        Err(PolicyError::ArtifactIntegrityConflict(_))
+    ));
+    assert_eq!(
+        ledger.load_attempt(&att_par).unwrap().unwrap().state,
+        PipelineState::Sealing
+    );
+    assert!(ledger.load_verdict(&att_par).unwrap().is_none());
+
+    // 2. publish_bundle_atomic MUST NOT keep a stale transitions_ref entry in bundle.artifacts.
+    let att_tr = AttemptId::parse("att-p1-stale").unwrap();
+    let ctx_tr = advance_to_sealing(&mut ledger, &att_tr);
+    let (mut bundle, policy) =
+        build_bundle_and_artifacts(&mut cas, &mut ledger, &att_tr, ctx_tr.frozen_seq.unwrap());
+    let stale_bytes = b"stale-prefix";
+    let stale_dg = sha256_digest(stale_bytes);
+    let stale_prov = Provenance::new(
+        Vec::<TrustLevel>::new(),
+        Vec::<ArtifactId>::new(),
+        ne("stale"),
+        ne("0"),
+    );
+    bundle.artifacts.push(ArtifactRecord {
+        id: bundle.transitions_ref.clone(),
+        kind: ArtifactKind::TransitionPrefix,
+        digest: stale_dg.clone(),
+        length: stale_bytes.len() as u64,
+        provenance: stale_prov,
+    });
+    let (rec, mb, sb) = publish_bundle_atomic(
+        &mut ledger,
+        &mut cas,
+        &signer,
+        &bundle,
+        ne("2026-12-31T12:00:00Z"),
+        EventId::parse("e-st-fin").unwrap(),
+        EventId::parse("e-st-blk").unwrap(),
+    )
+    .unwrap();
+    let decoded = decode_evidence_bundle(&mb, 2 * 1024 * 1024).unwrap();
+    let tr_entries: Vec<_> = decoded
+        .artifacts
+        .iter()
+        .filter(|a| a.id == bundle.transitions_ref)
+        .collect();
+    assert_eq!(tr_entries.len(), 1);
+    assert_ne!(
+        tr_entries[0].digest, stale_dg,
+        "stale transitions_ref survived publish_bundle_atomic"
+    );
+    let tp = trust_policy_for(&signer, &policy);
+    let exp = expectations_for(&att_tr, Some(rec.manifest_digest));
+    assert!(matches!(
+        verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
+        VerificationResult::ValidEvidence(_)
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
