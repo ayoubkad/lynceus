@@ -86,19 +86,39 @@ impl ResourceRegistry {
         &mut self,
         engine: &dyn ContainerEngine,
     ) -> Result<ReconciliationReport, SandboxError> {
+        self.reconcile_abandoned_with_persisted(engine, &[])
+    }
+
+    /// Reconciles both daemon-listed managed containers and container IDs loaded from a
+    /// durable store (`sandbox_containers` in `SqliteLedgerStore`) so abandoned containers
+    /// survive process restarts and are killed, removed, and confirmed absent (X-09).
+    pub fn reconcile_abandoned_with_persisted(
+        &mut self,
+        engine: &dyn ContainerEngine,
+        persisted_active: &[(AttemptId, String)],
+    ) -> Result<ReconciliationReport, SandboxError> {
         let active: BTreeSet<String> = self.active_container_ids().into_iter().collect();
-        let managed = engine.list_managed_containers()?;
+        let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
+
+        for container in engine.list_managed_containers()? {
+            if !active.contains(&container.id) {
+                candidate_ids.insert(container.id);
+            }
+        }
+        for (_, persisted_id) in persisted_active {
+            if !active.contains(persisted_id) {
+                candidate_ids.insert(persisted_id.clone());
+            }
+        }
+
         let mut report = ReconciliationReport::default();
 
-        for container in managed {
-            if active.contains(&container.id) {
-                continue;
-            }
-            report.discovered_orphans.push(container.id.clone());
-            let _ = engine.kill_container(&container.id);
-            match engine.remove_container(&container.id) {
-                Ok(()) => report.removed_containers.push(container.id),
-                Err(_) => report.failed_removals.push(container.id),
+        for id in candidate_ids {
+            report.discovered_orphans.push(id.clone());
+            let _ = engine.kill_container(&id);
+            match engine.remove_container(&id) {
+                Ok(()) => report.removed_containers.push(id),
+                Err(_) => report.failed_removals.push(id),
             }
         }
 

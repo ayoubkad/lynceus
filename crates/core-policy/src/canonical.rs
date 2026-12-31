@@ -2977,3 +2977,842 @@ pub fn decode_evidence_bundle(
         artifacts,
     })
 }
+
+// --- Thin bridge codecs reusing normative field schemas above ---
+
+/// Parses a strict JSON [`TransitionEnvelope`] (used by `core-napi::submitTransition`).
+pub fn decode_transition_envelope(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<crate::fsm::TransitionEnvelope, PolicyError> {
+    use crate::fsm::{AttemptEvent, TransitionEnvelope};
+    let val = parse_strict_json(bytes, max_bytes)?;
+    let o = expect_object(&val, "transition_envelope")?;
+    expect_exact_keys(
+        o,
+        "transition_envelope",
+        &[
+            "attempt_id",
+            "event_id",
+            "expected_state",
+            "expected_seq",
+            "payload_digest",
+            "event",
+        ],
+        &["mitigation_status"],
+    )?;
+    let event_s = req_str(o, "transition_envelope", "event")?;
+    let event = match event_s {
+        "StartAnalysis" => AttemptEvent::StartAnalysis,
+        "AnalysisCompleted" => AttemptEvent::AnalysisCompleted,
+        "MitigationInvoked" => AttemptEvent::MitigationInvoked,
+        "HypothesisLikelyReachable" => AttemptEvent::HypothesisLikelyReachable,
+        "InvestigationFinished" => AttemptEvent::InvestigationFinished,
+        "EvaluateMitigationPlan" => AttemptEvent::EvaluateMitigationPlan,
+        "EvaluateReachabilityPlan" => AttemptEvent::EvaluateReachabilityPlan,
+        "MitigationCheckFinished" => {
+            let ms = opt_str(o, "transition_envelope", "mitigation_status")?.ok_or_else(|| {
+                PolicyError::InvalidSchema(
+                    "MitigationCheckFinished requires mitigation_status".into(),
+                )
+            })?;
+            AttemptEvent::MitigationCheckFinished(parse_mitigation_status(ms)?)
+        }
+        "ReachabilityCheckFinished" => AttemptEvent::ReachabilityCheckFinished,
+        "DecideNext" => AttemptEvent::DecideNext,
+        "FixCheckFinished" => AttemptEvent::FixCheckFinished,
+        "CompleteSealing" => AttemptEvent::CompleteSealing,
+        "RetrySealing" => AttemptEvent::RetrySealing,
+        "AbandonPublication" => AttemptEvent::AbandonPublication,
+        "PriorityStop" => AttemptEvent::PriorityStop,
+        other => {
+            return Err(PolicyError::InvalidSchema(format!(
+                "unknown AttemptEvent: {other}"
+            )));
+        }
+    };
+    Ok(TransitionEnvelope {
+        attempt_id: AttemptId::parse(req_str(o, "transition_envelope", "attempt_id")?)?,
+        event_id: EventId::parse(req_str(o, "transition_envelope", "event_id")?)?,
+        expected_state: parse_state_name(req_str(o, "transition_envelope", "expected_state")?)?,
+        expected_seq: req_u64(o, "transition_envelope", "expected_seq")?,
+        payload_digest: Sha256Digest::parse(req_str(o, "transition_envelope", "payload_digest")?)?,
+        event,
+    })
+}
+
+/// Parses a strict JSON [`TransitionGuards`] (used by `core-napi::submitTransition`).
+pub fn decode_transition_guards(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<crate::fsm::TransitionGuards, PolicyError> {
+    use crate::fsm::TransitionGuards;
+    let val = parse_strict_json(bytes, max_bytes)?;
+    let o = expect_object(&val, "transition_guards")?;
+    expect_exact_keys(
+        o,
+        "transition_guards",
+        &[],
+        &[
+            "investigation_allowed",
+            "target_resolved",
+            "coverage_complete",
+            "absence_proven",
+            "feasible_path_proven",
+            "mitigation_check_authorized",
+            "reachability_sandbox_authorized",
+            "fix_check_eligible",
+            "base_assessment",
+            "seal_commit_succeeded",
+            "frozen_content_reproducible",
+        ],
+    )?;
+    let opt_bool = |k: &str| -> Result<bool, PolicyError> {
+        match o.get(k) {
+            None | Some(JcsValue::Null) => Ok(false),
+            Some(JcsValue::Bool(b)) => Ok(*b),
+            _ => Err(PolicyError::InvalidSchema(format!(
+                "transition_guards.{k}: expected bool"
+            ))),
+        }
+    };
+    let base_assessment = match o.get("base_assessment") {
+        None | Some(JcsValue::Null) => None,
+        Some(v) => Some(base_snapshot_from_jcs(v)?),
+    };
+    Ok(TransitionGuards {
+        investigation_allowed: opt_bool("investigation_allowed")?,
+        target_resolved: opt_bool("target_resolved")?,
+        coverage_complete: opt_bool("coverage_complete")?,
+        absence_proven: opt_bool("absence_proven")?,
+        feasible_path_proven: opt_bool("feasible_path_proven")?,
+        mitigation_check_authorized: opt_bool("mitigation_check_authorized")?,
+        reachability_sandbox_authorized: opt_bool("reachability_sandbox_authorized")?,
+        fix_check_eligible: opt_bool("fix_check_eligible")?,
+        base_assessment,
+        seal_commit_succeeded: opt_bool("seal_commit_succeeded")?,
+        frozen_content_reproducible: opt_bool("frozen_content_reproducible")?,
+    })
+}
+
+/// Converts an [`AttemptContext`] into canonical [`JcsValue`].
+pub fn attempt_context_to_jcs(ctx: &crate::fsm::AttemptContext) -> Result<JcsValue, PolicyError> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "attempt_id".into(),
+        JcsValue::String(ctx.attempt_id.as_str().into()),
+    );
+    m.insert(
+        "state".into(),
+        JcsValue::String(state_name(ctx.state).into()),
+    );
+    m.insert("seq".into(), int_val(ctx.seq)?);
+    m.insert(
+        "scheduling_closed".into(),
+        JcsValue::Bool(ctx.scheduling_closed),
+    );
+    m.insert("fix_started".into(), JcsValue::Bool(ctx.fix_started));
+    m.insert(
+        "frozen_base_assessment".into(),
+        ctx.frozen_base_assessment
+            .as_ref()
+            .map(base_snapshot_to_jcs)
+            .unwrap_or(JcsValue::Null),
+    );
+    m.insert(
+        "seal_retry_count".into(),
+        int_val(u64::from(ctx.seal_retry_count))?,
+    );
+    m.insert(
+        "max_seal_retries".into(),
+        int_val(u64::from(ctx.max_seal_retries))?,
+    );
+    m.insert(
+        "frozen_seq".into(),
+        match ctx.frozen_seq {
+            Some(s) => int_val(s)?,
+            None => JcsValue::Null,
+        },
+    );
+    Ok(JcsValue::Object(m))
+}
+
+/// Converts a [`TransitionEffect`] into canonical [`JcsValue`].
+pub fn transition_effect_value(effect: &TransitionEffect) -> JcsValue {
+    transition_effect_to_jcs(effect)
+}
+
+/// Parses a strict JSON [`crate::decision::PolicySpec`].
+pub fn decode_policy_spec_jcs(val: &JcsValue) -> Result<crate::decision::PolicySpec, PolicyError> {
+    let o = expect_object(val, "policy")?;
+    expect_exact_keys(
+        o,
+        "policy",
+        &[
+            "version",
+            "digest",
+            "max_seal_retries",
+            "allow_unverified_guidance_tier3",
+            "is_watch_mode",
+        ],
+        &[],
+    )?;
+    let max_seal_retries = u32::try_from(req_u64(o, "policy", "max_seal_retries")?)
+        .map_err(|_| PolicyError::InvalidSchema("max_seal_retries overflow".into()))?;
+    Ok(crate::decision::PolicySpec {
+        version: PolicyVersion::parse(req_str(o, "policy", "version")?)?,
+        digest: Sha256Digest::parse(req_str(o, "policy", "digest")?)?,
+        max_seal_retries,
+        allow_unverified_guidance_tier3: req_bool(o, "policy", "allow_unverified_guidance_tier3")?,
+        is_watch_mode: req_bool(o, "policy", "is_watch_mode")?,
+    })
+}
+
+/// Decodes a strict JSON [`crate::decision::DecisionInput`] reusing exact bundle field schemas.
+pub fn decode_decision_input(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<crate::decision::DecisionInput, PolicyError> {
+    use crate::decision::{DecisionInput, FixComparisonInput, MitigationEvidence, ObligationState};
+    let val = parse_strict_json(bytes, max_bytes)?;
+    let o = expect_object(&val, "decision_input")?;
+    expect_exact_keys(
+        o,
+        "decision_input",
+        &[
+            "attempt_id",
+            "candidate_id",
+            "repo_revision",
+            "base_tree_digest",
+            "scope_digest",
+            "target_resolution",
+            "policy",
+            "coverage",
+            "facts",
+            "obligations",
+            "incidents",
+            "static_only",
+            "patch_status",
+            "remediation",
+            "caveats",
+            "uncertainty_reasons",
+        ],
+        &[
+            "target_symbol_id",
+            "mitigation",
+            "frozen_base_assessment",
+            "fix_comparison",
+            "runs",
+        ],
+    )?;
+    let cov_bytes = to_jcs_bytes(req_val(o, "decision_input", "coverage")?);
+    let coverage = decode_coverage_report(&cov_bytes, max_bytes)?;
+
+    let mut runs_by_id = BTreeMap::new();
+    if let Some(runs_val) = o.get("runs")
+        && !matches!(runs_val, JcsValue::Null)
+    {
+        let arr = match runs_val {
+            JcsValue::Array(a) => a,
+            _ => {
+                return Err(PolicyError::InvalidSchema(
+                    "decision_input.runs: expected array".into(),
+                ));
+            }
+        };
+        for item in arr {
+            let r = run_from_jcs(item)?;
+            runs_by_id.insert(r.run_id.clone(), r);
+        }
+    }
+
+    let mut facts = Vec::new();
+    for item in req_array(o, "decision_input", "facts")? {
+        facts.push(fact_from_jcs(item)?);
+    }
+
+    let mut obligations = Vec::new();
+    for item in req_array(o, "decision_input", "obligations")? {
+        let oo = expect_object(item, "obligation")?;
+        expect_exact_keys(
+            oo,
+            "obligation",
+            &[
+                "name",
+                "open",
+                "required_for_dismissal",
+                "affected_by_failure",
+            ],
+            &[],
+        )?;
+        obligations.push(ObligationState {
+            name: NonEmptyString::parse(req_str(oo, "obligation", "name")?)?,
+            open: req_bool(oo, "obligation", "open")?,
+            required_for_dismissal: req_bool(oo, "obligation", "required_for_dismissal")?,
+            affected_by_failure: req_bool(oo, "obligation", "affected_by_failure")?,
+        });
+    }
+
+    let mut incidents = BTreeSet::new();
+    for item in req_array(o, "decision_input", "incidents")? {
+        match item {
+            JcsValue::String(s) => {
+                incidents.insert(parse_incident(s)?);
+            }
+            _ => {
+                return Err(PolicyError::InvalidSchema(
+                    "incidents: expected string".into(),
+                ));
+            }
+        }
+    }
+
+    let mitigation = match o.get("mitigation") {
+        None | Some(JcsValue::Null) => None,
+        Some(mv) => {
+            let mo = expect_object(mv, "mitigation")?;
+            expect_exact_keys(
+                mo,
+                "mitigation",
+                &["status", "invoked_and_anchored", "validated_path_count"],
+                &["dominance_ref", "all_paths_ref", "control_run_ref"],
+            )?;
+            let control_run = match opt_str(mo, "mitigation", "control_run_ref")? {
+                Some(rid) => {
+                    let key = NonEmptyString::parse(rid)?;
+                    Some(runs_by_id.get(&key).cloned().ok_or_else(|| {
+                        PolicyError::InvalidSchema(format!("unknown control_run_ref: {rid}"))
+                    })?)
+                }
+                None => None,
+            };
+            let validated_path_count =
+                usize::try_from(req_u64(mo, "mitigation", "validated_path_count")?).map_err(
+                    |_| PolicyError::InvalidSchema("validated_path_count overflow".into()),
+                )?;
+            Some(MitigationEvidence {
+                invoked_and_anchored: req_bool(mo, "mitigation", "invoked_and_anchored")?,
+                validated_path_count,
+                dominance_ref: opt_str(mo, "mitigation", "dominance_ref")?
+                    .map(ArtifactId::parse)
+                    .transpose()?,
+                all_paths_ref: opt_str(mo, "mitigation", "all_paths_ref")?
+                    .map(ArtifactId::parse)
+                    .transpose()?,
+                control_run,
+                status: parse_mitigation_status(req_str(mo, "mitigation", "status")?)?,
+            })
+        }
+    };
+
+    let frozen_base_assessment = match o.get("frozen_base_assessment") {
+        None | Some(JcsValue::Null) => None,
+        Some(bv) => Some(base_assessment_from_jcs(bv)?),
+    };
+
+    let fix_comparison = match o.get("fix_comparison") {
+        None | Some(JcsValue::Null) => None,
+        Some(fv) => {
+            let fo = expect_object(fv, "fix_comparison")?;
+            expect_exact_keys(
+                fo,
+                "fix_comparison",
+                &[
+                    "comparison_id",
+                    "diff_digest",
+                    "applied_tree_digest",
+                    "before_security",
+                    "before_regression",
+                    "after_security",
+                    "after_regression",
+                ],
+                &[],
+            )?;
+            Some(FixComparisonInput {
+                comparison_id: ComparisonId::parse(req_str(
+                    fo,
+                    "fix_comparison",
+                    "comparison_id",
+                )?)?,
+                diff_digest: Sha256Digest::parse(req_str(fo, "fix_comparison", "diff_digest")?)?,
+                applied_tree_digest: Sha256Digest::parse(req_str(
+                    fo,
+                    "fix_comparison",
+                    "applied_tree_digest",
+                )?)?,
+                before_security: test_record_from_jcs(
+                    req_val(fo, "fix_comparison", "before_security")?,
+                    &runs_by_id,
+                )?,
+                before_regression: test_record_from_jcs(
+                    req_val(fo, "fix_comparison", "before_regression")?,
+                    &runs_by_id,
+                )?,
+                after_security: test_record_from_jcs(
+                    req_val(fo, "fix_comparison", "after_security")?,
+                    &runs_by_id,
+                )?,
+                after_regression: test_record_from_jcs(
+                    req_val(fo, "fix_comparison", "after_regression")?,
+                    &runs_by_id,
+                )?,
+            })
+        }
+    };
+
+    let mut remediation = Vec::new();
+    for item in req_array(o, "decision_input", "remediation")? {
+        remediation.push(remediation_from_jcs(item)?);
+    }
+
+    let mut caveats = Vec::new();
+    for item in req_array(o, "decision_input", "caveats")? {
+        caveats.push(caveat_from_jcs(item)?);
+    }
+
+    let mut uncertainty_reasons = Vec::new();
+    for item in req_array(o, "decision_input", "uncertainty_reasons")? {
+        uncertainty_reasons.push(uncertainty_from_jcs(item)?);
+    }
+
+    Ok(DecisionInput {
+        attempt_id: AttemptId::parse(req_str(o, "decision_input", "attempt_id")?)?,
+        candidate_id: CandidateId::parse(req_str(o, "decision_input", "candidate_id")?)?,
+        repo_revision: GitCommitSha::parse(req_str(o, "decision_input", "repo_revision")?)?,
+        base_tree_digest: Sha256Digest::parse(req_str(o, "decision_input", "base_tree_digest")?)?,
+        scope_digest: Sha256Digest::parse(req_str(o, "decision_input", "scope_digest")?)?,
+        target_resolution: parse_target_res(req_str(o, "decision_input", "target_resolution")?)?,
+        target_symbol_id: opt_str(o, "decision_input", "target_symbol_id")?
+            .map(OpaqueSymbolId::parse)
+            .transpose()?,
+        policy: decode_policy_spec_jcs(req_val(o, "decision_input", "policy")?)?,
+        coverage,
+        facts,
+        obligations,
+        incidents,
+        static_only: req_bool(o, "decision_input", "static_only")?,
+        mitigation,
+        frozen_base_assessment,
+        patch_status: parse_patch_status(req_str(o, "decision_input", "patch_status")?)?,
+        fix_comparison,
+        remediation,
+        caveats,
+        uncertainty_reasons,
+    })
+}
+
+/// Encodes a [`crate::decision::DecisionOutput`] to canonical RFC 8785 JSON bytes.
+pub fn encode_decision_output(
+    out: &crate::decision::DecisionOutput,
+) -> Result<Vec<u8>, PolicyError> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "coverage_status".into(),
+        JcsValue::String(coverage_status_to_str(out.coverage_status).into()),
+    );
+    m.insert(
+        "verdict".into(),
+        JcsValue::String(verdict_to_str(out.verdict).into()),
+    );
+    m.insert(
+        "subject".into(),
+        JcsValue::String(subject_to_str(out.subject).into()),
+    );
+    m.insert(
+        "decision_rule_id".into(),
+        JcsValue::String(out.decision_rule_id.as_str().into()),
+    );
+    m.insert(
+        "proof_origin".into(),
+        JcsValue::String(origin_to_str(out.proof_origin).into()),
+    );
+    m.insert("advisory".into(), JcsValue::Bool(out.advisory));
+    m.insert(
+        "review_required".into(),
+        JcsValue::Bool(out.review_required),
+    );
+    m.insert(
+        "base_assessment".into(),
+        base_assessment_to_jcs(&out.base_assessment),
+    );
+    m.insert(
+        "mitigation_status".into(),
+        JcsValue::String(mitigation_status_to_str(out.mitigation_status).into()),
+    );
+    m.insert(
+        "patch_status".into(),
+        JcsValue::String(patch_status_to_str(out.patch_status).into()),
+    );
+    m.insert(
+        "facts".into(),
+        JcsValue::Array(out.facts.iter().map(fact_to_jcs).collect()),
+    );
+    m.insert(
+        "caveats".into(),
+        JcsValue::Array(out.caveats.iter().map(caveat_to_jcs).collect()),
+    );
+    m.insert(
+        "uncertainty_reasons".into(),
+        JcsValue::Array(
+            out.uncertainty_reasons
+                .iter()
+                .map(uncertainty_to_jcs)
+                .collect(),
+        ),
+    );
+    let mut rem_arr = Vec::with_capacity(out.remediation.len());
+    for item in &out.remediation {
+        rem_arr.push(remediation_to_jcs(item)?);
+    }
+    m.insert("remediation".into(), JcsValue::Array(rem_arr));
+    Ok(to_jcs_bytes(&JcsValue::Object(m)))
+}
+
+/// Encodes a [`RunRecord`] to canonical [`JcsValue`].
+pub fn run_record_to_jcs(r: &RunRecord) -> JcsValue {
+    run_to_jcs(r)
+}
+
+/// Decodes a [`RunRecord`] from canonical [`JcsValue`].
+pub fn run_record_from_jcs(val: &JcsValue) -> Result<RunRecord, PolicyError> {
+    run_from_jcs(val)
+}
+
+/// Decodes an [`ArtifactKind`] string label.
+pub fn parse_artifact_kind_label(s: &str) -> Result<ArtifactKind, PolicyError> {
+    parse_artifact_kind(s)
+}
+
+fn base_assessment_to_jcs(ba: &BaseAssessment) -> JcsValue {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "verdict".into(),
+        JcsValue::String(verdict_to_str(ba.verdict).into()),
+    );
+    m.insert(
+        "proof_origin".into(),
+        JcsValue::String(origin_to_str(ba.proof_origin).into()),
+    );
+    m.insert(
+        "rule_id".into(),
+        JcsValue::String(ba.rule_id.as_str().into()),
+    );
+    m.insert(
+        "evidence_refs".into(),
+        JcsValue::Array(
+            ba.evidence_refs
+                .iter()
+                .map(|r| JcsValue::String(r.as_str().into()))
+                .collect(),
+        ),
+    );
+    JcsValue::Object(m)
+}
+
+fn base_assessment_from_jcs(val: &JcsValue) -> Result<BaseAssessment, PolicyError> {
+    let bao = expect_object(val, "base_assessment")?;
+    expect_exact_keys(
+        bao,
+        "base_assessment",
+        &["verdict", "proof_origin", "rule_id", "evidence_refs"],
+        &[],
+    )?;
+    let rule_s = req_str(bao, "base_assessment", "rule_id")?;
+    let rule_id = DecisionRuleId::from_policy_label(rule_s)
+        .ok_or_else(|| PolicyError::InvalidSchema(format!("unknown base rule_id: {rule_s}")))?;
+    let mut refs = BTreeSet::new();
+    for ev in req_array(bao, "base_assessment", "evidence_refs")? {
+        match ev {
+            JcsValue::String(s) => {
+                refs.insert(ArtifactId::parse(s.as_str())?);
+            }
+            _ => {
+                return Err(PolicyError::InvalidSchema(
+                    "base_assessment.evidence_refs: expected string".into(),
+                ));
+            }
+        }
+    }
+    Ok(BaseAssessment {
+        verdict: parse_verdict(req_str(bao, "base_assessment", "verdict")?)?,
+        proof_origin: parse_origin(req_str(bao, "base_assessment", "proof_origin")?)?,
+        rule_id,
+        evidence_refs: refs,
+    })
+}
+
+fn fact_to_jcs(f: &Fact) -> JcsValue {
+    let mut fm = BTreeMap::new();
+    fm.insert(
+        "attempt_id".into(),
+        JcsValue::String(f.attempt_id.as_str().into()),
+    );
+    fm.insert(
+        "candidate_id".into(),
+        JcsValue::String(f.candidate_id.as_str().into()),
+    );
+    fm.insert(
+        "repo_revision".into(),
+        JcsValue::String(f.repo_revision.as_str().into()),
+    );
+    fm.insert(
+        "base_tree_digest".into(),
+        JcsValue::String(f.base_tree_digest.as_str().into()),
+    );
+    fm.insert(
+        "scope_digest".into(),
+        JcsValue::String(f.scope_digest.as_str().into()),
+    );
+    fm.insert(
+        "claim".into(),
+        JcsValue::String(claim_to_str(f.claim).into()),
+    );
+    fm.insert(
+        "subject".into(),
+        JcsValue::String(subject_to_str(f.subject).into()),
+    );
+    fm.insert(
+        "origin".into(),
+        JcsValue::String(origin_to_str(f.origin).into()),
+    );
+    fm.insert(
+        "status".into(),
+        JcsValue::String(fact_status_to_str(f.status).into()),
+    );
+    fm.insert(
+        "evidence_refs".into(),
+        JcsValue::Array(
+            f.evidence_refs
+                .iter()
+                .map(|r| JcsValue::String(r.as_str().into()))
+                .collect(),
+        ),
+    );
+    JcsValue::Object(fm)
+}
+
+fn fact_from_jcs(item: &JcsValue) -> Result<Fact, PolicyError> {
+    let fo = expect_object(item, "fact")?;
+    expect_exact_keys(
+        fo,
+        "fact",
+        &[
+            "attempt_id",
+            "candidate_id",
+            "repo_revision",
+            "base_tree_digest",
+            "scope_digest",
+            "claim",
+            "subject",
+            "origin",
+            "status",
+            "evidence_refs",
+        ],
+        &[],
+    )?;
+    let mut refs = BTreeSet::new();
+    for ev in req_array(fo, "fact", "evidence_refs")? {
+        match ev {
+            JcsValue::String(s) => {
+                refs.insert(ArtifactId::parse(s.as_str())?);
+            }
+            _ => {
+                return Err(PolicyError::InvalidSchema(
+                    "fact.evidence_refs: expected string".into(),
+                ));
+            }
+        }
+    }
+    Ok(Fact {
+        attempt_id: AttemptId::parse(req_str(fo, "fact", "attempt_id")?)?,
+        candidate_id: CandidateId::parse(req_str(fo, "fact", "candidate_id")?)?,
+        repo_revision: GitCommitSha::parse(req_str(fo, "fact", "repo_revision")?)?,
+        base_tree_digest: Sha256Digest::parse(req_str(fo, "fact", "base_tree_digest")?)?,
+        scope_digest: Sha256Digest::parse(req_str(fo, "fact", "scope_digest")?)?,
+        claim: parse_claim(req_str(fo, "fact", "claim")?)?,
+        subject: parse_subject(req_str(fo, "fact", "subject")?)?,
+        origin: parse_origin(req_str(fo, "fact", "origin")?)?,
+        status: parse_fact_status(req_str(fo, "fact", "status")?)?,
+        evidence_refs: refs,
+    })
+}
+
+fn caveat_to_jcs(c: &Caveat) -> JcsValue {
+    let mut cm = BTreeMap::new();
+    cm.insert("code".into(), JcsValue::String(c.code.as_str().into()));
+    cm.insert(
+        "subject".into(),
+        JcsValue::String(c.subject.as_str().into()),
+    );
+    cm.insert(
+        "evidence_id".into(),
+        JcsValue::String(c.evidence_id.as_str().into()),
+    );
+    cm.insert("detail".into(), JcsValue::String(c.detail.as_str().into()));
+    JcsValue::Object(cm)
+}
+
+fn caveat_from_jcs(item: &JcsValue) -> Result<Caveat, PolicyError> {
+    let co = expect_object(item, "caveat")?;
+    expect_exact_keys(
+        co,
+        "caveat",
+        &["code", "subject", "evidence_id", "detail"],
+        &[],
+    )?;
+    Ok(Caveat {
+        code: NonEmptyString::parse(req_str(co, "caveat", "code")?)?,
+        subject: NonEmptyString::parse(req_str(co, "caveat", "subject")?)?,
+        evidence_id: ArtifactId::parse(req_str(co, "caveat", "evidence_id")?)?,
+        detail: NonEmptyString::parse(req_str(co, "caveat", "detail")?)?,
+    })
+}
+
+fn uncertainty_to_jcs(u: &UncertaintyReason) -> JcsValue {
+    let mut um = BTreeMap::new();
+    um.insert(
+        "code".into(),
+        JcsValue::String(uncertainty_to_str(u.code).into()),
+    );
+    um.insert(
+        "subject".into(),
+        JcsValue::String(u.subject.as_str().into()),
+    );
+    um.insert(
+        "evidence_id".into(),
+        JcsValue::String(u.evidence_id.clone()),
+    );
+    um.insert(
+        "affected_claims".into(),
+        JcsValue::Array(
+            u.affected_claims
+                .iter()
+                .map(|c| JcsValue::String(c.as_str().into()))
+                .collect(),
+        ),
+    );
+    JcsValue::Object(um)
+}
+
+fn uncertainty_from_jcs(item: &JcsValue) -> Result<UncertaintyReason, PolicyError> {
+    let uo = expect_object(item, "uncertainty_reason")?;
+    expect_exact_keys(
+        uo,
+        "uncertainty_reason",
+        &["code", "subject", "evidence_id", "affected_claims"],
+        &[],
+    )?;
+    let mut affected = BTreeSet::new();
+    for ac in req_array(uo, "uncertainty_reason", "affected_claims")? {
+        match ac {
+            JcsValue::String(s) => {
+                affected.insert(NonEmptyString::parse(s.as_str())?);
+            }
+            _ => {
+                return Err(PolicyError::InvalidSchema(
+                    "affected_claims: expected string".into(),
+                ));
+            }
+        }
+    }
+    Ok(UncertaintyReason {
+        code: parse_uncertainty(req_str(uo, "uncertainty_reason", "code")?)?,
+        subject: NonEmptyString::parse(req_str(uo, "uncertainty_reason", "subject")?)?,
+        evidence_id: req_str(uo, "uncertainty_reason", "evidence_id")?.to_owned(),
+        affected_claims: affected,
+    })
+}
+
+fn remediation_to_jcs(item: &RemediationAdvice) -> Result<JcsValue, PolicyError> {
+    let mut rm = BTreeMap::new();
+    rm.insert("tier".into(), int_val(item.tier() as u64)?);
+    match item {
+        RemediationAdvice::Tier1Upgrade {
+            package,
+            installed,
+            fixed_range,
+            fixed_version,
+            direct,
+        } => {
+            rm.insert("package".into(), JcsValue::String(package.clone()));
+            rm.insert("installed".into(), JcsValue::String(installed.clone()));
+            rm.insert("fixed_range".into(), JcsValue::String(fixed_range.clone()));
+            rm.insert(
+                "fixed_version".into(),
+                opt_str_val(fixed_version.as_deref()),
+            );
+            rm.insert("direct".into(), JcsValue::Bool(*direct));
+        }
+        RemediationAdvice::Tier2VerifiedPatch {
+            patch_ref,
+            diff_digest,
+        } => {
+            rm.insert(
+                "patch_ref".into(),
+                JcsValue::String(patch_ref.as_str().into()),
+            );
+            rm.insert(
+                "diff_digest".into(),
+                JcsValue::String(diff_digest.as_str().into()),
+            );
+        }
+        RemediationAdvice::Tier3UnverifiedGuidance { guidance_ref } => {
+            rm.insert(
+                "guidance_ref".into(),
+                JcsValue::String(guidance_ref.as_str().into()),
+            );
+        }
+    }
+    Ok(JcsValue::Object(rm))
+}
+
+fn remediation_from_jcs(item: &JcsValue) -> Result<RemediationAdvice, PolicyError> {
+    let ro = expect_object(item, "remediation")?;
+    let tier = req_u64(ro, "remediation", "tier")?;
+    match tier {
+        1 => {
+            expect_exact_keys(
+                ro,
+                "remediation[tier=1]",
+                &["tier", "package", "installed", "fixed_range", "direct"],
+                &["fixed_version"],
+            )?;
+            RemediationAdvice::tier1_upgrade(
+                req_str(ro, "remediation[tier=1]", "package")?,
+                req_str(ro, "remediation[tier=1]", "installed")?,
+                req_str(ro, "remediation[tier=1]", "fixed_range")?,
+                opt_str(ro, "remediation[tier=1]", "fixed_version")?.map(str::to_owned),
+                req_bool(ro, "remediation[tier=1]", "direct")?,
+            )
+        }
+        2 => {
+            expect_exact_keys(
+                ro,
+                "remediation[tier=2]",
+                &["tier", "patch_ref", "diff_digest"],
+                &[],
+            )?;
+            Ok(RemediationAdvice::Tier2VerifiedPatch {
+                patch_ref: ArtifactId::parse(req_str(ro, "remediation[tier=2]", "patch_ref")?)?,
+                diff_digest: Sha256Digest::parse(req_str(
+                    ro,
+                    "remediation[tier=2]",
+                    "diff_digest",
+                )?)?,
+            })
+        }
+        3 => {
+            expect_exact_keys(ro, "remediation[tier=3]", &["tier", "guidance_ref"], &[])?;
+            Ok(RemediationAdvice::Tier3UnverifiedGuidance {
+                guidance_ref: ArtifactId::parse(req_str(
+                    ro,
+                    "remediation[tier=3]",
+                    "guidance_ref",
+                )?)?,
+            })
+        }
+        other => Err(PolicyError::InvalidSchema(format!(
+            "invalid remediation tier: {other}"
+        ))),
+    }
+}

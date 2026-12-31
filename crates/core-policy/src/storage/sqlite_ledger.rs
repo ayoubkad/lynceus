@@ -218,6 +218,16 @@ impl SqliteLedgerStore {
                 frozen_seq INTEGER NOT NULL
             );
 
+            -- Durable v0.1 container resource registry surviving crashes/restarts (X-09).
+            CREATE TABLE IF NOT EXISTS sandbox_containers (
+                container_id TEXT PRIMARY KEY,
+                attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+                purpose TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                removed_at_ms INTEGER,
+                state TEXT NOT NULL CHECK(state IN ('active', 'removed'))
+            );
+
             CREATE TRIGGER IF NOT EXISTS transitions_no_update
             BEFORE UPDATE ON transitions
             BEGIN
@@ -402,6 +412,110 @@ impl SqliteLedgerStore {
         attempt_id: &AttemptId,
     ) -> Result<Option<SealIntentRecord>, PolicyError> {
         load_seal_intent_conn(&self.conn, attempt_id)
+    }
+
+    /// Persists an active sandbox container ID linked to `attempt_id` so orphan
+    /// reconciliation works across process restarts (X-09).
+    pub fn register_sandbox_container(
+        &mut self,
+        attempt_id: &AttemptId,
+        container_id: &str,
+        purpose: &str,
+        created_at_ms: u64,
+    ) -> Result<(), PolicyError> {
+        let cid = NonEmptyString::parse(container_id)?;
+        let purp = NonEmptyString::parse(purpose)?;
+        let created_i64 = i64::try_from(created_at_ms)
+            .map_err(|_| PolicyError::IntegerOutOfSafeRange(i64::MAX))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| PolicyError::AdapterFailure(e.to_string()))?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT attempt_id, state FROM sandbox_containers WHERE container_id = ?1",
+                params![cid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| PolicyError::AdapterFailure(e.to_string()))?;
+        if let Some((owner, state)) = existing {
+            if owner == attempt_id.as_str() && state == "active" {
+                return Ok(());
+            }
+            return Err(PolicyError::AdapterFailure(format!(
+                "sandbox container '{}' already registered (owner='{owner}', state='{state}')",
+                cid.as_str()
+            )));
+        }
+        tx.execute(
+            "INSERT INTO sandbox_containers
+                (container_id, attempt_id, purpose, created_at_ms, removed_at_ms, state)
+             VALUES (?1, ?2, ?3, ?4, NULL, 'active')",
+            params![
+                cid.as_str(),
+                attempt_id.as_str(),
+                purp.as_str(),
+                created_i64
+            ],
+        )
+        .map_err(|e| PolicyError::AdapterFailure(format!("insert sandbox_container: {e}")))?;
+        tx.commit()
+            .map_err(|e| PolicyError::AdapterFailure(e.to_string()))
+    }
+
+    /// Marks a persisted sandbox container as confirmed removed (X-09).
+    pub fn mark_sandbox_container_removed(
+        &mut self,
+        container_id: &str,
+        removed_at_ms: u64,
+    ) -> Result<bool, PolicyError> {
+        let removed_i64 = i64::try_from(removed_at_ms)
+            .map_err(|_| PolicyError::IntegerOutOfSafeRange(i64::MAX))?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE sandbox_containers
+                 SET state = 'removed', removed_at_ms = ?1
+                 WHERE container_id = ?2 AND state = 'active'",
+                params![removed_i64, container_id],
+            )
+            .map_err(|e| PolicyError::AdapterFailure(format!("update sandbox_container: {e}")))?;
+        Ok(changed > 0)
+    }
+
+    /// Lists all sandbox containers still marked `'active'` in the durable ledger (X-09).
+    pub fn list_active_sandbox_containers(
+        &self,
+    ) -> Result<Vec<(AttemptId, String, String, u64)>, PolicyError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT attempt_id, container_id, purpose, created_at_ms
+                 FROM sandbox_containers
+                 WHERE state = 'active'
+                 ORDER BY created_at_ms ASC, container_id ASC",
+            )
+            .map_err(|e| PolicyError::AdapterFailure(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| PolicyError::AdapterFailure(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (aid, cid, purpose, created) =
+                row.map_err(|e| PolicyError::AdapterFailure(e.to_string()))?;
+            let created_u64 = u64::try_from(created)
+                .map_err(|_| PolicyError::AdapterFailure("negative created_at_ms".into()))?;
+            out.push((AttemptId::parse(aid)?, cid, purpose, created_u64));
+        }
+        Ok(out)
     }
 
     /// Verifies basic SQLite integrity (`quick_check`) and `attempts` vs `transitions` seq parity.

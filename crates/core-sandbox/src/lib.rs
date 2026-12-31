@@ -23,7 +23,7 @@ pub use diff_apply::{
 };
 pub use engine::{
     BollardContainerEngine, CanaryProbeReport, ContainerEngine, ContainerInfo,
-    RawContainerExecution,
+    RawContainerExecution, parse_local_docker_host,
 };
 pub use error::SandboxError;
 pub use isolation::{VerifiedCanary, run_isolation_canary};

@@ -389,6 +389,15 @@ impl<E: ContainerEngine> SandboxRunner<E> {
         self.registry.reconcile_abandoned_containers(&self.engine)
     }
 
+    /// Reconciles abandoned containers combining daemon labels and durable registry rows (X-09).
+    pub fn reconcile_abandoned_with_persisted(
+        &mut self,
+        persisted_active: &[(AttemptId, String)],
+    ) -> Result<crate::registry::ReconciliationReport, SandboxError> {
+        self.registry
+            .reconcile_abandoned_with_persisted(&self.engine, persisted_active)
+    }
+
     /// Runs the hardened startup isolation canary; failure permanently disables the session (X-09).
     pub fn verify_session_isolation(
         &mut self,
