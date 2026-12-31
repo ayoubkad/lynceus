@@ -184,18 +184,22 @@ fn strip_dangerous_html_blocks(input: &str, modified: &mut bool) -> String {
     for &tag in TAGS {
         let open_needle = format!("<{tag}");
         let close_needle = format!("</{tag}>");
+        let mut search_from = 0usize;
         loop {
             let lower = current.to_ascii_lowercase();
-            let Some(start) = lower.find(&open_needle) else {
+            let Some(rel_start) = lower.get(search_from..).and_then(|s| s.find(&open_needle))
+            else {
                 break;
             };
+            let start = search_from + rel_start;
             let after_name = start + open_needle.len();
             let valid_tag_boundary = lower
                 .as_bytes()
                 .get(after_name)
                 .is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'));
             if !valid_tag_boundary {
-                break;
+                search_from = after_name;
+                continue;
             }
             *modified = true;
             let end = if let Some(rel_close) =
@@ -208,21 +212,25 @@ fn strip_dangerous_html_blocks(input: &str, modified: &mut bool) -> String {
                 current.len()
             };
             current.replace_range(start..end, "");
+            search_from = start;
         }
     }
     // Strip standalone <img ...> tags outright.
+    let mut search_from = 0usize;
     loop {
         let lower = current.to_ascii_lowercase();
-        let Some(start) = lower.find("<img") else {
+        let Some(rel_start) = lower.get(search_from..).and_then(|s| s.find("<img")) else {
             break;
         };
+        let start = search_from + rel_start;
         let after_name = start + 4;
         if !lower
             .as_bytes()
             .get(after_name)
             .is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'))
         {
-            break;
+            search_from = after_name;
+            continue;
         }
         *modified = true;
         let end = lower
@@ -230,6 +238,7 @@ fn strip_dangerous_html_blocks(input: &str, modified: &mut bool) -> String {
             .and_then(|s| s.find('>'))
             .map_or(current.len(), |r| after_name + r + 1);
         current.replace_range(start..end, "");
+        search_from = start;
     }
     current
 }
@@ -317,7 +326,7 @@ fn is_allowed_http_url(raw_url: &str, allowed_hosts: &[&str]) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return false;
     }
     let host = authority.split(':').next().unwrap_or("");

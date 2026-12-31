@@ -37,3 +37,11 @@
 - Never claim a requirement, invariant, or §12 acceptance case passes without running the actual verification commands and reporting their output (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, plus JS lint/typecheck once Node dependencies are installed).
 - If a tool or network dependency is unavailable, report the gap explicitly rather than assuming pass.
 - An unavailable component or failed check never produces a favorable verdict by default (§1.1).
+
+## Strict Testing & Anti-Reward-Hacking Rules
+1. **Spec-Driven, Never Implementation-Mirroring:** Derive assertions from `docs/Architecture.md` (v3.1), never by copying or re-running production logic. Use independent golden vectors for crypto, JCS canonicalization, and parsers.
+2. **No Weak Assertions:** Never assert only `is_ok()`, `is_err()`, or truthiness. Assert exact error variants, key output fields, AND verify zero state mutation after every rejected operation.
+3. **Immutable Test Gate (No Silent Weakening):** When a test fails, NEVER relax, skip, or delete assertions to make CI green. Fix production code; if a test genuinely contradicts `docs/Architecture.md`, stop and ask for explicit approval first.
+4. **Mandatory Edge & Adversarial Matrix:** Security-critical, parser, and state-machine code MUST test boundary values (empty, 0, max, max+1), malformed/hostile inputs, unauthorized paths, and order-independence/idempotency.
+5. **Real Contracts Over Heavy Mocks:** Run shared contract suites against both in-memory fakes and real adapters (SQLite, CAS, filesystem, compiled `core-napi` binary).
+6. **Property & Mutation Gate:** Validate pure policy, parser, redactor, and state-machine strength with property-based tests (`proptest` in Rust, `fast-check` in TypeScript) and mutation testing (`cargo-mutants` in Rust; Stryker once TS packages land in M5).

@@ -461,7 +461,13 @@ fn m_f_concurrent_and_duplicate_events_are_safe() {
     divergent.payload_digest = digest('b');
     let err =
         apply_transition(&out1.context, &divergent, &TransitionGuards::default()).unwrap_err();
-    assert!(matches!(err, PolicyError::DivergentEventReuse { .. }));
+    assert_eq!(
+        err,
+        PolicyError::DivergentEventReuse {
+            attempt_id: att.clone(),
+            event_id: EventId::parse("evt-1").unwrap(),
+        }
+    );
 
     // Stale concurrent event is rejected.
     let stale = TransitionEnvelope {
@@ -473,7 +479,15 @@ fn m_f_concurrent_and_duplicate_events_are_safe() {
         event: AttemptEvent::PriorityStop,
     };
     let err = apply_transition(&out1.context, &stale, &TransitionGuards::default()).unwrap_err();
-    assert!(matches!(err, PolicyError::ConcurrencyConflict { .. }));
+    assert_eq!(
+        err,
+        PolicyError::ConcurrencyConflict {
+            expected_state: PipelineState::Queued,
+            actual_state: PipelineState::Analyzing,
+            expected_seq: 0,
+            actual_seq: 1,
+        }
+    );
 }
 
 #[test]
@@ -805,10 +819,12 @@ fn f_c_and_x_02_quarantined_denied_and_provenance_union_preserved() {
         requested_read_limit: 128,
         now_ms: 100,
     };
-    assert!(matches!(
+    assert_eq!(
         gate.authorize_capability(&grant, &req),
-        Err(PolicyError::CapabilityDenied(_))
-    ));
+        Err(PolicyError::CapabilityDenied(
+            "quarantined role has zero tool access"
+        ))
+    );
 
     let p1 = Provenance::new(
         [TrustLevel::UntrustedIntel],
@@ -857,21 +873,26 @@ fn f_c_and_f_d_single_use_auth_blocks_replay_and_remote_in_local_only() {
         now_ms: 100,
     };
     // Blocked in --local-only mode (F-D).
-    assert!(matches!(
+    assert_eq!(
         gate.consume_outbound_auth(&mut remote_auth, &req, true),
-        Err(PolicyError::AuthorizationDenied(_))
-    ));
+        Err(PolicyError::AuthorizationDenied(
+            "remote destination blocked by --local-only"
+        ))
+    );
     assert!(!remote_auth.is_consumed());
     // Allowed once without --local-only, then replay rejected (F-C).
-    assert!(
-        gate.consume_outbound_auth(&mut remote_auth, &req, false)
-            .is_ok()
+    assert_eq!(
+        gate.consume_outbound_auth(&mut remote_auth, &req, false),
+        Ok(())
     );
     assert!(remote_auth.is_consumed());
-    assert!(matches!(
+    assert_eq!(
         gate.consume_outbound_auth(&mut remote_auth, &req, false),
-        Err(PolicyError::AuthorizationDenied(_))
-    ));
+        Err(PolicyError::AuthorizationDenied(
+            "authorization already consumed"
+        ))
+    );
+    assert!(remote_auth.is_consumed());
 }
 
 #[test]
@@ -882,33 +903,61 @@ fn x_04_budget_retains_unknown_usage_and_isolates_closing_envelope() {
     // Unknown usage keeps full conservative reservation of 60.
     budgets.settle_tokens(&mut r1, None).unwrap();
     assert_eq!(budgets.accounted_tokens(), 60);
-    // Next reservation of 50 fails (60 + 50 > 100).
-    assert!(matches!(
+    // Next reservation of 50 fails (60 + 50 > 100) with zero mutation.
+    assert_eq!(
         budgets.reserve_tokens(50, 30),
-        Err(PolicyError::BudgetExhausted(_))
-    ));
+        Err(PolicyError::BudgetExhausted(
+            "max_tokens reservation exceeded"
+        ))
+    );
+    assert_eq!(budgets.accounted_tokens(), 60);
     // Closing envelope remains available for arbitration/sealing.
-    assert!(budgets.consume_closing_step().is_ok());
+    assert_eq!(budgets.consume_closing_step(), Ok(()));
     assert_eq!(budgets.used_closing_steps(), 1);
+    assert_eq!(budgets.used_steps(), 1);
 }
 
 #[test]
 fn w_c_remediation_rejects_free_prose_and_safe_int_bounds() {
-    assert!(
-        RemediationAdvice::tier1_upgrade("pkg", "1.0.0\nrm -rf /", ">=1.1.0", None, true).is_err()
+    assert_eq!(
+        RemediationAdvice::tier1_upgrade("pkg", "1.0.0\nrm -rf /", ">=1.1.0", None, true),
+        Err(PolicyError::InvalidRemediationField {
+            field: "installed",
+            value: "1.0.0\nrm -rf /".to_owned(),
+        })
     );
-    assert!(
+    assert_eq!(
         RemediationAdvice::tier1_upgrade(
             "lodash",
             "4.17.20",
             ">=4.17.21",
             Some("4.17.21".into()),
             true
-        )
-        .is_ok()
+        ),
+        Ok(RemediationAdvice::Tier1Upgrade {
+            package: "lodash".to_owned(),
+            installed: "4.17.20".to_owned(),
+            fixed_range: ">=4.17.21".to_owned(),
+            fixed_version: Some("4.17.21".to_owned()),
+            direct: true,
+        })
     );
-    assert!(SafeJsonInt::parse(9_007_199_254_740_991).is_ok());
-    assert!(SafeJsonInt::parse(9_007_199_254_740_992).is_err());
+    assert_eq!(
+        SafeJsonInt::parse(9_007_199_254_740_991).map(SafeJsonInt::get),
+        Ok(9_007_199_254_740_991)
+    );
+    assert_eq!(
+        SafeJsonInt::parse(-9_007_199_254_740_991).map(SafeJsonInt::get),
+        Ok(-9_007_199_254_740_991)
+    );
+    assert_eq!(
+        SafeJsonInt::parse(9_007_199_254_740_992),
+        Err(PolicyError::IntegerOutOfSafeRange(9_007_199_254_740_992))
+    );
+    assert_eq!(
+        SafeJsonInt::parse(-9_007_199_254_740_992),
+        Err(PolicyError::IntegerOutOfSafeRange(-9_007_199_254_740_992))
+    );
 }
 
 #[test]
@@ -1133,18 +1182,19 @@ fn x_13_in_memory_port_contracts_enforce_single_seal_and_immutable_cas() {
         prov.clone(),
     )
     .unwrap();
-    // Idempotent identical write succeeds; conflicting write fails.
-    assert!(
-        cas.put_immutable(
+    // Idempotent identical write succeeds; conflicting write fails with zero mutation.
+    let dup_rec = cas
+        .put_immutable(
             aid("a1"),
             ArtifactKind::BundleManifest,
             b"{}",
             &d,
-            prov.clone()
+            prov.clone(),
         )
-        .is_ok()
-    );
-    assert!(matches!(
+        .unwrap();
+    assert_eq!(dup_rec.digest, d);
+    assert_eq!(dup_rec.length, 2);
+    assert_eq!(
         cas.put_immutable(
             aid("a1"),
             ArtifactKind::BundleManifest,
@@ -1152,8 +1202,11 @@ fn x_13_in_memory_port_contracts_enforce_single_seal_and_immutable_cas() {
             &d,
             prov
         ),
-        Err(PolicyError::ArtifactIntegrityConflict(_))
-    ));
+        Err(PolicyError::ArtifactIntegrityConflict(
+            "conflicting bytes for digest"
+        ))
+    );
+    assert_eq!(cas.get_verified(&d).unwrap(), b"{}");
 
     let signer = FakeSigner {
         key_id: ne("op-key-1"),
@@ -1169,8 +1222,11 @@ fn x_13_in_memory_port_contracts_enforce_single_seal_and_immutable_cas() {
             bundle_digest: d.clone(),
         })
         .unwrap();
-    assert!(signer.verify_envelope(&ne("op-key-1"), &d, &seal).is_ok());
-    assert!(signer.verify_envelope(&ne("wrong-key"), &d, &seal).is_err());
+    assert_eq!(signer.verify_envelope(&ne("op-key-1"), &d, &seal), Ok(()));
+    assert_eq!(
+        signer.verify_envelope(&ne("wrong-key"), &d, &seal),
+        Err(PolicyError::InvalidSignature("key or digest mismatch"))
+    );
 
     let att = AttemptId::parse("att-port").unwrap();
     let mut ctx = AttemptContext::new_queued(att.clone(), 2);
@@ -1202,11 +1258,13 @@ fn x_13_in_memory_port_contracts_enforce_single_seal_and_immutable_cas() {
         .seal_final_verdict(rec.clone(), &final_env, &guards)
         .unwrap();
     assert_eq!(finalized.state, PipelineState::Finalized);
-    assert!(ledger.load_verdict(&att).unwrap().is_some());
-    assert!(matches!(
-        ledger.seal_final_verdict(rec, &final_env, &guards),
-        Err(PolicyError::VerdictAlreadySealed(_))
-    ));
+    assert_eq!(ledger.load_verdict(&att).unwrap(), Some(rec.clone()));
+    assert_eq!(
+        ledger.seal_final_verdict(rec.clone(), &final_env, &guards),
+        Err(PolicyError::VerdictAlreadySealed(att.clone()))
+    );
+    assert_eq!(ledger.load_verdict(&att).unwrap(), Some(rec));
+    assert_eq!(ledger.load_attempt(&att).unwrap().unwrap().seq, 4);
 }
 
 #[test]
@@ -1258,6 +1316,10 @@ fn v_b_v_c_v_h_and_e_d_decision_origin_and_inconclusive_rules() {
     vh.facts.push(excluded);
     let out_vh = PureDecisionEngine.evaluate(&vh).unwrap();
     assert_eq!(out_vh.verdict, FinalVerdict::NeedsHumanReview);
+    assert_eq!(out_vh.decision_rule_id, DecisionRuleId::RDefault);
+    assert_eq!(out_vh.proof_origin, ProofOrigin::None);
+    assert!(out_vh.review_required);
+    assert!(!out_vh.advisory);
 
     // E-D: control run with Inconclusive oracle cannot verify mitigation.
     let mut ed = base_input();
@@ -1395,4 +1457,16 @@ fn v_e_non_reproducible_observation_excluded_yields_needs_human_review() {
     assert_eq!(out.decision_rule_id, DecisionRuleId::RDefault);
     assert_eq!(out.proof_origin, ProofOrigin::None);
     assert!(out.review_required);
+
+    // Anchored mitigation with non-reproducible control run cannot be verified either (V-E).
+    let mut anchored_nr = input;
+    if let Some(m) = anchored_nr.mitigation.as_mut() {
+        m.invoked_and_anchored = true;
+    }
+    let out_anchored = PureDecisionEngine.evaluate(&anchored_nr).unwrap();
+    assert_eq!(out_anchored.verdict, FinalVerdict::NeedsHumanReview);
+    assert_eq!(out_anchored.decision_rule_id, DecisionRuleId::RMitigation);
+    assert_eq!(out_anchored.mitigation_status, MitigationStatus::Incomplete);
+    assert_eq!(out_anchored.proof_origin, ProofOrigin::None);
+    assert!(out_anchored.review_required);
 }

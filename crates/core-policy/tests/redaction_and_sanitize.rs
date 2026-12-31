@@ -138,6 +138,44 @@ fn x_15_log_sanitizer_neutralizes_control_ansi_bidi_and_truncates() {
 
     let trunc = sanitize_log("héllo world", 5);
     assert!(trunc.truncated);
-    assert!(trunc.text.len() <= 5);
-    assert!(std::str::from_utf8(trunc.text.as_bytes()).is_ok());
+    assert_eq!(trunc.text, "héll");
+    assert_eq!(trunc.text.len(), 5);
+}
+
+#[test]
+fn x_15_markdown_sanitizer_strips_script_after_benign_prefix_tag() {
+    let md = "<scripting>ok</scripting><script>alert(1)</script><imgsrc>ok</imgsrc><img src=x onerror=alert(2)>";
+    let sanitized = sanitize_markdown(md, &[], 1024);
+    assert!(sanitized.modified);
+    assert!(
+        !sanitized.text.contains("alert(1)"),
+        "script block after <scripting> leaked: {}",
+        sanitized.text
+    );
+    assert!(
+        !sanitized.text.contains("onerror=alert(2)"),
+        "img tag after <imgsrc> leaked: {}",
+        sanitized.text
+    );
+}
+
+#[test]
+fn x_15_markdown_sanitizer_rejects_backslash_and_userinfo_in_url_authority() {
+    let md = concat!(
+        "[b1](https://evil.com\\@docs.example.org/p)",
+        " [b2](https://docs.example.org\\@evil.com/p)",
+        " [b3](https://docs.example.org\\evil.com/p)",
+        " [b4](https://docs.example.org:\\evil.com/p)",
+        " [u1](https://user@docs.example.org/p)",
+        " [ok](https://docs.example.org/safe)"
+    );
+    let sanitized = sanitize_markdown(md, &["docs.example.org"], 1024);
+    assert!(sanitized.modified);
+    assert!(!sanitized.text.contains("evil.com"));
+    assert!(!sanitized.text.contains("user@docs.example.org"));
+    assert!(!sanitized.text.contains('\\'));
+    assert_eq!(
+        sanitized.text,
+        "b1 b2 b3 b4 u1 [ok](https://docs.example.org/safe)"
+    );
 }

@@ -629,7 +629,7 @@ fn e_g_triggers_block_rewrite_and_signer_failure_blocks_publication() {
         ctx_fail.frozen_seq.unwrap(),
     );
     let fail_signer = FailingSigner { key_id: ne("op-1") };
-    assert!(
+    assert_eq!(
         publish_bundle_atomic(
             &mut ledger,
             &mut cas,
@@ -638,8 +638,8 @@ fn e_g_triggers_block_rewrite_and_signer_failure_blocks_publication() {
             ne("2026-12-30T16:45:00Z"),
             EventId::parse("e-final").unwrap(),
             EventId::parse("e-block").unwrap(),
-        )
-        .is_err()
+        ),
+        Err(PolicyError::AdapterFailure("signer offline".into()))
     );
     assert_eq!(
         ledger.load_attempt(&att_fail).unwrap().unwrap().state,
@@ -664,47 +664,48 @@ fn e_g_triggers_block_rewrite_and_signer_failure_blocks_publication() {
     .unwrap();
 
     let raw = Connection::open(&db_path).unwrap();
-    assert!(
-        raw.execute(
-            "UPDATE transitions SET effect_json = '{}' WHERE attempt_id = 'att-eg-ok'",
-            []
-        )
-        .is_err()
+    let final_seq = ledger.load_attempt(&att).unwrap().unwrap().seq;
+    let trans_before = ledger.load_transitions_prefix(&att, final_seq).unwrap();
+    let verdict_before = ledger.load_verdict(&att).unwrap().unwrap();
+    let assert_trigger_abort = |res: rusqlite::Result<usize>| match res {
+        Err(rusqlite::Error::SqliteFailure(err, Some(msg))) => {
+            assert_eq!(err.code, rusqlite::ErrorCode::ConstraintViolation);
+            assert!(
+                msg.contains("append-only") || msg.contains("immutable") || msg.contains("forbid"),
+                "unexpected trigger message: {msg}"
+            );
+        }
+        other => panic!("expected append-only constraint violation, got {other:?}"),
+    };
+    assert_trigger_abort(raw.execute(
+        "UPDATE transitions SET effect_json = '{}' WHERE attempt_id = 'att-eg-ok'",
+        [],
+    ));
+    assert_trigger_abort(raw.execute("DELETE FROM transitions WHERE attempt_id = 'att-eg-ok'", []));
+    assert_trigger_abort(raw.execute(
+        "INSERT OR REPLACE INTO transitions (attempt_id, seq, event_id, payload_digest, from_state, to_state, effect_json)
+         VALUES ('att-eg-ok', 1, 'e-start', '1111111111111111111111111111111111111111111111111111111111111111', 'Queued', 'Analyzing', '{}')",
+        [],
+    ));
+    assert_trigger_abort(raw.execute(
+        "UPDATE sealed_verdicts SET manifest_digest = 'dead' WHERE attempt_id = 'att-eg-ok'",
+        [],
+    ));
+    assert_trigger_abort(raw.execute(
+        "DELETE FROM sealed_verdicts WHERE attempt_id = 'att-eg-ok'",
+        [],
+    ));
+    assert_trigger_abort(raw.execute(
+        "INSERT OR REPLACE INTO sealed_verdicts (attempt_id, manifest_digest, bundle_digest, seal_json, frozen_seq)
+         VALUES ('att-eg-ok', 'a', 'b', '{}', 1)",
+        [],
+    ));
+    // Verify zero state mutation after all 6 rejected SQL rewrites.
+    assert_eq!(
+        ledger.load_transitions_prefix(&att, final_seq).unwrap(),
+        trans_before
     );
-    assert!(
-        raw.execute("DELETE FROM transitions WHERE attempt_id = 'att-eg-ok'", [])
-            .is_err()
-    );
-    assert!(
-        raw.execute(
-            "INSERT OR REPLACE INTO transitions (attempt_id, seq, event_id, payload_digest, from_state, to_state, effect_json)
-             VALUES ('att-eg-ok', 1, 'e-start', '1111111111111111111111111111111111111111111111111111111111111111', 'Queued', 'Analyzing', '{}')",
-            []
-        )
-        .is_err()
-    );
-    assert!(
-        raw.execute(
-            "UPDATE sealed_verdicts SET manifest_digest = 'dead' WHERE attempt_id = 'att-eg-ok'",
-            []
-        )
-        .is_err()
-    );
-    assert!(
-        raw.execute(
-            "DELETE FROM sealed_verdicts WHERE attempt_id = 'att-eg-ok'",
-            []
-        )
-        .is_err()
-    );
-    assert!(
-        raw.execute(
-            "INSERT OR REPLACE INTO sealed_verdicts (attempt_id, manifest_digest, bundle_digest, seal_json, frozen_seq)
-             VALUES ('att-eg-ok', 'a', 'b', '{}', 1)",
-            []
-        )
-        .is_err()
-    );
+    assert_eq!(ledger.load_verdict(&att).unwrap(), Some(verdict_before));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -724,7 +725,7 @@ fn x_07_crash_before_and_after_commit_and_idempotent_retry() {
     let (bundle, policy) =
         build_bundle_and_artifacts(&mut cas, &mut ledger, &att, ctx.frozen_seq.unwrap());
     let fail_signer = FailingSigner { key_id: ne("op-1") };
-    assert!(
+    assert_eq!(
         publish_bundle_atomic(
             &mut ledger,
             &mut cas,
@@ -733,8 +734,8 @@ fn x_07_crash_before_and_after_commit_and_idempotent_retry() {
             ne("2026-12-30T16:50:00Z"),
             EventId::parse("e-fin-1").unwrap(),
             EventId::parse("e-blk-1").unwrap(),
-        )
-        .is_err()
+        ),
+        Err(PolicyError::AdapterFailure("signer offline".into()))
     );
     assert!(ledger.load_verdict(&att).unwrap().is_none());
 
@@ -841,18 +842,42 @@ fn x_08_jcs_determinism_utf16_order_array_order_and_strict_rejections() {
     let canonical = String::from_utf8(to_jcs_bytes(&parsed)).unwrap();
     assert_eq!(canonical, "{\"😀\":2,\"\u{e000}\":1}");
 
-    // Strict parser rejections (§9.2).
-    assert!(parse_strict_json(br#"{"a":1,"a":2}"#, 1024).is_err()); // duplicate key
-    assert!(parse_strict_json(br#"{"x":1.5}"#, 1024).is_err()); // float
-    assert!(parse_strict_json(br#"{"x":1e2}"#, 1024).is_err()); // exponent float
-    assert!(parse_strict_json(br#"{"x":-0}"#, 1024).is_err()); // negative zero
-    assert!(parse_strict_json(br#"{"x":9007199254740992}"#, 1024).is_err()); // > MAX_SAFE_JSON_INT
-    assert!(parse_strict_json(br#"{"x":-9007199254740992}"#, 1024).is_err()); // < MIN_SAFE_JSON_INT
-    assert!(parse_strict_json(br#"{"x":"\uD800"}"#, 1024).is_err()); // lone surrogate
-    assert!(parse_strict_json(&[0xff, 0xfe], 1024).is_err()); // invalid UTF-8
+    // Strict parser rejections (§9.2) with exact error variants.
+    assert!(matches!(
+        parse_strict_json(br#"{"a":1,"a":2}"#, 1024),
+        Err(PolicyError::InvalidCanonicalJson(ref m)) if m.contains("duplicate")
+    ));
+    assert!(matches!(
+        parse_strict_json(br#"{"x":1.5}"#, 1024),
+        Err(PolicyError::InvalidCanonicalJson(ref m)) if m.contains("floating-point")
+    ));
+    assert!(matches!(
+        parse_strict_json(br#"{"x":1e2}"#, 1024),
+        Err(PolicyError::InvalidCanonicalJson(ref m)) if m.contains("floating-point")
+    ));
+    assert!(matches!(
+        parse_strict_json(br#"{"x":-0}"#, 1024),
+        Err(PolicyError::InvalidCanonicalJson(ref m)) if m.contains("negative zero")
+    ));
+    assert_eq!(
+        parse_strict_json(br#"{"x":9007199254740992}"#, 1024),
+        Err(PolicyError::IntegerOutOfSafeRange(9_007_199_254_740_992))
+    );
+    assert_eq!(
+        parse_strict_json(br#"{"x":-9007199254740992}"#, 1024),
+        Err(PolicyError::IntegerOutOfSafeRange(-9_007_199_254_740_992))
+    );
+    assert!(matches!(
+        parse_strict_json(br#"{"x":"\uD800"}"#, 1024),
+        Err(PolicyError::InvalidCanonicalJson(ref m)) if m.contains("surrogate")
+    ));
+    assert!(matches!(
+        parse_strict_json(&[0xff, 0xfe], 1024),
+        Err(PolicyError::InvalidCanonicalJson(ref m)) if m.contains("UTF-8")
+    ));
     assert!(matches!(
         parse_strict_json(br#"{"x":9007199254740991}"#, 1024).unwrap(),
-        JcsValue::Object(_)
+        JcsValue::Object(ref m) if m.get("x") == Some(&JcsValue::Int(core_policy::SafeJsonInt::parse(9_007_199_254_740_991).unwrap()))
     ));
 
     // Ordered arrays MUST NOT be permuted, while sets are canonicalized identically.
@@ -876,11 +901,14 @@ fn x_08_jcs_determinism_utf16_order_array_order_and_strict_rejections() {
     b1.validated_path_ids[0].reverse();
     assert_ne!(orig_bytes, encode_evidence_bundle(&b1).unwrap());
 
-    // Unknown schema field rejected.
+    // Unknown schema field rejected with InvalidSchema.
     let mut bad = String::from_utf8(orig_bytes).unwrap();
     bad.pop();
     bad.push_str(r#","unexpected_field":1}"#);
-    assert!(decode_evidence_bundle(bad.as_bytes(), 1024 * 1024).is_err());
+    assert!(matches!(
+        decode_evidence_bundle(bad.as_bytes(), 1024 * 1024),
+        Err(PolicyError::InvalidSchema(ref m)) if m.contains("unexpected_field")
+    ));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -957,22 +985,22 @@ fn run_artifact_store_contract(store: &mut dyn ArtifactStore) {
     assert_eq!(rec.length, payload.len() as u64);
     assert!(store.exists(&dg).unwrap());
     assert_eq!(store.get_verified(&dg).unwrap(), payload);
-    // Identical write is idempotent; conflicting bytes rejected.
-    assert!(
-        store
-            .put_immutable(
-                aid("c1"),
-                ArtifactKind::StaticEvidence,
-                payload,
-                &dg,
-                prov.clone()
-            )
-            .is_ok()
-    );
+    // Identical write is idempotent; conflicting bytes rejected with zero mutation.
+    let dup = store
+        .put_immutable(
+            aid("c1"),
+            ArtifactKind::StaticEvidence,
+            payload,
+            &dg,
+            prov.clone(),
+        )
+        .unwrap();
+    assert_eq!(dup, rec);
     assert!(matches!(
         store.put_immutable(aid("c1"), ArtifactKind::StaticEvidence, b"wrong", &dg, prov),
         Err(PolicyError::ArtifactIntegrityConflict(_))
     ));
+    assert_eq!(store.get_verified(&dg).unwrap(), payload);
 }
 
 fn run_ledger_store_contract(ledger: &mut dyn LedgerStore, signer: &dyn SealProvider) {
@@ -1191,7 +1219,7 @@ fn x_13_shared_port_contracts_and_failing_storage_produces_zero_partial_pub() {
         ctx_f.frozen_seq.unwrap(),
     );
     let mut bad_cas = FailingCas;
-    assert!(
+    assert_eq!(
         publish_bundle_atomic(
             &mut sql_ledger,
             &mut bad_cas,
@@ -1200,8 +1228,8 @@ fn x_13_shared_port_contracts_and_failing_storage_produces_zero_partial_pub() {
             ne("2026-12-30T16:55:00Z"),
             EventId::parse("e-f").unwrap(),
             EventId::parse("e-b").unwrap(),
-        )
-        .is_err()
+        ),
+        Err(PolicyError::AdapterFailure("disk full".into()))
     );
     assert_eq!(
         sql_ledger.load_attempt(&att_f).unwrap().unwrap().state,
@@ -1255,4 +1283,45 @@ fn bundle_obligation_struct_is_unused_warning_free() {
         affected_by_failure: false,
     };
     assert!(!ob.open);
+}
+
+#[test]
+fn independent_golden_vectors_rfc8785_rfc8032_and_nist_sha256() {
+    // NIST FIPS 180-4 SHA-256 golden vectors.
+    assert_eq!(
+        sha256_digest(b"").as_str(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_digest(b"abc").as_str(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // RFC 8785 §3.2.3 key sorting golden vector (UTF-16 code units).
+    let raw = r#"{"\u20ac":"Euro Sign","\r":"Carriage Return","\ufb33":"Hebrew Letter Dalet With Dagesh","1":"One","\ud83d\ude00":"Emoji: Grinning Face","\u0080":"Control","\u00f6":"Latin Small Letter O With Diaeresis"}"#;
+    let parsed = parse_strict_json(raw.as_bytes(), 1024).unwrap();
+    let expected = "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\u{0080}\":\"Control\",\"\u{00f6}\":\"Latin Small Letter O With Diaeresis\",\"\u{20ac}\":\"Euro Sign\",\"\u{1f600}\":\"Emoji: Grinning Face\",\"\u{fb33}\":\"Hebrew Letter Dalet With Dagesh\"}";
+    assert_eq!(String::from_utf8(to_jcs_bytes(&parsed)).unwrap(), expected);
+
+    // RFC 8785 §3.2.2.2 string escaping golden vector.
+    let esc_in = "\"\\u0000\\u0008\\u0009\\u000a\\u000c\\u000d\\u001f\\\"\\\\\"";
+    let esc_val = parse_strict_json(esc_in.as_bytes(), 256).unwrap();
+    assert_eq!(
+        String::from_utf8(to_jcs_bytes(&esc_val)).unwrap(),
+        "\"\\u0000\\b\\t\\n\\f\\r\\u001f\\\"\\\\\""
+    );
+
+    // RFC 8032 §7.1 Test Vector 1 public key derivation from 32-byte seed.
+    let seed: [u8; 32] = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
+        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
+        0x7f, 0x60,
+    ];
+    let expected_pk: [u8; 32] = [
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
+        0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07,
+        0x51, 0x1a,
+    ];
+    let provider = Ed25519SealProvider::from_seed_bytes(ne("rfc8032-tv1"), &seed);
+    assert_eq!(provider.public_key_bytes(), expected_pk);
 }

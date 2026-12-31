@@ -9,9 +9,9 @@ use std::process::Command;
 use core_intel::{
     AdvisoryTargetInput, AiNativeDiscovery, AstGroundingValidator, AstSanitizer, CallGraph,
     CitationClaim, CoverageBuildInput, DataflowSoundness, ExternalMcpPinStore, FixDiffInput,
-    GroundingResult, IncrementalIndex, Language, MCP_PROTOCOL_VERSION_2025_11_25, McpSchemaPinner,
-    McpToolDeclaration, PinCheckStatus, RepoSession, SnapshotGapKind, TamperingSignalKind,
-    build_coverage_report, evaluate_dataflow_soundness, resolve_cve_targets,
+    GroundingResult, IncrementalIndex, IntelError, Language, MCP_PROTOCOL_VERSION_2025_11_25,
+    McpSchemaPinner, McpToolDeclaration, PinCheckStatus, RepoSession, SnapshotGapKind,
+    TamperingSignalKind, build_coverage_report, evaluate_dataflow_soundness, resolve_cve_targets,
 };
 use core_policy::{
     ArtifactId, AttemptId, CoverageStatus, DecisionEngine, DecisionInput, DecisionRuleId, Fact,
@@ -191,16 +191,24 @@ fn x_01_live_edits_ignored_and_archive_divergence_rejected() {
     let err = session
         .verify_archive_reconciliation(&archive_dir)
         .unwrap_err();
-    let msg = err.to_string();
     assert!(
-        msg.contains("export-ignore") || msg.contains("export-subst"),
-        "unexpected error: {msg}"
+        matches!(err, IntelError::SnapshotRejected(ref msg) if msg.contains("export-ignore") || msg.contains("export-subst")),
+        "unexpected error: {err:?}"
     );
 
-    // Cross-session / closed handle rejection.
+    // Cross-session / closed handle rejection & snapshot directory cleanup.
+    let snap_dir = session.snapshot_dir_for_rust_runtime().to_path_buf();
+    assert!(snap_dir.exists());
     let handle = session.resolve_logical_path("app.py").unwrap();
     session.close();
-    assert!(session.read_bounded_slice(&handle, 1, 2, 1024).is_err());
+    assert!(
+        !snap_dir.exists(),
+        "RepoSession::close() must clean up read-only snapshot dir"
+    );
+    assert!(matches!(
+        session.read_bounded_slice(&handle, 1, 2, 1024),
+        Err(IntelError::InvalidCapabilityHandle(_))
+    ));
 }
 
 #[test]
@@ -222,8 +230,11 @@ fn x_01_escaping_symlink_rejected_and_lfs_and_submodule_surface_gaps() {
     git(sym_repo.path(), &["commit", "-m", "add escaping symlink"]);
     #[cfg(unix)]
     {
-        let res = RepoSession::open_trusted_repo(sym_repo.path(), "HEAD", snaps.path());
-        assert!(res.is_err(), "escaping symlink must be rejected");
+        match RepoSession::open_trusted_repo(sym_repo.path(), "HEAD", snaps.path()) {
+            Err(IntelError::SnapshotRejected(_)) => {}
+            Err(other) => panic!("escaping symlink must fail with SnapshotRejected, got {other:?}"),
+            Ok(_) => panic!("escaping symlink must fail with SnapshotRejected, got Ok"),
+        }
     }
 
     // LFS pointer & gitlink submodule (160000) surface as explicit coverage gaps.
@@ -447,7 +458,11 @@ fn x_05_mcp_pinning_blocks_missing_mismatch_unreadable_and_in_repo_store() {
         decl.canonical_digest().as_str()
     );
     fs::write(&in_repo_pin, &store_json).unwrap();
-    assert!(ExternalMcpPinStore::load_outside_repo(&in_repo_pin, repo.path()).is_err());
+    let err = ExternalMcpPinStore::load_outside_repo(&in_repo_pin, repo.path()).unwrap_err();
+    assert!(
+        matches!(err, IntelError::McpSchemaInvalid(ref m) if m.contains("outside")),
+        "expected McpSchemaInvalid for in-repo pin store, got {err:?}"
+    );
 
     // External pin store succeeds and verifies integrity without granting execution capability.
     let ext_pin = ext.path().join("pins.json");
@@ -477,6 +492,11 @@ fn x_05_mcp_pinning_blocks_missing_mismatch_unreadable_and_in_repo_store() {
     ));
     assert!(!mismatch.is_tool_use_permitted());
     assert!(mismatch.review_signal.is_some());
+    // Stored pin remains unchanged after mismatch rejection.
+    assert_eq!(
+        store.get("search-mcp", "query_docs"),
+        Some(&decl.canonical_digest())
+    );
 
     // Unknown tool -> PinMissing, blocked.
     let empty_store = ExternalMcpPinStore::new();
