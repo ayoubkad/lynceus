@@ -8,6 +8,7 @@ export {
   normalizeSarifPath,
   parseAndNormalizeSarif,
   parseStrictIntakeJson,
+  readRegularFileNoFollow,
   resolveSarifLevel,
   type NormalizedSarifDocument,
   type NormalizedSarifFinding,

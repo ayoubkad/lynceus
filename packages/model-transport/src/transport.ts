@@ -33,6 +33,12 @@ import {
 
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_TIMEOUT_MS = 30_000;
+const FORBIDDEN_PROXY_ENV_KEYS_LOWER = new Set([
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "node_use_env_proxy",
+]);
 
 export interface AuthorizedModelTransportOptions {
   readonly destinations: ReadonlyMap<string, DestinationConfig>;
@@ -43,6 +49,8 @@ export interface AuthorizedModelTransportOptions {
   readonly clockMs: () => number;
   /** Optional injectable fetch strictly for testing; defaults to Node built-in `fetch`. */
   readonly fetchImpl?: typeof globalThis.fetch;
+  /** Optional environment map override for testing; defaults to `process.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 export class AuthorizedModelTransport implements ModelAdapter {
@@ -100,7 +108,21 @@ export class AuthorizedModelTransport implements ModelAdapter {
       };
     }
 
-    // 3. Enforce `--local-only` and allowlist BEFORE any socket or credential access (F-D).
+    // 3. Enforce `--local-only`, implicit-proxy block, and allowlist BEFORE any socket or credential access (F-D, A-05).
+    const activeEnv = this.opts.env ?? process.env;
+    for (const [proxyKey, val] of Object.entries(activeEnv)) {
+      if (
+        FORBIDDEN_PROXY_ENV_KEYS_LOWER.has(proxyKey.toLowerCase()) &&
+        val !== undefined &&
+        val.length > 0
+      ) {
+        return {
+          ok: false,
+          code: "ProxyBlocked",
+          reason: `Implicit proxy environment variable '${proxyKey}' is forbidden during model dispatch (A-05)`,
+        };
+      }
+    }
     const urlCheck = validateDestinationUrl(dest.endpoint_url, {
       localOnly: this.opts.localOnly,
       approvedOrigins: this.approvedOrigins,
@@ -229,7 +251,16 @@ export class AuthorizedModelTransport implements ModelAdapter {
     if (!bounded.ok) {
       return { ok: false, code: "ResponseTooLarge", reason: bounded.reason };
     }
-    const responseText = new TextDecoder("utf-8", { fatal: true }).decode(bounded.bytes);
+    let responseText: string;
+    try {
+      responseText = new TextDecoder("utf-8", { fatal: true }).decode(bounded.bytes);
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        code: "InvalidProviderResponse",
+        reason: `Provider response body is not valid UTF-8: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
     const parsed = parseProviderResponse(dest, request.model_id, responseText, this.maxResponseBytes);
     if (!parsed.ok) {
       return { ok: false, code: "InvalidProviderResponse", reason: parsed.reason };

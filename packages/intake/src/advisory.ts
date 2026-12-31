@@ -7,12 +7,118 @@
 // `TargetResolution::Ambiguous` (W-E).
 
 import { createHash } from "node:crypto";
-import fs from "node:fs";
 import { z } from "zod";
-import { parseStrictIntakeJson } from "./sarif.js";
+import { parseStrictIntakeJson, readRegularFileNoFollow } from "./sarif.js";
 
 const DEFAULT_MAX_ADVISORY_BYTES = 4 * 1024 * 1024;
 const IMMUTABLE_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function isHttpOrHttpsUrl(raw: string): boolean {
+  const check = validateStrictHttpAuthority(raw);
+  return check.ok;
+}
+
+function validateStrictPort(portRaw: string): boolean {
+  if (portRaw.length === 0 || portRaw.length > 5 || portRaw.startsWith("0")) return false;
+  if (!/^\d+$/.test(portRaw)) return false;
+  const port = Number(portRaw);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function isCanonicalIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((p) => /^(?:0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255);
+}
+
+function isNumericIpv4Like(host: string): boolean {
+  const trimmed = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (trimmed.length === 0) return false;
+  return trimmed.split(".").every((l) => /^(?:\d+|0x[0-9a-f]+)$/i.test(l));
+}
+
+function validateStrictHttpAuthority(
+  rawUrl: string,
+): { readonly ok: true; readonly url: URL; readonly isLoopback: boolean } | { readonly ok: false; readonly reason: string } {
+  if (
+    rawUrl.length === 0 ||
+    rawUrl.trim() !== rawUrl ||
+    rawUrl.includes("\\") ||
+    /[\u0000-\u0020\u007f]/.test(rawUrl)
+  ) {
+    return { ok: false, reason: `Malformed URL '${rawUrl}'` };
+  }
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)/.exec(rawUrl);
+  if (match === null) return { ok: false, reason: `Malformed URL '${rawUrl}'` };
+  const scheme = (match[1] ?? "").toLowerCase();
+  const authority = match[2] ?? "";
+  if (scheme !== "http" && scheme !== "https") {
+    return { ok: false, reason: `Disallowed URL scheme '${scheme}:' (only http/https permitted)` };
+  }
+  if (
+    authority.length === 0 ||
+    authority.includes("@") ||
+    authority.includes("%") ||
+    !/^[\x21-\x7e]+$/.test(authority)
+  ) {
+    return { ok: false, reason: "URL authority must be non-empty ASCII without userinfo '@' or '%'" };
+  }
+  let rawHost: string;
+  if (authority.startsWith("[")) {
+    const closeIdx = authority.indexOf("]");
+    if (closeIdx <= 1) return { ok: false, reason: `Malformed IPv6 host in '${rawUrl}'` };
+    rawHost = authority.slice(0, closeIdx + 1);
+    const trailing = authority.slice(closeIdx + 1);
+    if (trailing.length > 0 && (!trailing.startsWith(":") || !validateStrictPort(trailing.slice(1)))) {
+      return { ok: false, reason: `Invalid port in '${rawUrl}'` };
+    }
+    const inner = rawHost.slice(1, -1);
+    if (/^::ffff:/i.test(inner)) {
+      return { ok: false, reason: `IPv4-mapped IPv6 host '${rawHost}' rejected` };
+    }
+    if (inner !== "::1") {
+      try {
+        const probe = new URL(`http://${rawHost}/`);
+        if (probe.hostname === "[::1]" || probe.hostname === "::1") {
+          return { ok: false, reason: `Non-canonical IPv6 loopback host '${rawHost}' rejected` };
+        }
+      } catch {
+        return { ok: false, reason: `Malformed IPv6 host '${rawHost}'` };
+      }
+    }
+  } else {
+    if (authority.includes("]")) return { ok: false, reason: `Unmatched ']' in '${rawUrl}'` };
+    const colonIdx = authority.indexOf(":");
+    if (colonIdx !== -1) {
+      const portRaw = authority.slice(colonIdx + 1);
+      if (portRaw.includes(":") || !validateStrictPort(portRaw)) {
+        return { ok: false, reason: `Invalid port in '${rawUrl}'` };
+      }
+      rawHost = authority.slice(0, colonIdx);
+    } else {
+      rawHost = authority;
+    }
+    if (rawHost.length === 0 || !/^[A-Za-z0-9.-]+$/.test(rawHost)) {
+      return { ok: false, reason: `Invalid host characters in '${rawUrl}'` };
+    }
+    if (isNumericIpv4Like(rawHost) && !isCanonicalIpv4(rawHost)) {
+      return { ok: false, reason: `Non-canonical IPv4 host '${rawHost}' rejected` };
+    }
+  }
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: `Malformed URL '${rawUrl}'` };
+  }
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username !== "" || url.password !== "") {
+    return { ok: false, reason: `Disallowed URL '${rawUrl}'` };
+  }
+  const isLoopback = rawHost === "127.0.0.1" || rawHost === "[::1]" || rawHost.toLowerCase() === "localhost";
+  return { ok: true, url, isLoopback };
+}
+
+const HttpUrlSchema = z.string().refine(isHttpOrHttpsUrl, "Must be a strict http/https URL");
 
 const OsvAdvisorySchema = z.strictObject({
   schema_version: z.string().optional(),
@@ -59,7 +165,7 @@ const OsvAdvisorySchema = z.strictObject({
     .array(
       z.strictObject({
         type: z.string(),
-        url: z.string().url(),
+        url: HttpUrlSchema,
       }),
     )
     .optional(),
@@ -74,7 +180,7 @@ const GhsaAdvisorySchema = z.strictObject({
   first_patched_version: z.string().nullable().optional(),
   affected_functions: z.array(z.string()).optional(),
   affected_imports: z.array(z.string()).optional(),
-  fix_commit_url: z.string().url().optional(),
+  fix_commit_url: HttpUrlSchema.optional(),
   fix_commit_sha: z.string().optional(),
 });
 
@@ -219,22 +325,11 @@ export function loadLocalAdvisoryFile(
   | { readonly ok: true; readonly advisory: NormalizedAdvisoryInput }
   | { readonly ok: false; readonly error: string } {
   const maxBytes = options?.maxBytes ?? DEFAULT_MAX_ADVISORY_BYTES;
-  let stat: fs.Stats;
-  try {
-    stat = fs.lstatSync(filePath);
-  } catch (err: unknown) {
-    return { ok: false, error: `Cannot stat advisory file: ${err instanceof Error ? err.message : String(err)}` };
-  }
-  if (!stat.isFile() || stat.isSymbolicLink()) {
-    return { ok: false, error: "Advisory file must be a regular non-symlink file" };
-  }
-  if (stat.size > maxBytes) {
-    return { ok: false, error: `Advisory file exceeds cap (${maxBytes} bytes)` };
-  }
-  const raw = fs.readFileSync(filePath, "utf8");
+  const loaded = readRegularFileNoFollow(filePath, maxBytes, "Advisory");
+  if (!loaded.ok) return loaded;
   return source === "osv"
-    ? parseOsvAdvisory(raw, options)
-    : parseGhsaAdvisory(raw, options);
+    ? parseOsvAdvisory(loaded.text, options)
+    : parseGhsaAdvisory(loaded.text, options);
 }
 
 export type FixCommitFetchOutcome =
@@ -270,30 +365,17 @@ export async function fetchAuthorizedFixCommit(params: {
       reason: "Fix-commit reference lacks an immutable 40/64-hex commit SHA (§3.3.1, W-E)",
     };
   }
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(params.url);
-  } catch {
+  const urlCheck = validateStrictHttpAuthority(params.url);
+  if (!urlCheck.ok) {
     return {
       status: "unavailable",
       remote_fix_ref_required: true,
       remote_fix_ref_allowed: false,
-      reason: `Malformed fix-commit URL '${params.url}'`,
+      reason: urlCheck.reason,
     };
   }
-  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-    return {
-      status: "unavailable",
-      remote_fix_ref_required: true,
-      remote_fix_ref_allowed: false,
-      reason: `Disallowed URL scheme '${parsedUrl.protocol}'`,
-    };
-  }
-  const isLoopback =
-    parsedUrl.hostname === "127.0.0.1" ||
-    parsedUrl.hostname === "localhost" ||
-    parsedUrl.hostname === "[::1]" ||
-    parsedUrl.hostname === "::1";
+  const parsedUrl = urlCheck.url;
+  const isLoopback = urlCheck.isLoopback;
   if (params.localOnly && !isLoopback) {
     return {
       status: "unavailable",
@@ -308,6 +390,28 @@ export async function fetchAuthorizedFixCommit(params: {
       remote_fix_ref_required: true,
       remote_fix_ref_allowed: false,
       reason: `Fix-commit origin '${parsedUrl.origin}' is not in operator allowlist (W-E)`,
+    };
+  }
+  // A-10: Require pathname to immutably pin the exact commitSha (reject mutable refs/heads or refs/tags).
+  const pathLower = parsedUrl.pathname.toLowerCase();
+  if (pathLower.includes("/refs/heads/") || pathLower.includes("/refs/tags/")) {
+    return {
+      status: "unavailable",
+      remote_fix_ref_required: true,
+      remote_fix_ref_allowed: false,
+      reason: "Mutable branch/tag archive URLs are forbidden for fix-commit fetches (A-10)",
+    };
+  }
+  const segments = parsedUrl.pathname.split("/").filter((s) => s.length > 0);
+  const pinsExactSha = segments.some(
+    (seg) => seg === params.commitSha || seg.startsWith(`${params.commitSha}.`),
+  );
+  if (!pinsExactSha) {
+    return {
+      status: "unavailable",
+      remote_fix_ref_required: true,
+      remote_fix_ref_allowed: false,
+      reason: `Fix-commit URL pathname does not immutably pin commit '${params.commitSha}' (A-10)`,
     };
   }
   const payloadDigestHex = createHash("sha256").update("").digest("hex");

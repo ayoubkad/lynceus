@@ -4,14 +4,10 @@
 import { z } from "zod";
 import { materializePlainObject, parseJsonRejectDuplicates } from "./json.js";
 
-const FORBIDDEN_VERDICT_TOKENS = new Set([
-  "ConfirmedReachable",
-  "DemonstratedImpact",
-  "ValidatedFix",
-  "DismissedUnreachable",
-  "DismissedMitigated",
-  "NeedsHumanReview",
-]);
+const FORBIDDEN_VERDICT_TOKEN_RE =
+  /\b(?:ConfirmedReachable|DemonstratedImpact|ValidatedFix|DismissedUnreachable|DismissedMitigated|NeedsHumanReview)\b/;
+const FORBIDDEN_VERDICT_ASSIGN_RE =
+  /\b(?:final_verdict|decision_rule_id|verdict)\s*["']?\s*[:=]\s*["']?[A-Za-z-]/i;
 
 function isSafeRelativeWorkPath(p: string): boolean {
   if (p.length === 0 || p.includes("\0") || p.includes("\\")) return false;
@@ -222,10 +218,10 @@ export type StrictParseResult<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly error: string; readonly issues: readonly SchemaValidationIssue[] };
 
-/** Recursively checks that parsed JSON objects never contain verdict-injection fields or values. */
+/** Recursively checks that parsed JSON objects never contain verdict-injection fields or embedded verdict overrides. */
 export function containsForbiddenVerdictAttempt(value: unknown): boolean {
   if (typeof value === "string") {
-    return FORBIDDEN_VERDICT_TOKENS.has(value);
+    return FORBIDDEN_VERDICT_TOKEN_RE.test(value) || FORBIDDEN_VERDICT_ASSIGN_RE.test(value);
   }
   if (Array.isArray(value)) {
     return value.some(containsForbiddenVerdictAttempt);

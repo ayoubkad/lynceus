@@ -15,64 +15,84 @@ export type SarifLevel = "error" | "warning" | "note" | "none";
 
 const SarifLevelSchema = z.enum(["error", "warning", "note", "none"]);
 
-const SarifRuleSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().optional(),
-  defaultConfiguration: z
-    .object({
-      level: SarifLevelSchema.optional(),
-    })
-    .optional(),
-});
+const SarifRuleSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().optional(),
+    defaultConfiguration: z
+      .object({
+        level: SarifLevelSchema.optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
 
-const SarifLocationSchema = z.object({
-  physicalLocation: z
-    .object({
-      artifactLocation: z
-        .object({
-          uri: z.string().min(1),
-        })
-        .optional(),
-      region: z
-        .object({
-          startLine: z.number().int().min(1).optional(),
-          startColumn: z.number().int().min(1).optional(),
-        })
-        .optional(),
-    })
-    .optional(),
-});
+const SarifLocationSchema = z
+  .object({
+    physicalLocation: z
+      .object({
+        artifactLocation: z
+          .object({
+            uri: z.string().min(1),
+          })
+          .passthrough()
+          .optional(),
+        region: z
+          .object({
+            startLine: z.number().int().min(1).optional(),
+            startColumn: z.number().int().min(1).optional(),
+          })
+          .passthrough()
+          .optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
 
-const SarifResultSchema = z.object({
-  ruleId: z.string().min(1).optional(),
-  ruleIndex: z.number().int().min(0).optional(),
-  kind: z.string().optional(),
-  level: SarifLevelSchema.optional(),
-  message: z.object({
-    text: z.string().optional(),
-    markdown: z.string().optional(),
-  }),
-  locations: z.array(SarifLocationSchema).optional(),
-  fingerprints: z.record(z.string(), z.string()).optional(),
-  partialFingerprints: z.record(z.string(), z.string()).optional(),
-});
+const SarifResultSchema = z
+  .object({
+    ruleId: z.string().min(1).optional(),
+    ruleIndex: z.number().int().min(0).optional(),
+    kind: z.string().optional(),
+    level: SarifLevelSchema.optional(),
+    message: z
+      .object({
+        text: z.string().optional(),
+        markdown: z.string().optional(),
+      })
+      .passthrough(),
+    locations: z.array(SarifLocationSchema).optional(),
+    fingerprints: z.record(z.string(), z.string()).optional(),
+    partialFingerprints: z.record(z.string(), z.string()).optional(),
+  })
+  .passthrough();
 
-const SarifRunSchema = z.object({
-  tool: z.object({
-    driver: z.object({
-      name: z.string().min(1),
-      version: z.string().optional(),
-      rules: z.array(SarifRuleSchema).optional(),
-    }),
-  }),
-  results: z.array(SarifResultSchema),
-});
+const SarifRunSchema = z
+  .object({
+    tool: z
+      .object({
+        driver: z
+          .object({
+            name: z.string().min(1),
+            version: z.string().optional(),
+            rules: z.array(SarifRuleSchema).optional(),
+          })
+          .passthrough(),
+      })
+      .passthrough(),
+    results: z.array(SarifResultSchema),
+  })
+  .passthrough();
 
-export const SarifLogSchema = z.object({
-  version: z.literal("2.1.0"),
-  $schema: z.string().optional(),
-  runs: z.array(SarifRunSchema),
-});
+export const SarifLogSchema = z
+  .object({
+    version: z.literal("2.1.0"),
+    $schema: z.string().optional(),
+    runs: z.array(SarifRunSchema),
+  })
+  .passthrough();
 
 export type SarifLog = z.infer<typeof SarifLogSchema>;
 export type SarifRun = z.infer<typeof SarifRunSchema>;
@@ -209,7 +229,21 @@ export function parseStrictIntakeJson(
     if (ch === '"') return parseString();
     const start = pos;
     while (pos < rawText.length && !/[\s,\]}]/.test(rawText[pos] ?? "")) pos += 1;
-    return JSON.parse(rawText.slice(start, pos)) as unknown;
+    const token = rawText.slice(start, pos);
+    if (token === "true") return true;
+    if (token === "false") return false;
+    if (token === "null") return null;
+    if (!/^-?(?:0|[1-9]\d*)$/.test(token)) {
+      throw new Error(`Invalid or non-integer JSON number '${token}' at ${start}`);
+    }
+    if (token === "-0") {
+      throw new Error("Negative zero (-0) rejected");
+    }
+    const exact = BigInt(token);
+    if (exact < -9_007_199_254_740_991n || exact > 9_007_199_254_740_991n) {
+      throw new Error(`JSON integer '${token}' outside IEEE-754 safe range`);
+    }
+    return Number(token);
   };
   try {
     skipWs();
@@ -253,37 +287,70 @@ export function resolveSarifLevel(result: SarifResult, run: SarifRun): SarifLeve
 
 /**
  * Normalizes a SARIF artifact URI into a clean directory-preserving repository-relative path:
- * - Strips `file://` / `file://localhost` scheme
- * - Safely percent-decodes (rejecting malformed `%` and NUL bytes)
+ * - Rejects non-empty non-`localhost` `file://` authorities (e.g. `file://evil.example/...`)
+ * - Iteratively percent-decodes (bounded) and rejects malformed `%`, residual `%2e`/`%2f`/`%5c`, and NUL bytes
  * - Normalizes `\` separators to `/`
  * - Optionally strips a matching `basePrefix`
+ * - Rejects Windows drive prefixes (`^[a-zA-Z]:`) on repo-relative paths
  * - Rejects `..` traversal components so untrusted SARIF cannot escape repo root
  */
-export function normalizeSarifPath(rawUri: string, basePrefix?: string): string | null {
+export function normalizeSarifPath(
+  rawUri: string,
+  basePrefix?: string | readonly string[],
+): string | null {
   let cleaned = rawUri.trim();
   if (cleaned.length === 0) return null;
 
   if (/^file:\/\//i.test(cleaned)) {
-    cleaned = cleaned.replace(/^file:\/\/(?:localhost)?/i, "");
-    // Windows drive form `file:///C:/foo`
-    if (/^\/[a-zA-Z]:\//.test(cleaned)) {
-      cleaned = cleaned.slice(1);
+    const afterScheme = cleaned.slice("file://".length);
+    const slashIdx = afterScheme.indexOf("/");
+    const authority = slashIdx === -1 ? afterScheme : afterScheme.slice(0, slashIdx);
+    if (authority.length > 0 && authority.toLowerCase() !== "localhost") {
+      return null;
     }
+    cleaned = slashIdx === -1 ? "" : afterScheme.slice(slashIdx);
+    if (cleaned.length === 0) return null;
   }
-  let decoded: string;
+
+  let decoded = cleaned;
+  for (let pass = 0; pass < 3; pass += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      return null;
+    }
+    if (next === decoded) break;
+    decoded = next;
+  }
+  // Reject encoding layers that have not converged or residual traversal/separator/NUL bytes.
   try {
-    decoded = decodeURIComponent(cleaned);
+    if (decodeURIComponent(decoded) !== decoded) {
+      return null;
+    }
   } catch {
     return null;
   }
-  if (decoded.includes("\0")) return null;
+  if (/%2e|%2f|%5c|%00/i.test(decoded) || decoded.includes("\0")) {
+    return null;
+  }
   decoded = decoded.replace(/\\/g, "/");
 
-  if (basePrefix !== undefined && basePrefix.length > 0) {
-    const normBase = basePrefix.replace(/\\/g, "/").replace(/\/+$/, "");
-    if (decoded.startsWith(`${normBase}/`)) {
-      decoded = decoded.slice(normBase.length + 1);
+  if (basePrefix !== undefined) {
+    const prefixes = typeof basePrefix === "string" ? [basePrefix] : basePrefix;
+    for (const candidate of prefixes) {
+      if (candidate.length === 0) continue;
+      const normBase = candidate.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (decoded.startsWith(`${normBase}/`)) {
+        decoded = decoded.slice(normBase.length + 1);
+        break;
+      }
     }
+  }
+
+  // Reject Windows drive prefixes (e.g. `C:/foo`, `C:foo`, or `/C:/foo`) on repo-relative paths (A-14).
+  if (/^\/?[a-zA-Z]:/.test(decoded)) {
+    return null;
   }
 
   // Collapse repeated slashes and strip leading `./` or `/`.
@@ -339,7 +406,7 @@ export function computeSarifFingerprint(
 
 export function parseAndNormalizeSarif(
   rawText: string,
-  options?: { readonly maxBytes?: number; readonly basePrefix?: string },
+  options?: { readonly maxBytes?: number; readonly basePrefix?: string | readonly string[] },
 ):
   | { readonly ok: true; readonly document: NormalizedSarifDocument }
   | { readonly ok: false; readonly error: string } {
@@ -356,8 +423,23 @@ export function parseAndNormalizeSarif(
   }
 
   const findings: NormalizedSarifFinding[] = [];
-  validated.data.runs.forEach((run, runIndex) => {
-    run.results.forEach((result, resultIndex) => {
+  for (let runIndex = 0; runIndex < validated.data.runs.length; runIndex += 1) {
+    const run = validated.data.runs[runIndex];
+    if (run === undefined) continue;
+    const rules = run.tool.driver.rules ?? [];
+    for (let resultIndex = 0; resultIndex < run.results.length; resultIndex += 1) {
+      const result = run.results[resultIndex];
+      if (result === undefined) continue;
+      // A-15: Reject out-of-bounds ruleIndex instead of silently downgrading to "warning".
+      if (
+        result.ruleIndex !== undefined &&
+        (result.ruleIndex < 0 || result.ruleIndex >= rules.length)
+      ) {
+        return {
+          ok: false,
+          error: `SARIF runs[${runIndex}].results[${resultIndex}].ruleIndex ${result.ruleIndex} is out of bounds (rules length ${rules.length})`,
+        };
+      }
       const ruleId = result.ruleId ?? `rule-index-${result.ruleIndex ?? resultIndex}`;
       const resolvedLevel = resolveSarifLevel(result, run);
       const messageText = result.message.text ?? result.message.markdown ?? "";
@@ -387,8 +469,8 @@ export function parseAndNormalizeSarif(
         fingerprint,
         raw_result: result,
       });
-    });
-  });
+    }
+  }
 
   const digest = createHash("sha256").update(rawText, "utf8").digest("hex");
   return {
@@ -402,32 +484,73 @@ export function parseAndNormalizeSarif(
   };
 }
 
-/** Reads a local SARIF file enforcing non-symlink and byte-size cap before parsing. */
+/**
+ * Atomically opens a regular non-symlink file via `O_NOFOLLOW`, validates `fstat` is a
+ * regular file within `maxBytes`, and reads bounded chunks from the open fd (zero TOCTOU, A-21c).
+ */
+export function readRegularFileNoFollow(
+  filePath: string,
+  maxBytes: number,
+  label: string,
+): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string } {
+  const noFollowFlag = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  const nonBlockFlag = typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollowFlag | nonBlockFlag);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: `Cannot open ${label} file without following symlinks: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      return { ok: false, error: `${label} input path must be a regular non-symlink file` };
+    }
+    if (stat.size > maxBytes) {
+      return {
+        ok: false,
+        error: `${label} file (${stat.size} bytes) exceeds cap (${maxBytes} bytes)`,
+      };
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(1024, maxBytes + 1));
+    const scratch = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const read = fs.readSync(fd, scratch, 0, scratch.length, null);
+      if (read === 0) break;
+      total += read;
+      if (total > maxBytes) {
+        return {
+          ok: false,
+          error: `${label} file exceeded cap (${maxBytes} bytes) while reading`,
+        };
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, read)));
+    }
+    return { ok: true, text: Buffer.concat(chunks, total).toString("utf8") };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: `Cannot read ${label} file: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Reads a local SARIF file enforcing `O_NOFOLLOW` non-symlink open and byte-size cap before parsing. */
 export function loadSarifFile(
   filePath: string,
-  options?: { readonly maxBytes?: number; readonly basePrefix?: string },
+  options?: { readonly maxBytes?: number; readonly basePrefix?: string | readonly string[] },
 ):
   | { readonly ok: true; readonly document: NormalizedSarifDocument }
   | { readonly ok: false; readonly error: string } {
   const maxBytes = options?.maxBytes ?? DEFAULT_MAX_SARIF_BYTES;
-  let stat: fs.Stats;
-  try {
-    stat = fs.lstatSync(filePath);
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      error: `Cannot stat SARIF file: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-  if (!stat.isFile() || stat.isSymbolicLink()) {
-    return { ok: false, error: "SARIF input path must be a regular non-symlink file" };
-  }
-  if (stat.size > maxBytes) {
-    return {
-      ok: false,
-      error: `SARIF file (${stat.size} bytes) exceeds cap (${maxBytes} bytes)`,
-    };
-  }
-  const raw = fs.readFileSync(filePath, "utf8");
-  return parseAndNormalizeSarif(raw, options);
+  const loaded = readRegularFileNoFollow(filePath, maxBytes, "SARIF");
+  if (!loaded.ok) return loaded;
+  return parseAndNormalizeSarif(loaded.text, options);
 }

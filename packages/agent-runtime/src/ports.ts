@@ -136,6 +136,7 @@ export type ModelAdapterResult =
       readonly code:
         | "AuthorizationDenied"
         | "LocalOnlyBlocked"
+        | "ProxyBlocked"
         | "RedirectBlocked"
         | "RedactionBlocked"
         | "ResponseTooLarge"

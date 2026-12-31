@@ -38,7 +38,18 @@ function requireStringFlag(flags: Map<string, string | true>, key: string): stri
   return v;
 }
 
-function main(argv: readonly string[]): number {
+function hasFailedCandidate(
+  results: ReadonlyArray<{ readonly technical_status: string }>,
+): boolean {
+  return results.some(
+    (r) =>
+      r.technical_status === "PublicationBlocked" ||
+      r.technical_status === "Aborted" ||
+      r.technical_status === "InvalidEvidence",
+  );
+}
+
+async function main(argv: readonly string[]): Promise<number> {
   const [command, ...rest] = argv;
   if (command === undefined || command === "--help" || command === "-h") {
     process.stdout.write(
@@ -46,8 +57,8 @@ function main(argv: readonly string[]): number {
         "Lynceus v0.1 CLI",
         "Commands:",
         "  init          [--config-dir <dir>] [--state-dir <dir>]",
-        "  verify        --repo <path> --rev <rev> (--sarif <file> | --cve <id> | --source <osv|ghsa>) [--advisory-file <file>] [--config-dir <dir>] [--static-only] [--local-only] [--out-dir <dir>] [--format <json|markdown|sarif>]",
-        "  scan-ai       --repo <path> --rev <rev> [--mcp-pins <file>] [--mcp-declarations <file>] [--config-dir <dir>] [--static-only] [--local-only] [--out-dir <dir>] [--format <json|markdown>]",
+        "  verify        --repo <path> --rev <rev> (--sarif <file> | --cve <id> | --source <osv|ghsa>) [--advisory-file <file>] [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown|sarif>]",
+        "  scan-ai       --repo <path> --rev <rev> [--mcp-pins <file>] [--mcp-declarations <file>] [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown>]",
         "  verify-bundle --bundle <path> --trust-policy <file> [--expected-attempt <id>] [--expected-rev <sha>]",
         "",
       ].join("\n"),
@@ -75,6 +86,7 @@ function main(argv: readonly string[]): number {
       const sarifPath = getStringFlag(flags, "sarif");
       const cveId = getStringFlag(flags, "cve");
       const advisoryFile = getStringFlag(flags, "advisory-file");
+      const resumeAttemptId = getStringFlag(flags, "resume-attempt");
       const sourceRaw = getStringFlag(flags, "source");
       const source =
         sourceRaw === "osv" || sourceRaw === "ghsa" ? sourceRaw : undefined;
@@ -87,7 +99,7 @@ function main(argv: readonly string[]): number {
       }
       const configDir = getStringFlag(flags, "config-dir");
       const outDir = getStringFlag(flags, "out-dir");
-      const report = runVerifyOrScanAiPipeline("verify", {
+      const report = await runVerifyOrScanAiPipeline("verify", {
         repoPath,
         rev,
         ...(configDir !== undefined ? { configDir } : {}),
@@ -95,13 +107,14 @@ function main(argv: readonly string[]): number {
         ...(cveId !== undefined ? { cveId } : {}),
         ...(advisoryFile !== undefined ? { advisoryFile } : {}),
         ...(source !== undefined ? { source } : {}),
+        ...(resumeAttemptId !== undefined ? { resumeAttemptId } : {}),
         staticOnly: flags.get("static-only") === true,
         localOnly: flags.get("local-only") === true,
         ...(outDir !== undefined ? { outDir } : {}),
         format: formatRaw,
       });
       process.stdout.write(report.rendered_output);
-      return 0;
+      return hasFailedCandidate(report.results) ? 2 : 0;
     }
     case "scan-ai": {
       const repoPath = requireStringFlag(flags, "repo");
@@ -114,19 +127,21 @@ function main(argv: readonly string[]): number {
       const outDir = getStringFlag(flags, "out-dir");
       const mcpPinsPath = getStringFlag(flags, "mcp-pins");
       const mcpDeclarationsPath = getStringFlag(flags, "mcp-declarations");
-      const report = runVerifyOrScanAiPipeline("scan-ai", {
+      const resumeAttemptId = getStringFlag(flags, "resume-attempt");
+      const report = await runVerifyOrScanAiPipeline("scan-ai", {
         repoPath,
         rev,
         ...(configDir !== undefined ? { configDir } : {}),
         ...(outDir !== undefined ? { outDir } : {}),
         ...(mcpPinsPath !== undefined ? { mcpPinsPath } : {}),
         ...(mcpDeclarationsPath !== undefined ? { mcpDeclarationsPath } : {}),
+        ...(resumeAttemptId !== undefined ? { resumeAttemptId } : {}),
         staticOnly: flags.get("static-only") === true,
         localOnly: flags.get("local-only") === true,
         format: formatRaw,
       });
       process.stdout.write(report.rendered_output);
-      return 0;
+      return hasFailedCandidate(report.results) ? 2 : 0;
     }
     case "verify-bundle": {
       const bundleDir = requireStringFlag(flags, "bundle");
@@ -147,11 +162,12 @@ function main(argv: readonly string[]): number {
   }
 }
 
-try {
-  const code = main(process.argv.slice(2));
-  process.exitCode = code;
-} catch (err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`lynceus error: ${message}\n`);
-  process.exitCode = 1;
-}
+main(process.argv.slice(2))
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`lynceus error: ${message}\n`);
+    process.exitCode = 1;
+  });

@@ -131,6 +131,9 @@ export function buildProviderHeaders(dest: DestinationConfig): Record<string, st
   return headers;
 }
 
+const MAX_U32_TOKENS = 4_294_967_295;
+const TokenCountSchema = z.number().int().min(0).max(MAX_U32_TOKENS);
+
 const AnthropicRespSchema = z.object({
   content: z.array(
     z.object({
@@ -143,9 +146,13 @@ const AnthropicRespSchema = z.object({
   ),
   usage: z
     .object({
-      input_tokens: z.number().int().min(0),
-      output_tokens: z.number().int().min(0),
+      input_tokens: TokenCountSchema,
+      output_tokens: TokenCountSchema,
     })
+    .refine(
+      (u) => u.input_tokens + u.output_tokens <= MAX_U32_TOKENS,
+      "Combined input_tokens + output_tokens exceeds u32::MAX",
+    )
     .optional(),
 });
 
@@ -173,9 +180,14 @@ const OpenAiRespSchema = z.object({
     .min(1),
   usage: z
     .object({
-      prompt_tokens: z.number().int().min(0),
-      completion_tokens: z.number().int().min(0),
+      prompt_tokens: TokenCountSchema,
+      completion_tokens: TokenCountSchema,
+      total_tokens: TokenCountSchema.optional(),
     })
+    .refine(
+      (u) => u.prompt_tokens + u.completion_tokens <= MAX_U32_TOKENS,
+      "Combined prompt_tokens + completion_tokens exceeds u32::MAX",
+    )
     .optional(),
 });
 
@@ -201,9 +213,17 @@ const GoogleRespSchema = z.object({
     .min(1),
   usageMetadata: z
     .object({
-      promptTokenCount: z.number().int().min(0).optional(),
-      candidatesTokenCount: z.number().int().min(0).optional(),
+      promptTokenCount: TokenCountSchema.optional(),
+      candidatesTokenCount: TokenCountSchema.optional(),
+      totalTokenCount: TokenCountSchema.optional(),
     })
+    .refine(
+      (u) =>
+        u.promptTokenCount === undefined ||
+        u.candidatesTokenCount === undefined ||
+        u.promptTokenCount + u.candidatesTokenCount <= MAX_U32_TOKENS,
+      "Combined promptTokenCount + candidatesTokenCount exceeds u32::MAX",
+    )
     .optional(),
 });
 

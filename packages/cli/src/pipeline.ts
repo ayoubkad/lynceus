@@ -7,10 +7,27 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  computeRoutingDiversity,
+  parseJsonRejectDuplicates,
+  runRoleWithBoundedRepair,
+  type AttemptId,
+  type GitCommitSha,
+  type RoleRoutingConfig,
+  type SessionId,
+  type Sha256Digest,
+} from "@lynceus/agent-runtime";
+import {
   loadLocalAdvisoryFile,
   loadSarifFile,
+  readRegularFileNoFollow,
   type NormalizedSarifDocument,
 } from "@lynceus/intake";
+import {
+  AuthorizedModelTransport,
+  computeAuthorizedRequestDigest,
+  type DestinationConfig,
+  type PayloadRedactor,
+} from "@lynceus/model-transport";
 import { loadOperatorConfig, TrustPolicyFileSchema, type TrustPolicyFile } from "./config.js";
 import { loadCoreNapiAddon, type PolicyEngineBridgeHandle } from "./native.js";
 import {
@@ -80,6 +97,21 @@ interface DecisionOutputJson {
   readonly remediation: readonly Record<string, unknown>[];
 }
 
+const MAX_MCP_DECLARATIONS_BYTES = 4 * 1024 * 1024;
+const MAX_TRUST_POLICY_BYTES = 1024 * 1024;
+const MAX_U32_TOKENS = 4_294_967_295;
+
+export interface PipelineModelProviderConfig {
+  readonly destinations: ReadonlyMap<string, DestinationConfig>;
+  readonly routing: RoleRoutingConfig;
+  readonly fetchImpl?: typeof globalThis.fetch;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly clockMs?: () => number;
+  readonly maxOutputTokens?: number;
+  readonly timeoutMs?: number;
+  readonly reservedTokensPerAttempt?: number;
+}
+
 export interface PipelineVerifyOptions {
   readonly repoPath: string;
   readonly rev: string;
@@ -96,6 +128,83 @@ export interface PipelineVerifyOptions {
   readonly mcpPinsPath?: string;
   readonly mcpDeclarationsPath?: string;
   readonly nativeAddonPath?: string;
+  readonly resumeAttemptId?: string;
+  readonly sandboxEnabled?: boolean;
+  readonly modelProvider?: PipelineModelProviderConfig;
+}
+
+/** Extracts raw element JSON slices from a validated top-level array (or returns `[raw]`). */
+function extractTopLevelRawJsonElements(rawText: string): readonly string[] {
+  let pos = 0;
+  const skipWs = (): void => {
+    while (pos < rawText.length && /\s/.test(rawText[pos] ?? "")) pos += 1;
+  };
+  const skipString = (): void => {
+    pos += 1;
+    while (pos < rawText.length) {
+      const ch = rawText[pos];
+      if (ch === "\\") {
+        pos += 2;
+        continue;
+      }
+      if (ch === '"') {
+        pos += 1;
+        return;
+      }
+      pos += 1;
+    }
+  };
+  const skipValue = (): void => {
+    skipWs();
+    const ch = rawText[pos];
+    if (ch === '"') {
+      skipString();
+      return;
+    }
+    if (ch === "{" || ch === "[") {
+      const open = ch;
+      const close = ch === "{" ? "}" : "]";
+      let depth = 1;
+      pos += 1;
+      while (pos < rawText.length && depth > 0) {
+        const cur = rawText[pos];
+        if (cur === '"') {
+          skipString();
+          continue;
+        }
+        if (cur === open) depth += 1;
+        else if (cur === close) depth -= 1;
+        pos += 1;
+      }
+      return;
+    }
+    while (pos < rawText.length && !/[\s,\]}]/.test(rawText[pos] ?? "")) pos += 1;
+  };
+
+  skipWs();
+  if (rawText[pos] !== "[") {
+    return [rawText];
+  }
+  const elements: string[] = [];
+  pos += 1;
+  skipWs();
+  if (rawText[pos] === "]") return elements;
+  while (pos < rawText.length) {
+    skipWs();
+    const elemStart = pos;
+    skipValue();
+    elements.push(rawText.slice(elemStart, pos));
+    skipWs();
+    if (rawText[pos] === ",") {
+      pos += 1;
+      continue;
+    }
+    if (rawText[pos] === "]") {
+      break;
+    }
+    throw new Error(`Malformed MCP declarations array at offset ${pos}`);
+  }
+  return elements;
 }
 
 export interface PipelineReport {
@@ -150,6 +259,12 @@ function submitFsm(
   return parsed.context;
 }
 
+interface CandidateBudgetStats {
+  readonly max_steps: number;
+  readonly used_steps: number;
+  readonly model_tokens_used: number;
+}
+
 function executeCandidatePipeline(params: {
   readonly policy: PolicyEngineBridgeHandle;
   readonly session: ReturnType<ReturnType<typeof loadCoreNapiAddon>["RepoSessionBridge"]["openTrustedRepo"]>;
@@ -162,6 +277,9 @@ function executeCandidatePipeline(params: {
   readonly staticOnly: boolean;
   readonly summariesDigest: string;
   readonly mcpIncidents: readonly string[];
+  readonly extraIncidents: readonly string[];
+  readonly routingRecord: Record<string, unknown> | null;
+  readonly budgetStats: CandidateBudgetStats;
 }): ExportedCandidateResult {
   const {
     policy,
@@ -175,6 +293,9 @@ function executeCandidatePipeline(params: {
     staticOnly,
     summariesDigest,
     mcpIncidents,
+    extraIncidents,
+    routingRecord,
+    budgetStats,
   } = params;
   const cand = item.candidate;
   const attemptId = `att-${cand.candidate_id}-${randomUUID().slice(0, 8)}`;
@@ -297,7 +418,7 @@ function executeCandidatePipeline(params: {
     }
   }
 
-  const incidents = [...new Set(mcpIncidents)].sort();
+  const incidents = [...new Set([...mcpIncidents, ...extraIncidents])].sort();
   const obligations =
     item.force_blocked_reason !== undefined
       ? [
@@ -406,7 +527,7 @@ function executeCandidatePipeline(params: {
     incidents,
     obligations,
     budgets_ref: budgetsRef,
-    routing_ref: null,
+    routing_ref: routingRecord !== null ? `routing-${cand.candidate_id}` : null,
     transitions_ref: transitionsRef,
     frozen_seq: frozenSeq,
     artifacts: [],
@@ -423,11 +544,12 @@ function executeCandidatePipeline(params: {
     bundle: bundleDraft,
     coverage_report: covEval.coverage_report,
     budgets: {
-      max_steps: 0,
-      used_steps: 0,
-      model_tokens_used: 0,
+      max_steps: staticOnly ? 0 : budgetStats.max_steps,
+      used_steps: staticOnly ? 0 : budgetStats.used_steps,
+      model_tokens_used: staticOnly ? 0 : budgetStats.model_tokens_used,
       static_only: staticOnly,
     },
+    routing: routingRecord,
     static_certificate: staticCertJson,
     extra_artifacts: extraArtifacts,
   };
@@ -539,15 +661,44 @@ function executeCandidatePipeline(params: {
   };
 }
 
-export function runVerifyOrScanAiPipeline(
+export async function runVerifyOrScanAiPipeline(
   command: "verify" | "scan-ai",
   opts: PipelineVerifyOptions,
-): PipelineReport {
+): Promise<PipelineReport> {
+  // A-20: Fail upfront when --format sarif is requested without --sarif.
+  if (opts.format === "sarif" && (command !== "verify" || opts.sarifPath === undefined)) {
+    throw new Error("--format sarif requires --sarif <file> (refusing to write JSON into report.sarif)");
+  }
+  // A-12: Fail closed when --static-only is omitted and no live model provider is configured.
+  if (!opts.staticOnly && opts.modelProvider === undefined) {
+    throw new Error(
+      "DynamicProvidersUnconfigured — pass --static-only or configure model routing / sandbox providers",
+    );
+  }
+
   const addon = loadCoreNapiAddon(opts.nativeAddonPath);
   const { config, trustPolicy, ledgerPath, casRoot, snapshotRoot } = loadOperatorConfig(opts.configDir);
   const policy = new addon.PolicyEngineBridge();
   const summariesDigest = opts.summariesDigestHex ?? sha256Hex("lynceus-default-summaries-v0.1");
   fs.mkdirSync(snapshotRoot, { recursive: true });
+
+  // A-12: Wire startup recovery (resumed attempts) and orphan container reconciliation (when sandbox enabled).
+  if (opts.resumeAttemptId !== undefined) {
+    policy.recoverAttempt(
+      JSON.stringify({
+        ledger_path: ledgerPath,
+        cas_root: casRoot,
+        trust_policy: trustPolicy,
+        expected_attempt_id: opts.resumeAttemptId,
+        interrupt_event_id: `ev-resume-${randomUUID().slice(0, 8)}`,
+        interrupt_payload_digest: sha256Hex(`resume:${opts.resumeAttemptId}`),
+      }),
+    );
+  }
+  if (opts.sandboxEnabled === true) {
+    const sandbox = new addon.SandboxBridge(3, 5000);
+    sandbox.reconcileAbandonedContainers(ledgerPath, Date.now());
+  }
 
   const session = addon.RepoSessionBridge.openTrustedRepo(opts.repoPath, opts.rev, snapshotRoot);
   try {
@@ -556,10 +707,16 @@ export function runVerifyOrScanAiPipeline(
     const mcpPinChecks: Record<string, unknown>[] = [];
     const mcpIncidents: string[] = [];
     let sourceSarif: NormalizedSarifDocument | null = null;
+    let modelCallsMade = 0;
 
     if (command === "verify") {
       if (opts.sarifPath !== undefined) {
-        const sarifRes = loadSarifFile(opts.sarifPath, { basePrefix: path.resolve(opts.repoPath) });
+        // A-20: Normalize against realpath(repoPath) and resolved repoPath so macOS /var -> /private/var and symlinks align.
+        const realRepoBase = fs.realpathSync(opts.repoPath);
+        const resolvedRepoBase = path.resolve(opts.repoPath);
+        const basePrefix =
+          realRepoBase === resolvedRepoBase ? realRepoBase : [realRepoBase, resolvedRepoBase];
+        const sarifRes = loadSarifFile(opts.sarifPath, { basePrefix });
         if (!sarifRes.ok) {
           throw new Error(`SARIF import failed: ${sarifRes.error}`);
         }
@@ -656,11 +813,23 @@ export function runVerifyOrScanAiPipeline(
       // `scan-ai`: AI-Native flow discovery + MCP 2025-11-25 out-of-repo schema pinning (§4.2, X-05).
       let mcpBlockedReason: string | undefined;
       if (opts.mcpPinsPath !== undefined && opts.mcpDeclarationsPath !== undefined) {
-        const rawDecls = JSON.parse(fs.readFileSync(opts.mcpDeclarationsPath, "utf8")) as unknown;
-        const declList = Array.isArray(rawDecls) ? rawDecls : [rawDecls];
-        for (const decl of declList) {
+        // A-11: O_NOFOLLOW bounded read + strict duplicate-key rejection + raw slice forwarding.
+        const declLoaded = readRegularFileNoFollow(
+          opts.mcpDeclarationsPath,
+          MAX_MCP_DECLARATIONS_BYTES,
+          "MCP declarations",
+        );
+        if (!declLoaded.ok) {
+          throw new Error(declLoaded.error);
+        }
+        const declParsed = parseJsonRejectDuplicates(declLoaded.text, MAX_MCP_DECLARATIONS_BYTES);
+        if (!declParsed.ok) {
+          throw new Error(`Invalid MCP declarations JSON: ${declParsed.error}`);
+        }
+        const rawSlices = extractTopLevelRawJsonElements(declLoaded.text);
+        for (const rawDecl of rawSlices) {
           const check = JSON.parse(
-            session.pinMcpTool(opts.mcpPinsPath, JSON.stringify(decl)),
+            session.pinMcpTool(opts.mcpPinsPath, rawDecl),
           ) as {
             status: string;
             integrity_verified: boolean;
@@ -712,9 +881,205 @@ export function runVerifyOrScanAiPipeline(
       }
     }
 
+    // A-12: Wire @lynceus/agent-runtime + @lynceus/model-transport when dynamic modelProvider is configured.
+    let routingRecord: Record<string, unknown> | null = null;
+    const dynamicBudgetByCandidate = new Map<string, CandidateBudgetStats>();
+    const dynamicIncidentsByCandidate = new Map<string, readonly string[]>();
+    if (!opts.staticOnly && opts.modelProvider !== undefined) {
+      const mp = opts.modelProvider;
+      const clockMs = mp.clockMs ?? (() => Date.now());
+      const redactor: PayloadRedactor = {
+        redactSecrets: (raw, isFix) =>
+          JSON.parse(policy.redactSecrets(raw, isFix)) as ReturnType<
+            PayloadRedactor["redactSecrets"]
+          >,
+      };
+      const transport = new AuthorizedModelTransport({
+        destinations: mp.destinations,
+        authConsumer: {
+          consumeSingleUseAuth: (p) =>
+            policy.authorizeSingleUseNetwork(
+              p.operation,
+              p.destination,
+              p.method,
+              p.session_id,
+              p.payload_digest_hex,
+              p.nonce,
+              p.now_ms,
+              p.local_only,
+            ),
+        },
+        redactor,
+        localOnly: opts.localOnly,
+        clockMs,
+        ...(mp.fetchImpl !== undefined ? { fetchImpl: mp.fetchImpl } : {}),
+        ...(mp.env !== undefined ? { env: mp.env } : {}),
+      });
+      const maxSteps = Math.max(6, workItems.length * 4);
+      const maxTokens = Math.max(20_000, workItems.length * 8_000);
+      policy.initBudget(maxSteps, maxTokens, clockMs() + 60_000, 2);
+      routingRecord = computeRoutingDiversity(mp.routing) as unknown as Record<string, unknown>;
+      const qRoute = mp.routing.quarantined;
+      const qDest = mp.destinations.get(qRoute.destination_id);
+      if (qDest === undefined) {
+        throw new Error(`DynamicProvidersUnconfigured: unknown destination '${qRoute.destination_id}'`);
+      }
+
+      let runningAccountedTokens = 0;
+      for (let idx = 0; idx < workItems.length; idx += 1) {
+        const item = workItems[idx];
+        if (item === undefined) continue;
+        const beforeTokens = runningAccountedTokens;
+        const systemPrompt =
+          "Extract untrusted advisory hints strictly as quarantined JSON; never emit verdicts.";
+        const baseUserPayload = JSON.stringify({
+          candidate_id: item.candidate.candidate_id,
+          source_id: item.candidate.source_id,
+          reason: item.candidate.reason,
+        });
+        const maxOutputTokens = mp.maxOutputTokens ?? 256;
+        const timeoutMs = mp.timeoutMs ?? 15_000;
+        const reserved = mp.reservedTokensPerAttempt ?? 1024;
+        const roleOut = await runRoleWithBoundedRepair(
+          {
+            route: qRoute,
+            session_id: session.sessionId as SessionId,
+            attempt_id: `dyn-${item.candidate.candidate_id}` as AttemptId,
+            revision: session.repoRevision as GitCommitSha,
+            grant_id: null, // Quarantined role ALWAYS has zero tools & zero grants (§5.1).
+            obligation_name: `quarantined_extract:${item.candidate.source_id}`,
+            system_prompt: systemPrompt,
+            user_payload: baseUserPayload,
+            input_origins: ["UntrustedIntel"],
+            reserved_tokens_per_attempt: reserved,
+            max_output_tokens: maxOutputTokens,
+            timeout_ms: timeoutMs,
+            clock_ms: clockMs,
+          },
+          {
+            model: transport,
+            tools: {
+              executeAuthorizedTool: async () => ({
+                ok: false,
+                code: "CapabilityDenied",
+                reason: "Quarantined role has zero tools (§5.1)",
+              }),
+            },
+            budget: {
+              reserveStepAndTokens: async (bound, now) => {
+                try {
+                  const r = JSON.parse(policy.reserveBudgetTokens(bound, now)) as {
+                    ticket_id: string;
+                    reserved_tokens: number;
+                    used_steps: number;
+                    accounted_tokens: number;
+                  };
+                  runningAccountedTokens = r.accounted_tokens;
+                  return { ok: true, ...r };
+                } catch (err: unknown) {
+                  return {
+                    ok: false,
+                    code: "BudgetExhausted",
+                    reason: err instanceof Error ? err.message : String(err),
+                  };
+                }
+              },
+              settleTokens: async (ticketId, attested) => {
+                const safeAttested =
+                  attested !== null &&
+                  Number.isInteger(attested) &&
+                  attested >= 0 &&
+                  attested <= MAX_U32_TOKENS
+                    ? attested
+                    : null;
+                const settled = JSON.parse(
+                  policy.settleBudgetTokens(ticketId, safeAttested),
+                ) as { accounted_tokens: number };
+                runningAccountedTokens = settled.accounted_tokens;
+              },
+            },
+            auth_issuer: {
+              issueModelCallAuth: async (_role, destId, payloadUtf8, now) => {
+                const dest = mp.destinations.get(destId);
+                if (dest === undefined) {
+                  throw new Error(`Unknown model destination '${destId}'`);
+                }
+                const { payload_digest_hex } = computeAuthorizedRequestDigest(
+                  dest,
+                  {
+                    role: qRoute.role,
+                    destination_id: destId,
+                    model_id: qRoute.model_id,
+                    tool_mode: qRoute.tool_mode,
+                    system_prompt: systemPrompt,
+                    user_payload: payloadUtf8,
+                    allowed_tools: [],
+                    max_output_tokens: maxOutputTokens,
+                    timeout_ms: timeoutMs,
+                  },
+                  redactor,
+                );
+                const nonce = `dyn-${randomUUID()}`;
+                const expiresAtMs = now + timeoutMs;
+                policy.issueSingleUseNetworkAuth(
+                  JSON.stringify({
+                    operation: "ModelCall",
+                    destination: dest.endpoint_url,
+                    method: "POST",
+                    session_id: session.sessionId,
+                    payload_digest_hex,
+                    nonce,
+                    expires_at_ms: expiresAtMs,
+                  }),
+                );
+                return {
+                  operation: "ModelCall",
+                  destination: dest.endpoint_url,
+                  method: "POST",
+                  session_id: session.sessionId as SessionId,
+                  payload_digest: payload_digest_hex as Sha256Digest,
+                  nonce,
+                  expires_at_ms: expiresAtMs,
+                };
+              },
+            },
+          },
+        );
+        modelCallsMade += roleOut.attempts_used;
+        const candidateKey = `${idx}:${item.candidate.candidate_id}`;
+        dynamicBudgetByCandidate.set(candidateKey, {
+          max_steps: maxSteps,
+          used_steps: roleOut.attempts_used,
+          model_tokens_used: Math.max(0, runningAccountedTokens - beforeTokens),
+        });
+        if (!roleOut.ok) {
+          workItems[idx] = {
+            ...item,
+            extra_caveats: [
+              ...item.extra_caveats,
+              {
+                code: roleOut.code,
+                subject: item.candidate.source_id,
+                evidence_id: `dyn-${item.candidate.candidate_id}`,
+                detail: roleOut.reason,
+              },
+            ],
+          };
+          if (roleOut.code === "BudgetExhausted") {
+            dynamicIncidentsByCandidate.set(candidateKey, ["BudgetExhausted"]);
+          } else if (roleOut.code === "TransportError" || roleOut.code === "CapabilityDenied") {
+            dynamicIncidentsByCandidate.set(candidateKey, ["InfraError"]);
+          }
+        }
+      }
+    }
+
     const results: ExportedCandidateResult[] = [];
     const resultsBySarifKey = new Map<string, ExportedCandidateResult>();
-    for (const item of workItems) {
+    for (let idx = 0; idx < workItems.length; idx += 1) {
+      const item = workItems[idx];
+      if (item === undefined) continue;
+      const candidateKey = `${idx}:${item.candidate.candidate_id}`;
       const res = executeCandidatePipeline({
         policy,
         session,
@@ -727,6 +1092,13 @@ export function runVerifyOrScanAiPipeline(
         staticOnly: opts.staticOnly,
         summariesDigest,
         mcpIncidents,
+        extraIncidents: dynamicIncidentsByCandidate.get(candidateKey) ?? [],
+        routingRecord,
+        budgetStats: dynamicBudgetByCandidate.get(candidateKey) ?? {
+          max_steps: 0,
+          used_steps: 0,
+          model_tokens_used: 0,
+        },
       });
       results.push(res);
       if (item.sarif_key !== undefined) {
@@ -737,7 +1109,10 @@ export function runVerifyOrScanAiPipeline(
     let rendered: string;
     if (opts.format === "markdown") {
       rendered = renderSanitizedMarkdown(policy, results, config.approved_markdown_hosts);
-    } else if (opts.format === "sarif" && sourceSarif !== null) {
+    } else if (opts.format === "sarif") {
+      if (sourceSarif === null) {
+        throw new Error("--format sarif requires --sarif <file>");
+      }
       rendered = `${JSON.stringify(renderAdvisorySarif(sourceSarif, resultsBySarifKey), null, 2)}\n`;
     } else {
       rendered = `${JSON.stringify(
@@ -748,7 +1123,7 @@ export function runVerifyOrScanAiPipeline(
           base_tree_digest: session.baseTreeDigest,
           static_only: opts.staticOnly,
           local_only: opts.localOnly,
-          model_calls_made: 0,
+          model_calls_made: modelCallsMade,
           docker_calls_made: 0,
           mcp_pin_checks: mcpPinChecks,
           results,
@@ -771,7 +1146,7 @@ export function runVerifyOrScanAiPipeline(
       base_tree_digest: session.baseTreeDigest,
       static_only: opts.staticOnly,
       local_only: opts.localOnly,
-      model_calls_made: 0,
+      model_calls_made: modelCallsMade,
       docker_calls_made: 0,
       mcp_pin_checks: mcpPinChecks,
       results,
@@ -809,38 +1184,72 @@ export function runVerifyBundleCommand(opts: VerifyBundleCommandOptions): Verify
   const addon = loadCoreNapiAddon(opts.nativeAddonPath);
   const policy = new addon.PolicyEngineBridge();
 
-  const trustRaw = fs.readFileSync(opts.trustPolicyPath, "utf8");
-  const trustPolicy = TrustPolicyFileSchema.parse(JSON.parse(trustRaw) as unknown);
+  // A-19: Strict O_NOFOLLOW + duplicate-key-rejecting trust-policy.json read.
+  const trustLoaded = readRegularFileNoFollow(
+    opts.trustPolicyPath,
+    MAX_TRUST_POLICY_BYTES,
+    "trust-policy.json",
+  );
+  if (!trustLoaded.ok) {
+    return { valid: false, status: "InvalidEvidence", reason: trustLoaded.error };
+  }
+  const trustJson = parseJsonRejectDuplicates(trustLoaded.text, MAX_TRUST_POLICY_BYTES);
+  if (!trustJson.ok) {
+    return {
+      valid: false,
+      status: "InvalidEvidence",
+      reason: `SchemaInvalid(trust-policy.json: ${trustJson.error})`,
+    };
+  }
+  const trustParsed = TrustPolicyFileSchema.safeParse(trustJson.value);
+  if (!trustParsed.success) {
+    return {
+      valid: false,
+      status: "InvalidEvidence",
+      reason: `SchemaInvalid(trust-policy.json: ${trustParsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")})`,
+    };
+  }
+  const trustPolicy = trustParsed.data;
 
   const manifestPath = path.join(opts.bundleDir, "manifest.json");
   const sealPath = path.join(opts.bundleDir, "seal.json");
   const artifactsRoot = path.join(opts.bundleDir, "objects", "sha256");
 
-  const manifestStat = fs.lstatSync(manifestPath);
-  const sealStat = fs.lstatSync(sealPath);
-  if (!manifestStat.isFile() || manifestStat.isSymbolicLink()) {
-    return { valid: false, status: "InvalidEvidence", reason: "manifest.json must be a regular non-symlink file" };
+  // A-19: Catch ENOENT/ELOOP cleanly and return structured InvalidEvidence (exit code 2).
+  const manifestLoaded = readRegularFileNoFollow(
+    manifestPath,
+    trustPolicy.max_manifest_bytes,
+    "manifest.json",
+  );
+  if (!manifestLoaded.ok) {
+    return { valid: false, status: "InvalidEvidence", reason: manifestLoaded.error };
   }
-  if (!sealStat.isFile() || sealStat.isSymbolicLink()) {
-    return { valid: false, status: "InvalidEvidence", reason: "seal.json must be a regular non-symlink file" };
+  const sealLoaded = readRegularFileNoFollow(
+    sealPath,
+    trustPolicy.max_seal_bytes,
+    "seal.json",
+  );
+  if (!sealLoaded.ok) {
+    return { valid: false, status: "InvalidEvidence", reason: sealLoaded.error };
   }
-  if (manifestStat.size > trustPolicy.max_manifest_bytes) {
-    return { valid: false, status: "InvalidEvidence", reason: "SizeLimitExceeded(manifest)" };
-  }
-  if (sealStat.size > trustPolicy.max_seal_bytes) {
-    return { valid: false, status: "InvalidEvidence", reason: "SizeLimitExceeded(seal)" };
-  }
-
-  const manifestJson = fs.readFileSync(manifestPath, "utf8");
-  const sealJson = fs.readFileSync(sealPath, "utf8");
+  const manifestJson = manifestLoaded.text;
+  const sealJson = sealLoaded.text;
 
   let expectedAttempt = opts.expectedAttemptId;
   if (expectedAttempt === undefined) {
-    const parsedManifest = JSON.parse(manifestJson) as { attempt_id?: unknown };
-    if (typeof parsedManifest.attempt_id !== "string" || parsedManifest.attempt_id.length === 0) {
+    const parsedManifest = parseJsonRejectDuplicates(manifestJson, trustPolicy.max_manifest_bytes);
+    if (!parsedManifest.ok) {
+      return {
+        valid: false,
+        status: "InvalidEvidence",
+        reason: `SchemaInvalid(manifest.json: ${parsedManifest.error})`,
+      };
+    }
+    const pm = parsedManifest.value as Record<string, unknown>;
+    if (pm === null || typeof pm !== "object" || typeof pm["attempt_id"] !== "string" || pm["attempt_id"].length === 0) {
       return { valid: false, status: "InvalidEvidence", reason: "SchemaInvalid(missing attempt_id)" };
     }
-    expectedAttempt = parsedManifest.attempt_id;
+    expectedAttempt = pm["attempt_id"];
   }
 
   const rawResult = policy.verifyBundleOffline(

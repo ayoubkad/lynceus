@@ -48,6 +48,24 @@ const FORBIDDEN_RUNTIME_MODULES = [
   "node:inspector",
   "sqlite",
   "node:sqlite",
+  "crypto",
+  "node:crypto",
+  "buffer",
+  "node:buffer",
+  "util",
+  "node:util",
+  "url",
+  "node:url",
+  "zlib",
+  "node:zlib",
+  "perf_hooks",
+  "node:perf_hooks",
+  "async_hooks",
+  "node:async_hooks",
+  "diagnostics_channel",
+  "node:diagnostics_channel",
+  "v8",
+  "node:v8",
   // Network, secrets, Docker, and native/privileged internal packages
   "undici",
   "axios",
@@ -104,6 +122,7 @@ export default [
             {
               group: [
                 "node:*",
+                "*.node",
                 "*/model-transport/*",
                 "*/intake/*",
                 "*/cli/*",
@@ -204,6 +223,21 @@ export default [
           property: "Bun",
           message: "Runtime globals are forbidden in packages/agent-runtime (§3.1).",
         },
+        {
+          object: "global",
+          property: "fetch",
+          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "self",
+          property: "fetch",
+          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "window",
+          property: "fetch",
+          message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
+        },
       ],
       "no-restricted-syntax": [
         "error",
@@ -252,6 +286,18 @@ export default [
           selector: "Property[value.name=/^(globalThis|global|self|window)$/]",
           message:
             "Aliasing global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "CallExpression[callee.object.name='Reflect'][callee.property.name=/^(get|apply|construct)$/] Identifier[name=/^(globalThis|global|self|window)$/]",
+          message:
+            "Reflect access on global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "CallExpression[callee.object.name='Reflect'][callee.property.value=/^(get|apply|construct)$/] Identifier[name=/^(globalThis|global|self|window)$/]",
+          message:
+            "Computed Reflect access on global objects is forbidden in packages/agent-runtime (§3.1).",
         },
       ],
     },

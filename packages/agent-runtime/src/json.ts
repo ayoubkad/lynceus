@@ -229,9 +229,14 @@ class StrictJsonParser {
 
   private parseNumber(): number {
     const start = this.pos;
-    if (this.input[this.pos] === "-") this.pos += 1;
+    const isNegative = this.input[this.pos] === "-";
+    if (isNegative) this.pos += 1;
     if (this.input[this.pos] === "0") {
       this.pos += 1;
+      const next = this.input[this.pos];
+      if (next !== undefined && next >= "0" && next <= "9") {
+        throw new Error(`Leading zeros in JSON number rejected at offset ${start}`);
+      }
     } else {
       const first = this.input[this.pos];
       if (first === undefined || first < "1" || first > "9") {
@@ -244,41 +249,21 @@ class StrictJsonParser {
       }
     }
     if (this.input[this.pos] === ".") {
-      this.pos += 1;
-      const fracStart = this.pos;
-      while (this.pos < this.input.length) {
-        const d = this.input[this.pos];
-        if (d !== undefined && d >= "0" && d <= "9") this.pos += 1;
-        else break;
-      }
-      if (this.pos === fracStart) {
-        throw new Error(`Invalid fractional number at offset ${start}`);
-      }
+      throw new Error(`Floating-point JSON number rejected at offset ${start}`);
     }
     const expCh = this.input[this.pos];
     if (expCh === "e" || expCh === "E") {
-      this.pos += 1;
-      const sign = this.input[this.pos];
-      if (sign === "+" || sign === "-") this.pos += 1;
-      const expStart = this.pos;
-      while (this.pos < this.input.length) {
-        const d = this.input[this.pos];
-        if (d !== undefined && d >= "0" && d <= "9") this.pos += 1;
-        else break;
-      }
-      if (this.pos === expStart) {
-        throw new Error(`Invalid exponent in number at offset ${start}`);
-      }
+      throw new Error(`Exponent JSON number rejected at offset ${start}`);
     }
     const raw = this.input.slice(start, this.pos);
-    const num = Number(raw);
-    if (!Number.isFinite(num)) {
-      throw new Error(`Non-finite JSON number '${raw}'`);
-    }
-    if (Object.is(num, -0)) {
+    if (raw === "-0") {
       throw new Error("Negative zero (-0) rejected");
     }
-    return num;
+    const exact = BigInt(raw);
+    if (exact < -9_007_199_254_740_991n || exact > 9_007_199_254_740_991n) {
+      throw new Error(`JSON integer '${raw}' outside IEEE-754 safe range`);
+    }
+    return Number(raw);
   }
 }
 

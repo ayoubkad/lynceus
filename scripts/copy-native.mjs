@@ -7,7 +7,14 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
-const targetDir = path.join(repoRoot, "target", "debug");
+const args = process.argv.slice(2);
+for (const arg of args) {
+  if (arg !== "--release") {
+    throw new Error(`Unknown flag '${arg}'. Supported flags: --release`);
+  }
+}
+const profile = args.includes("--release") ? "release" : "debug";
+const targetDir = path.join(repoRoot, "target", profile);
 
 const candidates = [
   "libcore_napi.dylib",
