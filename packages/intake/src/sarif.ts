@@ -142,19 +142,91 @@ export function parseStrictIntakeJson(
     }
   };
   const parseString = (): string => {
-    const start = pos;
-    pos += 1;
+    pos += 1; // opening '"'
+    let out = "";
     while (pos < rawText.length) {
       const ch = rawText[pos];
-      if (ch === "\\") {
-        pos += 2;
-        continue;
-      }
+      if (ch === undefined) break;
+      const code = ch.charCodeAt(0);
       if (ch === '"') {
         pos += 1;
-        return JSON.parse(rawText.slice(start, pos)) as string;
+        return out;
       }
-      pos += 1;
+      if (code < 0x20) {
+        throw new Error(`Unescaped control character in JSON string at ${pos}`);
+      }
+      if (ch === "\\") {
+        pos += 1;
+        const esc = rawText[pos];
+        if (esc === undefined) {
+          throw new Error("Unterminated escape sequence in JSON string");
+        }
+        pos += 1;
+        switch (esc) {
+          case '"':
+          case "\\":
+          case "/":
+            out += esc;
+            break;
+          case "b":
+            out += "\b";
+            break;
+          case "f":
+            out += "\f";
+            break;
+          case "n":
+            out += "\n";
+            break;
+          case "r":
+            out += "\r";
+            break;
+          case "t":
+            out += "\t";
+            break;
+          case "u": {
+            const hex = rawText.slice(pos, pos + 4);
+            if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+              throw new Error(`Invalid unicode escape '\\u${hex}'`);
+            }
+            pos += 4;
+            const unit = Number.parseInt(hex, 16);
+            if (unit >= 0xd800 && unit <= 0xdbff) {
+              if (!rawText.startsWith("\\u", pos)) {
+                throw new Error("Lone high UTF-16 surrogate rejected");
+              }
+              const lowHex = rawText.slice(pos + 2, pos + 6);
+              if (!/^[0-9a-fA-F]{4}$/.test(lowHex)) {
+                throw new Error("Invalid low UTF-16 surrogate escape");
+              }
+              const low = Number.parseInt(lowHex, 16);
+              if (low < 0xdc00 || low > 0xdfff) {
+                throw new Error("Invalid low UTF-16 surrogate range");
+              }
+              pos += 6;
+              out += String.fromCharCode(unit, low);
+            } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+              throw new Error("Lone low UTF-16 surrogate rejected");
+            } else {
+              out += String.fromCharCode(unit);
+            }
+            break;
+          }
+          default:
+            throw new Error(`Invalid escape sequence '\\${esc}'`);
+        }
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        const next = rawText.charCodeAt(pos + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) {
+          throw new Error("Lone high UTF-16 surrogate in JSON string rejected");
+        }
+        out += ch + (rawText[pos + 1] ?? "");
+        pos += 2;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        throw new Error("Lone low UTF-16 surrogate in JSON string rejected");
+      } else {
+        out += ch;
+        pos += 1;
+      }
     }
     throw new Error("Unterminated JSON string");
   };
@@ -310,6 +382,9 @@ export function normalizeSarifPath(
     }
     cleaned = slashIdx === -1 ? "" : afterScheme.slice(slashIdx);
     if (cleaned.length === 0) return null;
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) {
+    // Reject all non-file:// URI schemes (http:, https:, javascript:, data:, ftp:, file:relative, Windows drives).
+    return null;
   }
 
   let decoded = cleaned;
@@ -531,7 +606,17 @@ export function readRegularFileNoFollow(
       }
       chunks.push(Buffer.from(scratch.subarray(0, read)));
     }
-    return { ok: true, text: Buffer.concat(chunks, total).toString("utf8") };
+    const combined = Buffer.concat(chunks, total);
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: `${label} file is not valid UTF-8: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    return { ok: true, text };
   } catch (err: unknown) {
     return {
       ok: false,

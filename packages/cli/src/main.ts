@@ -6,7 +6,46 @@ import { initOperatorEnvironment } from "./config.js";
 import { loadCoreNapiAddon } from "./native.js";
 import { runVerifyBundleCommand, runVerifyOrScanAiPipeline } from "./pipeline.js";
 
-function parseFlags(args: readonly string[]): Map<string, string | true> {
+const ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  init: new Set(["config-dir", "state-dir"]),
+  verify: new Set([
+    "repo",
+    "rev",
+    "sarif",
+    "cve",
+    "source",
+    "advisory-file",
+    "config-dir",
+    "static-only",
+    "local-only",
+    "resume-attempt",
+    "out-dir",
+    "format",
+  ]),
+  "scan-ai": new Set([
+    "repo",
+    "rev",
+    "mcp-pins",
+    "mcp-declarations",
+    "config-dir",
+    "static-only",
+    "local-only",
+    "resume-attempt",
+    "out-dir",
+    "format",
+  ]),
+  "verify-bundle": new Set([
+    "bundle",
+    "trust-policy",
+    "expected-attempt",
+    "expected-candidate",
+    "expected-rev",
+    "expected-bundle-digest",
+  ]),
+};
+
+function parseFlags(command: string, args: readonly string[]): Map<string, string | true> {
+  const allowed = ALLOWED_FLAGS[command];
   const out = new Map<string, string | true>();
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
@@ -14,6 +53,9 @@ function parseFlags(args: readonly string[]): Map<string, string | true> {
       throw new Error(`Unexpected positional argument: '${token ?? ""}'`);
     }
     const name = token.slice(2);
+    if (allowed !== undefined && !allowed.has(name)) {
+      throw new Error(`Unknown flag '--${name}' for command '${command}'`);
+    }
     const next = args[i + 1];
     if (next !== undefined && !next.startsWith("--")) {
       out.set(name, next);
@@ -57,16 +99,20 @@ async function main(argv: readonly string[]): Promise<number> {
         "Lynceus v0.1 CLI",
         "Commands:",
         "  init          [--config-dir <dir>] [--state-dir <dir>]",
-        "  verify        --repo <path> --rev <rev> (--sarif <file> | --cve <id> | --source <osv|ghsa>) [--advisory-file <file>] [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown|sarif>]",
+        "  verify        --repo <path> --rev <rev> (--sarif <file> | --cve <id> | --source <osv|ghsa> --advisory-file <file>) [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown|sarif>]",
         "  scan-ai       --repo <path> --rev <rev> [--mcp-pins <file>] [--mcp-declarations <file>] [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown>]",
-        "  verify-bundle --bundle <path> --trust-policy <file> [--expected-attempt <id>] [--expected-rev <sha>]",
+        "  verify-bundle --bundle <dir> --trust-policy <file> [--expected-attempt <id>] [--expected-candidate <id>] [--expected-rev <sha>] [--expected-bundle-digest <sha256>]",
         "",
       ].join("\n"),
     );
     return 0;
   }
 
-  const flags = parseFlags(rest);
+  if (ALLOWED_FLAGS[command] === undefined) {
+    throw new Error(`Unknown command '${command}'. Valid v0.1 commands: init, verify, scan-ai, verify-bundle`);
+  }
+
+  const flags = parseFlags(command, rest);
   switch (command) {
     case "init": {
       const addon = loadCoreNapiAddon();
@@ -92,6 +138,14 @@ async function main(argv: readonly string[]): Promise<number> {
         sourceRaw === "osv" || sourceRaw === "ghsa" ? sourceRaw : undefined;
       if (sourceRaw !== undefined && source === undefined) {
         throw new Error("--source must be 'osv' or 'ghsa'");
+      }
+      if (advisoryFile !== undefined && source === undefined) {
+        throw new Error("--advisory-file requires --source <osv|ghsa>");
+      }
+      if (source !== undefined && advisoryFile === undefined && cveId === undefined && sarifPath === undefined) {
+        throw new Error(
+          `Live remote --source '${source}' HTTP intake is planned for v0.1.1; pass --advisory-file <file> with --source ${source} (or use --sarif / --cve)`,
+        );
       }
       const formatRaw = getStringFlag(flags, "format") ?? "json";
       if (formatRaw !== "json" && formatRaw !== "markdown" && formatRaw !== "sarif") {
@@ -147,12 +201,16 @@ async function main(argv: readonly string[]): Promise<number> {
       const bundleDir = requireStringFlag(flags, "bundle");
       const trustPolicyPath = requireStringFlag(flags, "trust-policy");
       const expectedAttemptId = getStringFlag(flags, "expected-attempt");
+      const expectedCandidateId = getStringFlag(flags, "expected-candidate");
       const expectedRev = getStringFlag(flags, "expected-rev");
+      const expectedBundleDigest = getStringFlag(flags, "expected-bundle-digest");
       const outcome = runVerifyBundleCommand({
         bundleDir,
         trustPolicyPath,
         ...(expectedAttemptId !== undefined ? { expectedAttemptId } : {}),
+        ...(expectedCandidateId !== undefined ? { expectedCandidateId } : {}),
         ...(expectedRev !== undefined ? { expectedRev } : {}),
+        ...(expectedBundleDigest !== undefined ? { expectedBundleDigest } : {}),
       });
       process.stdout.write(`${JSON.stringify(outcome, null, 2)}\n`);
       return outcome.valid ? 0 : 2;

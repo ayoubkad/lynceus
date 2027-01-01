@@ -225,6 +225,7 @@ interface CandidateWorkItem {
   readonly candidate: ResolvedCandidateJson;
   readonly source_record_digest: string;
   readonly sarif_key?: string;
+  readonly summary_text?: string;
   readonly extra_caveats: readonly {
     readonly code: string;
     readonly subject: string;
@@ -276,6 +277,7 @@ function executeCandidatePipeline(params: {
   readonly outDir: string | undefined;
   readonly staticOnly: boolean;
   readonly summariesDigest: string;
+  readonly indexDigest: string;
   readonly mcpIncidents: readonly string[];
   readonly extraIncidents: readonly string[];
   readonly routingRecord: Record<string, unknown> | null;
@@ -292,6 +294,7 @@ function executeCandidatePipeline(params: {
     outDir,
     staticOnly,
     summariesDigest,
+    indexDigest,
     mcpIncidents,
     extraIncidents,
     routingRecord,
@@ -351,6 +354,45 @@ function executeCandidatePipeline(params: {
     content_utf8: string;
     origins: string[];
   }> = [];
+  const addedExtraIds = new Set<string>();
+  const addExtraArtifact = (id: string, kind: string, contentUtf8: string, origins: string[]): void => {
+    if (addedExtraIds.has(id)) return;
+    addedExtraIds.add(id);
+    extraArtifacts.push({ id, kind, content_utf8: contentUtf8, origins });
+  };
+  // Materialize the manifest, index, and graph evidence artifacts referenced by coverage_report (D5).
+  addExtraArtifact(
+    `ev-manifest-${session.baseTreeDigest.slice(0, 12)}`,
+    "StaticEvidence",
+    JSON.stringify({
+      kind: "manifest_evidence",
+      repo_revision: session.repoRevision,
+      base_tree_digest: session.baseTreeDigest,
+      entries_digest: sha256Hex(session.listManifestEntries()),
+    }),
+    ["UntrustedRepo"],
+  );
+  addExtraArtifact(
+    `ev-index-${indexDigest.slice(0, 12)}`,
+    "StaticEvidence",
+    JSON.stringify({
+      kind: "index_evidence",
+      index_digest: indexDigest,
+      summaries_digest: summariesDigest,
+      inventory_digest: sha256Hex(session.getIndexInventory()),
+    }),
+    ["UntrustedRepo"],
+  );
+  addExtraArtifact(
+    `ev-graph-${covEval.graph_digest.slice(0, 12)}`,
+    "StaticEvidence",
+    JSON.stringify({
+      kind: "graph_evidence",
+      graph_digest: covEval.graph_digest,
+      reconciled: covEval.reconciled,
+    }),
+    ["UntrustedRepo"],
+  );
   const facts: Array<Record<string, unknown>> = [];
   const validatedPathIds: string[][] = covEval.paths.map((p) => [...p.symbol_chain]);
 
@@ -374,12 +416,7 @@ function executeCandidatePipeline(params: {
   } else if (hasFeasibleStaticPath) {
     const witnessId = `static-witness-${cand.candidate_id}`;
     const firstFeasible = covEval.paths.find((p) => p.is_feasible_static);
-    extraArtifacts.push({
-      id: witnessId,
-      kind: "StaticEvidence",
-      content_utf8: JSON.stringify(firstFeasible),
-      origins: ["UntrustedRepo"],
-    });
+    addExtraArtifact(witnessId, "StaticEvidence", JSON.stringify(firstFeasible), ["UntrustedRepo"]);
     facts.push({
       attempt_id: attemptId,
       candidate_id: cand.candidate_id,
@@ -402,12 +439,7 @@ function executeCandidatePipeline(params: {
   }> = [];
   if (item.extra_caveats.length > 0) {
     const caveatArtId = `caveat-ev-${cand.candidate_id}`;
-    extraArtifacts.push({
-      id: caveatArtId,
-      kind: "StaticEvidence",
-      content_utf8: JSON.stringify(item.extra_caveats),
-      origins: ["UntrustedIntel"],
-    });
+    addExtraArtifact(caveatArtId, "StaticEvidence", JSON.stringify(item.extra_caveats), ["UntrustedIntel"]);
     for (const c of item.extra_caveats) {
       caveats.push({
         code: c.code,
@@ -658,6 +690,7 @@ function executeCandidatePipeline(params: {
     remediation: decision.remediation,
     bundle_digest: loaded.bundle_digest,
     bundle_dir: bundleDir,
+    ...(item.summary_text !== undefined ? { summary_text: item.summary_text } : {}),
   };
 }
 
@@ -702,7 +735,10 @@ export async function runVerifyOrScanAiPipeline(
 
   const session = addon.RepoSessionBridge.openTrustedRepo(opts.repoPath, opts.rev, snapshotRoot);
   try {
-    session.indexAndAnalyze(config.state_dir, summariesDigest);
+    const indexRes = JSON.parse(
+      session.indexAndAnalyze(config.state_dir, summariesDigest),
+    ) as { index_digest: string };
+    const indexDigest = indexRes.index_digest;
     const workItems: CandidateWorkItem[] = [];
     const mcpPinChecks: Record<string, unknown>[] = [];
     const mcpIncidents: string[] = [];
@@ -746,6 +782,7 @@ export async function runVerifyOrScanAiPipeline(
               candidate,
               source_record_digest: sourceSarif.source_record_digest,
               sarif_key: `${finding.run_index}:${finding.result_index}`,
+              summary_text: finding.message_text,
               extra_caveats: [],
             });
           }
@@ -1091,6 +1128,7 @@ export async function runVerifyOrScanAiPipeline(
         outDir: opts.outDir,
         staticOnly: opts.staticOnly,
         summariesDigest,
+        indexDigest,
         mcpIncidents,
         extraIncidents: dynamicIncidentsByCandidate.get(candidateKey) ?? [],
         routingRecord,
@@ -1252,16 +1290,60 @@ export function runVerifyBundleCommand(opts: VerifyBundleCommandOptions): Verify
     expectedAttempt = pm["attempt_id"];
   }
 
-  const rawResult = policy.verifyBundleOffline(
-    manifestJson,
-    sealJson,
-    JSON.stringify(trustPolicy),
-    artifactsRoot,
-    expectedAttempt,
-    opts.expectedCandidateId ?? null,
-    opts.expectedRev ?? null,
-    opts.expectedBundleDigest ?? null,
-  );
+  if (opts.expectedAttemptId !== undefined && opts.expectedAttemptId.trim().length === 0) {
+    return {
+      valid: false,
+      status: "InvalidEvidence",
+      reason: "IdentityMismatch(malformed --expected-attempt)",
+    };
+  }
+  if (opts.expectedCandidateId !== undefined && opts.expectedCandidateId.trim().length === 0) {
+    return {
+      valid: false,
+      status: "InvalidEvidence",
+      reason: "IdentityMismatch(malformed --expected-candidate)",
+    };
+  }
+  if (
+    opts.expectedRev !== undefined &&
+    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(opts.expectedRev)
+  ) {
+    return {
+      valid: false,
+      status: "InvalidEvidence",
+      reason: "IdentityMismatch(malformed --expected-rev; expected 40 or 64 lowercase hex)",
+    };
+  }
+  if (
+    opts.expectedBundleDigest !== undefined &&
+    !/^[0-9a-f]{64}$/.test(opts.expectedBundleDigest)
+  ) {
+    return {
+      valid: false,
+      status: "InvalidEvidence",
+      reason: "IdentityMismatch(malformed --expected-bundle-digest; expected 64 lowercase hex)",
+    };
+  }
+
+  let rawResult: string;
+  try {
+    rawResult = policy.verifyBundleOffline(
+      manifestJson,
+      sealJson,
+      JSON.stringify(trustPolicy),
+      artifactsRoot,
+      expectedAttempt,
+      opts.expectedCandidateId ?? null,
+      opts.expectedRev ?? null,
+      opts.expectedBundleDigest ?? null,
+    );
+  } catch (err: unknown) {
+    return {
+      valid: false,
+      status: "InvalidEvidence",
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
   const parsed = JSON.parse(rawResult) as {
     valid: boolean;
     verdict?: string;

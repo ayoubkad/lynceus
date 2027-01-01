@@ -182,6 +182,30 @@ export default [
           name: "Bun",
           message: "Runtime globals are forbidden in packages/agent-runtime (§3.1).",
         },
+        {
+          name: "frames",
+          message: "Ambient window/frame globals are forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "top",
+          message: "Ambient window/top globals are forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "parent",
+          message: "Ambient window/parent globals are forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "Buffer",
+          message: "Node.js Buffer is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "Reflect",
+          message: "Reflect is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          name: "Date",
+          message: "Ambient non-deterministic Date is forbidden in packages/agent-runtime; inject clock_ms().",
+        },
       ],
       "no-restricted-properties": [
         "error",
@@ -238,6 +262,41 @@ export default [
           property: "fetch",
           message: "Direct network I/O is forbidden in packages/agent-runtime (§3.1).",
         },
+        {
+          object: "Object",
+          property: "getOwnPropertyDescriptor",
+          message: "Object.getOwnPropertyDescriptor is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "Object",
+          property: "getOwnPropertyDescriptors",
+          message: "Object.getOwnPropertyDescriptors is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "Math",
+          property: "random",
+          message: "Non-deterministic Math.random is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "globalThis",
+          property: "frames",
+          message: "Ambient global access is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "globalThis",
+          property: "top",
+          message: "Ambient global access is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "globalThis",
+          property: "parent",
+          message: "Ambient global access is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          object: "globalThis",
+          property: "Buffer",
+          message: "Node.js Buffer is forbidden in packages/agent-runtime (§3.1).",
+        },
       ],
       "no-restricted-syntax": [
         "error",
@@ -266,38 +325,93 @@ export default [
         },
         {
           selector:
-            "MemberExpression[computed=true][object.name=/^(globalThis|global|self|window)$/]",
+            "MemberExpression[computed=true][object.name=/^(globalThis|global|self|window|frames|top|parent)$/]",
           message:
             "Computed member access on global objects is forbidden in packages/agent-runtime (§3.1).",
         },
         {
+          selector: "MemberExpression[property.name='constructor']",
+          message:
+            "Accessing .constructor is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector: "MemberExpression[computed=true][property.value='constructor']",
+          message:
+            "Computed ['constructor'] access is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector: "Identifier[name='Reflect']",
+          message:
+            "Reflect is forbidden in packages/agent-runtime (prevents aliasing/destructuring escapes, §3.1).",
+        },
+        {
+          selector: "Identifier[name='Buffer']",
+          message:
+            "Buffer is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector: "MetaProperty[meta.name='import']",
+          message:
+            "import.meta is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
           selector:
-            "VariableDeclarator[init.name=/^(globalThis|global|self|window)$/]",
+            "MemberExpression[object.name='Object'][computed=true][property.value=/^(getOwnPropertyDescriptor|getOwnPropertyDescriptors)$/]",
+          message:
+            "Computed Object.getOwnPropertyDescriptor(s) access is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "MemberExpression[object.name='Math'][computed=true][property.value='random']",
+          message:
+            "Computed Math['random'] access is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "TSAsExpression > Identifier[name=/^(globalThis|global|self|window|frames|top|parent)$/]",
+          message:
+            "Type-asserting global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "TSSatisfiesExpression > Identifier[name=/^(globalThis|global|self|window|frames|top|parent)$/]",
+          message:
+            "Type-narrowing global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "TSTypeAssertion > Identifier[name=/^(globalThis|global|self|window|frames|top|parent)$/]",
+          message:
+            "Type-asserting global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "ConditionalExpression[consequent.name=/^(globalThis|global|self|window|frames|top|parent)$/]",
+          message:
+            "Conditional access to global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "ConditionalExpression[alternate.name=/^(globalThis|global|self|window|frames|top|parent)$/]",
+          message:
+            "Conditional access to global objects is forbidden in packages/agent-runtime (§3.1).",
+        },
+        {
+          selector:
+            "VariableDeclarator[init.name=/^(globalThis|global|self|window|frames|top|parent)$/]",
           message:
             "Aliasing global objects is forbidden in packages/agent-runtime (§3.1).",
         },
         {
           selector:
-            "AssignmentExpression[right.name=/^(globalThis|global|self|window)$/]",
+            "AssignmentExpression[right.name=/^(globalThis|global|self|window|frames|top|parent)$/]",
           message:
             "Aliasing global objects is forbidden in packages/agent-runtime (§3.1).",
         },
         {
-          selector: "Property[value.name=/^(globalThis|global|self|window)$/]",
+          selector: "Property[value.name=/^(globalThis|global|self|window|frames|top|parent)$/]",
           message:
             "Aliasing global objects is forbidden in packages/agent-runtime (§3.1).",
-        },
-        {
-          selector:
-            "CallExpression[callee.object.name='Reflect'][callee.property.name=/^(get|apply|construct)$/] Identifier[name=/^(globalThis|global|self|window)$/]",
-          message:
-            "Reflect access on global objects is forbidden in packages/agent-runtime (§3.1).",
-        },
-        {
-          selector:
-            "CallExpression[callee.object.name='Reflect'][callee.property.value=/^(get|apply|construct)$/] Identifier[name=/^(globalThis|global|self|window)$/]",
-          message:
-            "Computed Reflect access on global objects is forbidden in packages/agent-runtime (§3.1).",
         },
       ],
     },

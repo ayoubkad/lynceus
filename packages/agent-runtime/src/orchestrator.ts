@@ -35,6 +35,7 @@ import type {
 
 /** Hard cap from §5.2 & X-03: at most 2 repairs after the initial response (3 attempts total). */
 export const MAX_REPAIRS_AFTER_INITIAL = 2;
+const MAX_U32_TOKENS = 4_294_967_295;
 
 export interface RoleRunInput {
   readonly route: RoleRouteSpec;
@@ -294,7 +295,8 @@ export async function runRoleWithBoundedRepair(
         result.code === "AuthorizationDenied" ||
         result.code === "LocalOnlyBlocked" ||
         result.code === "ProxyBlocked" ||
-        result.code === "RedirectBlocked"
+        result.code === "RedirectBlocked" ||
+        result.code === "RedactionBlocked"
       ) {
         return {
           ok: false,
@@ -312,7 +314,14 @@ export async function runRoleWithBoundedRepair(
     }
 
     const usage = result.response.usage;
-    const totalUsage = usage === null ? null : usage.input_tokens + usage.output_tokens;
+    const combinedUsage = usage === null ? null : usage.input_tokens + usage.output_tokens;
+    const totalUsage =
+      combinedUsage !== null &&
+      Number.isInteger(combinedUsage) &&
+      combinedUsage >= 0 &&
+      combinedUsage <= MAX_U32_TOKENS
+        ? combinedUsage
+        : null;
     await deps.budget.settleTokens(reservation.ticket_id, totalUsage);
 
     const extracted = extractToolCalls(input.route.role, result.response);
@@ -347,12 +356,23 @@ export async function runRoleWithBoundedRepair(
           preserve_independent_witnesses: true,
         };
       }
-      let deniedReason: string | null = null;
+      // Atomic batch validation: validate EVERY tool call in the batch before executing ANY.
       for (const call of extracted.calls) {
         if (!allowedTools.includes(call.tool)) {
-          deniedReason = `Tool '${call.tool}' not permitted for role '${input.route.role}'`;
-          break;
+          return {
+            ok: false,
+            code: "CapabilityDenied",
+            obligation_stopped: input.obligation_name,
+            reason: `Tool '${call.tool}' not permitted for role '${input.route.role}'`,
+            attempts_used: attemptsUsed,
+            repairs_used: Math.max(0, attemptsUsed - 1),
+            delegate_to_rust_decision: true,
+            preserve_independent_witnesses: true,
+          };
         }
+      }
+      let deniedReason: string | null = null;
+      for (const call of extracted.calls) {
         const toolCtx: ToolExecutionContext = {
           grant_id: input.grant_id,
           role: input.route.role,

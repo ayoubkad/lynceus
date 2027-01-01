@@ -31,6 +31,7 @@ export interface ExportedCandidateResult {
   readonly remediation: readonly Record<string, unknown>[];
   readonly bundle_digest: string | null;
   readonly bundle_dir: string | null;
+  readonly summary_text?: string;
   readonly error_reason?: string;
 }
 
@@ -96,6 +97,9 @@ export function renderSanitizedMarkdown(
     lines.push(`- **Technical status:** ${clean(r.technical_status)}`);
     lines.push(`- **Verdict:** ${clean(r.verdict ?? "none")} (advisory=${String(r.advisory ?? false)})`);
     lines.push(`- **Rule:** ${clean(r.decision_rule_id ?? "none")}`);
+    if (r.summary_text !== undefined && r.summary_text.length > 0) {
+      lines.push(`- **Summary:** ${clean(r.summary_text)}`);
+    }
     lines.push(`- **Coverage:** ${clean(r.coverage_status ?? "unknown")}`);
     lines.push(`- **Review required:** ${String(r.review_required)}`);
     lines.push(`- **Caveats:** ${r.caveats.length}`);

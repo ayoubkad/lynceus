@@ -83,7 +83,11 @@ export interface PolicyEngineBridgeHandle {
   createAttempt(ledgerPath: string, attemptId: string, maxSealRetries: number): string;
   loadAttemptState(ledgerPath: string, attemptId: string): string;
   submitTransition(ledgerPath: string, envelopeJson: string, guardsJson: string): string;
-  evaluateDecision(inputJson: string): string;
+  evaluateDecision(
+    inputJson: string,
+    ledgerPath?: string | null,
+    casRoot?: string | null,
+  ): string;
   sealAndPublish(requestJson: string): string;
   loadSealedBundle(ledgerPath: string, casRoot: string, attemptId: string): string;
   recoverAttempt(requestJson: string): string;

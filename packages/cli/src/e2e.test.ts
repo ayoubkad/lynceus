@@ -336,7 +336,9 @@ test("E2E: verify --static-only --local-only produces offline-verifiable bundles
       "markdown",
     ]);
     assert.equal(mdRun.status, 0, mdRun.stderr);
+    assert.ok(mdRun.stdout.includes("Dead alert"), `expected finding summary in Markdown: ${mdRun.stdout}`);
     assert.ok(!mdRun.stdout.includes("<script>"));
+    assert.ok(!mdRun.stdout.includes("alert(1)"));
     assert.ok(!mdRun.stdout.includes("evil.example/p.png"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -736,6 +738,14 @@ test("E2E X-07 & X-09: hard subprocess SIGKILL before final commit leaves 0 visi
           },
           coverage_report: covReport,
           budgets: { max_steps: 0, used_steps: 0 },
+          extra_artifacts: [
+            {
+              id: "ev-1",
+              kind: "StaticEvidence",
+              content_utf8: '{"note":"interrupted"}',
+              origins: ["UntrustedRepo"],
+            },
+          ],
         }),
       ),
     ) as { bundle_digest: string; manifest_json: string; seal_json: string };

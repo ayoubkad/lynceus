@@ -31,11 +31,14 @@ import {
   parseGhsaAdvisory,
   parseOsvAdvisory,
   parseStrictIntakeJson,
+  readRegularFileNoFollow,
 } from "@lynceus/intake";
 import {
   AuthorizedModelTransport,
+  buildProviderPayloadObject,
   computeAuthorizedRequestDigest,
   parseProviderResponse,
+  readBoundedResponseBytes,
   sha256Hex,
   validateDestinationUrl,
   type DestinationConfig,
@@ -831,7 +834,8 @@ test("A-11: scan-ai rejects symlinked and duplicate-key --mcp-declarations", () 
       "scan-ai", "--repo", repo, "--rev", rev, "--mcp-pins", pinsPath,
       "--mcp-declarations", symDecl, "--config-dir", cfg, "--static-only", "--local-only",
     ]);
-    assert.notEqual(symRes.status, 0);
+    assert.equal(symRes.status, 1);
+    assert.match(symRes.stderr, /symlink/i);
 
     const dupDecl = path.join(tmp, "dup-decl.json");
     fs.writeFileSync(
@@ -843,7 +847,7 @@ test("A-11: scan-ai rejects symlinked and duplicate-key --mcp-declarations", () 
       "scan-ai", "--repo", repo, "--rev", rev, "--mcp-pins", pinsPath,
       "--mcp-declarations", dupDecl, "--config-dir", cfg, "--static-only", "--local-only",
     ]);
-    assert.notEqual(dupRes.status, 0);
+    assert.equal(dupRes.status, 1);
     assert.match(dupRes.stderr, /Duplicate JSON object key/i);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1063,7 +1067,7 @@ test("A-20: verify rejects --format sarif without --sarif and normalizes symlink
       "verify", "--repo", realRepo, "--rev", rev, "--cve", "CVE-2026-0001",
       "--config-dir", cfg, "--static-only", "--local-only", "--format", "sarif",
     ]);
-    assert.notEqual(noSarif.status, 0);
+    assert.equal(noSarif.status, 1);
     assert.match(noSarif.stderr, /sarif/i);
 
     const realBase = fs.realpathSync(realRepo);
@@ -1114,12 +1118,17 @@ test("A-21a: all workspace package.json files declare MIT license", () => {
 test("A-21b: scripts/copy-native.mjs supports --release flag", () => {
   const script = fs.readFileSync(COPY_NATIVE_SCRIPT, "utf8");
   assert.match(script, /--release/);
-  // Running with --release against missing target/release fails mentioning target/release (not target/debug).
+  const ext = process.platform === "darwin" ? "dylib" : process.platform === "win32" ? "dll" : "so";
+  const prefix = process.platform === "win32" ? "" : "lib";
+  const releaseArtifact = path.join(REPO_ROOT, "target", "release", `${prefix}core_napi.${ext}`);
+  const hasReleaseBuild = fs.existsSync(releaseArtifact);
   const out = spawnSync(process.execPath, [COPY_NATIVE_SCRIPT, "--release"], { encoding: "utf8" });
-  if (out.status !== 0) {
-    assert.match(out.stderr, /target\/release/);
-  } else {
+  if (hasReleaseBuild) {
+    assert.equal(out.status, 0, out.stderr);
     assert.match(out.stdout, /target\/release/);
+  } else {
+    assert.equal(out.status, 1, `expected exit 1 when release artifact is absent, got ${out.status}`);
+    assert.match(out.stderr, /target\/release/);
   }
 });
 
@@ -1164,10 +1173,352 @@ test("A-21d: verify exits non-zero when a candidate fails sealing or has Invalid
       "verify", "--repo", repo, "--rev", rev, "--sarif", sarifPath,
       "--config-dir", cfg, "--static-only", "--local-only",
     ]);
-    assert.notEqual(out.status, 0, `expected non-zero exit code on InvalidEvidence, got 0: ${out.stdout}`);
-    // Ensure SHA-256 helper import sanity.
-    assert.equal(createHash("sha256").update("").digest("hex").length, 64);
-    assert.equal(typeof loadCoreNapiAddon, "function");
+    assert.equal(out.status, 2, `expected exit code 2 on InvalidEvidence, got ${out.status}: ${out.stdout}`);
+    const parsedOut = JSON.parse(out.stdout) as { results: Array<{ technical_status: string }> };
+    assert.equal(parsedOut.results[0]?.technical_status, "InvalidEvidence");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// --- Wave 4B RED regression tests (Parts 2, 3, 4) ---
+
+test("Wave 4B Part 2: intake rejects invalid UTF-8, lone UTF-16 surrogates, and non-file URI schemes", () => {
+  const tmp = createTempDir("lynceus-w4b-intake-");
+  try {
+    // 1. Fatal UTF-8 decoding in readRegularFileNoFollow.
+    const badUtf8 = path.join(tmp, "bad.sarif");
+    fs.writeFileSync(badUtf8, Buffer.from([0x7b, 0x22, 0xff, 0xfe, 0x22, 0x7d]));
+    const loaded = readRegularFileNoFollow(badUtf8, 4096, "SARIF");
+    assert.equal(loaded.ok, false, "invalid UTF-8 bytes must fail closed");
+
+    // 2. Lone UTF-16 surrogates rejected by manual parseString without JSON.parse.
+    for (const badJson of [
+      '{"k":"\\uD800"}',
+      '{"k":"\\uDC00"}',
+      '{"k":"\\uD800abc"}',
+      '{"k":"\\uD800\\u0041"}',
+    ]) {
+      const parsed = parseStrictIntakeJson(badJson, 4096);
+      assert.equal(parsed.ok, false, `lone surrogate should be rejected: ${badJson}`);
+    }
+    const validPair = parseStrictIntakeJson('{"k":"\\uD83D\\uDE00"}', 4096);
+    assert.equal(validPair.ok, true);
+    assert.equal((validPair.value as { k: string }).k, "\u{1F600}");
+
+    // 3. Non-file URI schemes rejected in normalizeSarifPath.
+    for (const badUri of [
+      "http://evil.example/src/app.py",
+      "https://evil.example/src/app.py",
+      "javascript:alert(1)",
+      "data:text/plain,app.py",
+      "ftp://evil.example/app.py",
+      "file:relative/app.py",
+    ]) {
+      assert.equal(normalizeSarifPath(badUri), null, `expected scheme rejected: ${badUri}`);
+    }
+    assert.equal(normalizeSarifPath("file:///repo/app.py", "/repo"), "app.py");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Wave 4B Part 3: model-transport stream error handling, pre-auth timeout/size guards, and Google model_id binding", async () => {
+  // 1. readBoundedResponseBytes catches stream errors and returns typed InvalidProviderResponse.
+  const failingStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error("boom stream"));
+    },
+  });
+  const streamRes = await readBoundedResponseBytes(new Response(failingStream), 1024);
+  assert.equal(streamRes.ok, false);
+  assert.equal((streamRes as { code?: string }).code, "InvalidProviderResponse");
+
+  // 2. Invalid timeout_ms rejected BEFORE consuming single-use nonce.
+  let consumedCount = 0;
+  const dest: DestinationConfig = {
+    id: "local-o",
+    provider: "local_openai_compat",
+    endpoint_url: "http://127.0.0.1:11434/v1/chat/completions",
+    model_family: "local",
+    is_local_loopback: true,
+  };
+  const redactor = {
+    redactSecrets: (raw: string) => {
+      const dg = sha256Hex(Buffer.from(raw, "utf8"));
+      return {
+        redacted_text: raw,
+        raw_digest: dg,
+        redacted_digest: dg,
+        redaction_count: 0,
+        required_evidence_destroyed: false,
+        truncated: false,
+      };
+    },
+  };
+  const transport = new AuthorizedModelTransport({
+    destinations: new Map([[dest.id, dest]]),
+    authConsumer: {
+      consumeSingleUseAuth: () => {
+        consumedCount += 1;
+        return true;
+      },
+    },
+    redactor,
+    localOnly: true,
+    clockMs: () => 100,
+    fetchImpl: async () => {
+      throw new Error("must not fetch on invalid timeout or oversized request");
+    },
+  });
+  const baseReq = {
+    role: "investigator" as const,
+    destination_id: dest.id,
+    model_id: "qwen",
+    tool_mode: "json-action" as const,
+    system_prompt: "sys",
+    user_payload: "hello",
+    allowed_tools: [] as const,
+    max_output_tokens: 64,
+    timeout_ms: Number.NaN,
+  };
+  const dg = computeAuthorizedRequestDigest(dest, baseReq, redactor).payload_digest_hex;
+  for (const badTimeout of [Number.NaN, 0, -50, Number.POSITIVE_INFINITY]) {
+    const res = await transport.invoke({
+      ...baseReq,
+      timeout_ms: badTimeout,
+      auth_envelope: {
+        operation: "ModelCall",
+        destination: dest.endpoint_url,
+        method: "POST",
+        session_id: "sess-1" as SessionId,
+        payload_digest: dg as Sha256Digest,
+        nonce: `n-${String(badTimeout)}`,
+        expires_at_ms: 5000,
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(consumedCount, 0, `timeout ${badTimeout} must not consume nonce`);
+  }
+
+  // 3. Outbound request body byte cap enforced before consuming nonce.
+  const hugeReq = {
+    ...baseReq,
+    timeout_ms: 1000,
+    user_payload: "a".repeat(3 * 1024 * 1024),
+  };
+  const hugeDg = computeAuthorizedRequestDigest(dest, hugeReq, redactor).payload_digest_hex;
+  const hugeRes = await transport.invoke({
+    ...hugeReq,
+    auth_envelope: {
+      operation: "ModelCall",
+      destination: dest.endpoint_url,
+      method: "POST",
+      session_id: "sess-1" as SessionId,
+      payload_digest: hugeDg as Sha256Digest,
+      nonce: "n-huge",
+      expires_at_ms: 5000,
+    },
+  });
+  assert.equal(hugeRes.ok, false);
+  assert.equal(consumedCount, 0, "oversized outbound body must not consume nonce");
+
+  // 4. Google payload/digest binds model_id.
+  const gDest: DestinationConfig = {
+    id: "g-1",
+    provider: "google",
+    endpoint_url: "http://127.0.0.1:11434/v1beta/generate",
+    model_family: "gemini",
+    is_local_loopback: true,
+  };
+  const gA = computeAuthorizedRequestDigest(gDest, { ...baseReq, timeout_ms: 1000, model_id: "gemini-a" }, redactor);
+  const gB = computeAuthorizedRequestDigest(gDest, { ...baseReq, timeout_ms: 1000, model_id: "gemini-b" }, redactor);
+  assert.notEqual(gA.payload_digest_hex, gB.payload_digest_hex, "Google digest must bind model_id");
+  assert.equal(buildProviderPayloadObject("google", { ...baseReq, timeout_ms: 1000, model_id: "gemini-a", auth_envelope: { operation: "ModelCall", destination: gDest.endpoint_url, method: "POST", session_id: "s" as SessionId, payload_digest: gA.payload_digest_hex as Sha256Digest, nonce: "n", expires_at_ms: 5000 } })["model"], "gemini-a");
+});
+
+test("Wave 4B Part 3: orchestrator enforces u32::MAX sum, stops on RedactionBlocked, and validates tool batches atomically", async () => {
+  const settledValues: Array<number | null> = [];
+  let executedCalls = 0;
+  let invokeCount = 0;
+  const baseInput = {
+    route: {
+      role: "investigator" as const,
+      provider: "local_openai_compat" as const,
+      model_id: "m1",
+      model_family: "fam-a",
+      tool_mode: "native" as const,
+      destination_id: "http://127.0.0.1:11434/v1/chat/completions",
+    },
+    session_id: "sess-o" as SessionId,
+    attempt_id: "att-o" as AttemptId,
+    revision: "a".repeat(40) as GitCommitSha,
+    grant_id: "grant-inv",
+    obligation_name: "obs",
+    system_prompt: "sys",
+    user_payload: "payload",
+    input_origins: ["UntrustedRepo"] as const,
+    reserved_tokens_per_attempt: 100,
+    max_output_tokens: 128,
+    timeout_ms: 1000,
+    clock_ms: () => 100,
+  };
+  const deps = {
+    budget: {
+      reserveStepAndTokens: async () => ({
+        ok: true as const,
+        ticket_id: "t-1",
+        reserved_tokens: 100,
+        used_steps: 1,
+        accounted_tokens: 100,
+      }),
+      settleTokens: async (_t: string, attested: number | null) => {
+        settledValues.push(attested);
+      },
+    },
+    tools: {
+      executeAuthorizedTool: async () => {
+        executedCalls += 1;
+        return {
+          ok: true as const,
+          tool: "read_symbol_slice" as const,
+          payload_json: "{}",
+          origins: ["UntrustedRepo" as const],
+        };
+      },
+    },
+    auth_issuer: {
+      issueModelCallAuth: async () => ({
+        operation: "ModelCall" as const,
+        destination: "http://127.0.0.1:11434/v1/chat/completions",
+        method: "POST" as const,
+        session_id: "sess-o" as SessionId,
+        payload_digest: "0".repeat(64) as Sha256Digest,
+        nonce: "n",
+        expires_at_ms: 5000,
+      }),
+    },
+  };
+
+  // 1. RedactionBlocked stops immediately (1 attempt, zero repairs).
+  const redOut = await runRoleWithBoundedRepair(baseInput, {
+    ...deps,
+    model: {
+      invoke: async () => {
+        invokeCount += 1;
+        return { ok: false, code: "RedactionBlocked", reason: "structured field destroyed" };
+      },
+    },
+  });
+  assert.equal(redOut.ok, false);
+  assert.equal(invokeCount, 1, "RedactionBlocked must stop immediately without repair retries");
+
+  // 2. Combined token usage exceeding u32::MAX settles null (retaining conservative reservation).
+  settledValues.length = 0;
+  await runRoleWithBoundedRepair(baseInput, {
+    ...deps,
+    model: {
+      invoke: async () => ({
+        ok: true,
+        response: {
+          provider: "local_openai_compat",
+          model_id: "m1",
+          model_family: "fam-a",
+          raw_text: JSON.stringify({
+            role: "investigator",
+            hypothesis_summary: "ok",
+            cited_symbol_ids: ["sym-1"],
+            start_line: 1,
+            end_line: 2,
+          }),
+          tool_calls: [],
+          usage: { input_tokens: 4_000_000_000, output_tokens: 500_000_000 },
+        },
+      }),
+    },
+  });
+  assert.equal(settledValues[0], null, "combined usage > u32::MAX must settle null");
+
+  // 3. Atomic batch validation: [allowed_tool, disallowed_tool] must execute 0 tools.
+  executedCalls = 0;
+  const batchOut = await runRoleWithBoundedRepair(baseInput, {
+    ...deps,
+    model: {
+      invoke: async () => ({
+        ok: true,
+        response: {
+          provider: "local_openai_compat",
+          model_id: "m1",
+          model_family: "fam-a",
+          raw_text: null,
+          tool_calls: [
+            {
+              id: "c1",
+              name: "read_symbol_slice",
+              arguments_json: '{"tool":"read_symbol_slice","symbol_id":"sym-1","start_line":1,"end_line":2,"max_bytes":100}',
+            },
+            {
+              id: "c2",
+              name: "propose_patch",
+              arguments_json: '{"tool":"propose_patch","unified_diff":"--- a/a.py\\n+++ b/a.py\\n","allowed_paths":["a.py"]}',
+            },
+          ],
+          usage: { input_tokens: 5, output_tokens: 5 },
+        },
+      }),
+    },
+  });
+  assert.equal(batchOut.ok, false);
+  assert.equal(batchOut.code, "CapabilityDenied");
+  assert.equal(executedCalls, 0, "atomic batch validation must execute zero tools when any call is denied");
+});
+
+test("Wave 4B Part 3: CLI rejects unknown flags, --source without --advisory-file, exposes verify-bundle flags with exit 2, and init uses O_EXCL|O_NOFOLLOW", () => {
+  const tmp = createTempDir("lynceus-w4b-cli-");
+  try {
+    const cfg = path.join(tmp, "cfg");
+    assert.equal(runCli(["init", "--config-dir", cfg]).status, 0);
+    const tp = path.join(cfg, "trust-policy.json");
+
+    // 1. Unknown flag rejected with exit 1.
+    const unk = runCli(["verify-bundle", "--bundle", tmp, "--trust-policy", tp, "--pubkey", "x"]);
+    assert.equal(unk.status, 1);
+    assert.match(unk.stderr, /unknown flag.*pubkey/i);
+
+    // 2. --source osv without --advisory-file fails with exit 1 and actionable message.
+    const srcOnly = runCli(["verify", "--repo", tmp, "--rev", "HEAD", "--source", "osv", "--static-only"]);
+    assert.equal(srcOnly.status, 1);
+    assert.match(srcOnly.stderr, /advisory-file/i);
+
+    // 3. --advisory-file without --source fails with exit 1 and actionable message.
+    const advOnly = runCli(["verify", "--repo", tmp, "--rev", "HEAD", "--advisory-file", tp, "--static-only"]);
+    assert.equal(advOnly.status, 1);
+    assert.match(advOnly.stderr, /--source/i);
+
+    // 4. Malformed --expected-rev and --expected-bundle-digest return structured InvalidEvidence + exit 2.
+    const badRev = runCli([
+      "verify-bundle", "--bundle", tmp, "--trust-policy", tp,
+      "--expected-attempt", "att-1", "--expected-rev", "not-a-sha",
+    ]);
+    assert.equal(badRev.status, 2, `expected exit 2, got ${badRev.status}: ${badRev.stdout} ${badRev.stderr}`);
+    assert.equal((JSON.parse(badRev.stdout) as { status: string }).status, "InvalidEvidence");
+
+    const badDg = runCli([
+      "verify-bundle", "--bundle", tmp, "--trust-policy", tp,
+      "--expected-attempt", "att-1", "--expected-candidate", "cand-1", "--expected-bundle-digest", "zzz",
+    ]);
+    assert.equal(badDg.status, 2, `expected exit 2, got ${badDg.status}: ${badDg.stdout} ${badDg.stderr}`);
+    assert.equal((JSON.parse(badDg.stdout) as { status: string }).status, "InvalidEvidence");
+
+    // 5. init refuses symlinked config.json / operator.pub / trust-policy.json (O_EXCL|O_NOFOLLOW).
+    const symCfg = path.join(tmp, "sym-cfg");
+    fs.mkdirSync(symCfg, { mode: 0o700 });
+    const decoy = path.join(tmp, "decoy.txt");
+    fs.writeFileSync(decoy, "DO-NOT-OVERWRITE", "utf8");
+    fs.symlinkSync(decoy, path.join(symCfg, "config.json"));
+    const symInit = runCli(["init", "--config-dir", symCfg]);
+    assert.equal(symInit.status, 1);
+    assert.equal(fs.readFileSync(decoy, "utf8"), "DO-NOT-OVERWRITE");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -70,6 +70,8 @@ export function buildProviderPayloadObject(
     }
     case "google": {
       const body: Record<string, unknown> = {
+        // Include model_id in the canonical request payload so the signed SHA-256 digest binds the model.
+        model: request.model_id,
         systemInstruction: { parts: [{ text: request.system_prompt }] },
         contents: [{ role: "user", parts: [{ text: userContent }] }],
         generationConfig: { maxOutputTokens: request.max_output_tokens },
@@ -137,10 +139,10 @@ const TokenCountSchema = z.number().int().min(0).max(MAX_U32_TOKENS);
 const AnthropicRespSchema = z.object({
   content: z.array(
     z.object({
-      type: z.string(),
+      type: z.string().min(1),
       text: z.string().optional(),
-      id: z.string().optional(),
-      name: z.string().optional(),
+      id: z.string().min(1).optional(),
+      name: z.string().min(1).optional(),
       input: z.unknown().optional(),
     }),
   ),
@@ -165,10 +167,10 @@ const OpenAiRespSchema = z.object({
           tool_calls: z
             .array(
               z.object({
-                id: z.string(),
-                type: z.string().optional(),
+                id: z.string().min(1),
+                type: z.literal("function").optional(),
                 function: z.object({
-                  name: z.string(),
+                  name: z.string().min(1),
                   arguments: z.string(),
                 }),
               }),
@@ -201,7 +203,7 @@ const GoogleRespSchema = z.object({
               text: z.string().optional(),
               functionCall: z
                 .object({
-                  name: z.string(),
+                  name: z.string().min(1),
                   args: z.unknown().optional(),
                 })
                 .optional(),

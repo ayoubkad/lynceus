@@ -45,6 +45,19 @@ export const TrustPolicyFileSchema = z.strictObject({
 });
 export type TrustPolicyFile = z.infer<typeof TrustPolicyFileSchema>;
 
+function writeFileExclusiveNoFollow(filePath: string, content: string, mode: number): void {
+  const noFollowFlag = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag;
+  const fd = fs.openSync(filePath, flags, mode);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function defaultConfigDir(): string {
   return path.join(os.homedir(), ".config", "lynceus");
 }
@@ -202,9 +215,9 @@ export function initOperatorEnvironment(
   const configPath = path.join(configDir, "config.json");
   const trustPolicyPath = path.join(configDir, "trust-policy.json");
 
-  fs.writeFileSync(pubPath, `${keyMeta.public_key_hex}\n`, { encoding: "utf8", mode: 0o644 });
-  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  fs.writeFileSync(trustPolicyPath, `${JSON.stringify(trustPolicy, null, 2)}\n`, { encoding: "utf8", mode: 0o644 });
+  writeFileExclusiveNoFollow(pubPath, `${keyMeta.public_key_hex}\n`, 0o644);
+  writeFileExclusiveNoFollow(configPath, `${JSON.stringify(config, null, 2)}\n`, 0o600);
+  writeFileExclusiveNoFollow(trustPolicyPath, `${JSON.stringify(trustPolicy, null, 2)}\n`, 0o644);
 
   // Confirm SQLite WAL ledger initializes cleanly with durability pragmas (§10.1).
   policy.verifyLedgerReady(path.join(stateDir, "ledger.sqlite"));

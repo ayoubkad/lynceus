@@ -212,14 +212,22 @@ export function validateDestinationUrl(
 export async function readBoundedResponseBytes(
   response: Response,
   maxBytes: number,
-): Promise<{ readonly ok: true; readonly bytes: Uint8Array } | { readonly ok: false; readonly reason: string }> {
+): Promise<
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  | {
+      readonly ok: false;
+      readonly code: "ResponseTooLarge" | "InvalidProviderResponse";
+      readonly reason: string;
+    }
+> {
   const clHeader = response.headers.get("content-length");
   if (clHeader !== null) {
     const declared = Number(clHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       return {
         ok: false,
+        code: "ResponseTooLarge",
         reason: `Declared Content-Length ${declared} exceeds maxBytes ${maxBytes}`,
       };
     }
@@ -230,18 +238,39 @@ export async function readBoundedResponseBytes(
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      return {
-        ok: false,
-        reason: `Response body exceeded maxBytes ${maxBytes}`,
-      };
+  let completed = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        return {
+          ok: false,
+          code: "ResponseTooLarge",
+          reason: `Response body exceeded maxBytes ${maxBytes}`,
+        };
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      code: "InvalidProviderResponse",
+      reason: `Failed reading provider response stream: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Lock may already be released after cancellation/error.
+    }
   }
   const out = new Uint8Array(total);
   let offset = 0;

@@ -52,7 +52,7 @@ test("X-03: dual tool_calls & JSON-Action enforce identical Zod + Rust PolicyGat
   const policy = new addon.PolicyEngineBridge();
   assert.equal(policy.initBudget(10, 5_000, 100_000, 2), true);
 
-  // Pre-issue Investigator grant; DO NOT issue Quarantined grant (even if issued, Rust denies).
+  // Pre-issue Investigator grant; Quarantined grant MUST be rejected at issuance (§5.1).
   assert.equal(
     policy.issueToolCapability(
       JSON.stringify({
@@ -68,20 +68,35 @@ test("X-03: dual tool_calls & JSON-Action enforce identical Zod + Rust PolicyGat
     ),
     true,
   );
-  assert.equal(
-    policy.issueToolCapability(
-      JSON.stringify({
-        grant_id: "grant-q",
-        session_id: "sess-x03",
-        role: "Quarantined",
-        attempt_id: "att-x03",
-        revision_hex: REV,
-        operation: "ReadSymbolSlice",
-        max_read_limit: 512,
-        expires_at_ms: 100_000,
-      }),
-    ),
-    true,
+  assert.throws(
+    () =>
+      policy.issueToolCapability(
+        JSON.stringify({
+          grant_id: "grant-q",
+          session_id: "sess-x03",
+          role: "Quarantined",
+          attempt_id: "att-x03",
+          revision_hex: REV,
+          operation: "ReadSymbolSlice",
+          max_read_limit: 512,
+          expires_at_ms: 100_000,
+        }),
+      ),
+    /quarantined role has zero tool access/i,
+  );
+  assert.throws(
+    () =>
+      policy.authorizeToolCapability(
+        "grant-inv",
+        "Quarantined",
+        "sess-x03",
+        "att-x03",
+        REV,
+        "ReadSymbolSlice",
+        64,
+        100,
+      ),
+    /quarantined role has zero tool access/i,
   );
 
   const authIssuer = {
@@ -245,6 +260,86 @@ test("X-03: dual tool_calls & JSON-Action enforce identical Zod + Rust PolicyGat
   );
   assert.equal(qJsonActionOutcome.ok, false);
   assert.equal(qJsonActionOutcome.code, "CapabilityDenied");
+
+  // 1b. Investigator valid tool call routed end-to-end through real Rust PolicyGate (F-C / X-03).
+  let invToolStep = 0;
+  const invToolOk = await runRoleWithBoundedRepair(
+    {
+      route: {
+        role: "investigator",
+        provider: "local_openai_compat",
+        model_id: "m2",
+        model_family: "fam-b",
+        tool_mode: "json-action",
+        destination_id: "http://127.0.0.1:11434/v1/chat/completions",
+      },
+      session_id: "sess-x03" as unknown as import("@lynceus/agent-runtime").SessionId,
+      attempt_id: "att-x03" as unknown as import("@lynceus/agent-runtime").AttemptId,
+      revision: REV as unknown as import("@lynceus/agent-runtime").GitCommitSha,
+      grant_id: "grant-inv",
+      obligation_name: "investigate_valid_tool",
+      system_prompt: "inv",
+      user_payload: "facts",
+      input_origins: ["UntrustedIntel"],
+      reserved_tokens_per_attempt: 100,
+      max_output_tokens: 128,
+      timeout_ms: 1000,
+      clock_ms: () => 150,
+    },
+    {
+      budget,
+      tools,
+      auth_issuer: authIssuer,
+      model: {
+        invoke: async () => {
+          invToolStep += 1;
+          if (invToolStep === 1) {
+            return {
+              ok: true,
+              response: {
+                provider: "local_openai_compat",
+                model_id: "m2",
+                model_family: "fam-b",
+                raw_text: JSON.stringify({
+                  mode: "json-action",
+                  action: {
+                    tool: "read_symbol_slice",
+                    symbol_id: "sym-1",
+                    start_line: 1,
+                    end_line: 2,
+                    max_bytes: 128,
+                  },
+                }),
+                tool_calls: [],
+                usage: { input_tokens: 10, output_tokens: 10 },
+              },
+            };
+          }
+          return {
+            ok: true,
+            response: {
+              provider: "local_openai_compat",
+              model_id: "m2",
+              model_family: "fam-b",
+              raw_text: JSON.stringify({
+                role: "investigator",
+                hypothesis_summary: "confirmed read slice",
+                cited_symbol_ids: ["sym-1"],
+                start_line: 1,
+                end_line: 2,
+              }),
+              tool_calls: [],
+              usage: { input_tokens: 12, output_tokens: 12 },
+            },
+          };
+        },
+      },
+    },
+  );
+  assert.equal(invToolOk.ok, true);
+  assert.equal(invToolOk.executed_tools.length, 1);
+  assert.ok(invToolOk.provenance_origins.includes("UntrustedRepo"));
+  assert.ok(invToolOk.provenance_origins.includes("UntrustedModel"));
 
   // 2. Investigator JSON-Action succeeds when authorized & valid, AND invalid responses stop after max 2 repairs.
   let callIndex = 0;

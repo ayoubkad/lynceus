@@ -31,6 +31,7 @@ import {
   type PayloadRedactor,
 } from "./auth.js";
 
+const DEFAULT_MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_TIMEOUT_MS = 30_000;
 const FORBIDDEN_PROXY_ENV_KEYS_LOWER = new Set([
@@ -45,6 +46,7 @@ export interface AuthorizedModelTransportOptions {
   readonly authConsumer: NetworkAuthConsumer;
   readonly redactor: PayloadRedactor;
   readonly localOnly: boolean;
+  readonly maxRequestBytes?: number;
   readonly maxResponseBytes?: number;
   readonly clockMs: () => number;
   /** Optional injectable fetch strictly for testing; defaults to Node built-in `fetch`. */
@@ -55,6 +57,7 @@ export interface AuthorizedModelTransportOptions {
 
 export class AuthorizedModelTransport implements ModelAdapter {
   private readonly approvedOrigins: ReadonlySet<string>;
+  private readonly maxRequestBytes: number;
   private readonly maxResponseBytes: number;
   private readonly fetchImpl: typeof globalThis.fetch;
 
@@ -68,6 +71,7 @@ export class AuthorizedModelTransport implements ModelAdapter {
       }
     }
     this.approvedOrigins = origins;
+    this.maxRequestBytes = opts.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
     this.maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   }
@@ -153,7 +157,22 @@ export class AuthorizedModelTransport implements ModelAdapter {
         reason: "Secret redaction altered required structured payload fields",
       };
     }
+    if (!Number.isFinite(request.timeout_ms) || request.timeout_ms <= 0) {
+      return {
+        ok: false,
+        code: "TransportError",
+        reason: `Invalid timeout_ms '${String(request.timeout_ms)}': must be a finite positive number`,
+      };
+    }
+
     const redactedBytes = Buffer.from(redacted.redacted_text, "utf8");
+    if (redactedBytes.byteLength > this.maxRequestBytes) {
+      return {
+        ok: false,
+        code: "TransportError",
+        reason: `Outbound request payload (${redactedBytes.byteLength} bytes) exceeds maxRequestBytes (${this.maxRequestBytes})`,
+      };
+    }
     const actualDigest = sha256Hex(redactedBytes);
     if (actualDigest !== redacted.redacted_digest) {
       return {
@@ -249,7 +268,7 @@ export class AuthorizedModelTransport implements ModelAdapter {
 
     const bounded = await readBoundedResponseBytes(response, this.maxResponseBytes);
     if (!bounded.ok) {
-      return { ok: false, code: "ResponseTooLarge", reason: bounded.reason };
+      return { ok: false, code: bounded.code, reason: bounded.reason };
     }
     let responseText: string;
     try {
