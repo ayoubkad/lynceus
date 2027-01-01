@@ -10,11 +10,15 @@ import {
   computeRoutingDiversity,
   parseJsonRejectDuplicates,
   runRoleWithBoundedRepair,
+  type AgentRole,
   type AttemptId,
   type GitCommitSha,
+  type ModelAdapter,
+  type RoleRouteSpec,
   type RoleRoutingConfig,
   type SessionId,
   type Sha256Digest,
+  type ToolCallRequest,
 } from "@lynceus/agent-runtime";
 import {
   fetchAuthorizedFixCommit,
@@ -23,6 +27,7 @@ import {
   parseGhsaAdvisory,
   parseOsvAdvisory,
   readRegularFileNoFollow,
+  validateStrictHttpAuthority,
   type NormalizedAdvisoryInput,
   type NormalizedSarifDocument,
 } from "@lynceus/intake";
@@ -33,7 +38,14 @@ import {
   type PayloadRedactor,
 } from "@lynceus/model-transport";
 import { z } from "zod";
-import { loadOperatorConfig, TrustPolicyFileSchema, type TrustPolicyFile } from "./config.js";
+import {
+  assertModelsAllowedUnderLocalOnly,
+  loadOperatorConfig,
+  LocalOnlyViolationError,
+  resolveModelsConfigToProvider,
+  TrustPolicyFileSchema,
+  type TrustPolicyFile,
+} from "./config.js";
 import { createAuthorizedIntakeHttpPort, validateIntakeDestinationUrl } from "./intake-http.js";
 import { loadCoreNapiAddon, type PolicyEngineBridgeHandle } from "./native.js";
 import {
@@ -45,6 +57,94 @@ import {
 
 function sha256Hex(data: string): string {
   return createHash("sha256").update(data, "utf8").digest("hex");
+}
+
+const MAX_JCS_DEPTH = 64;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function assertValidJcsString(s: string): string {
+  if (LONE_SURROGATE_RE.test(s)) {
+    throw new Error("Lone UTF-16 surrogate in canonical JCS payload");
+  }
+  return JSON.stringify(s);
+}
+
+export function toCanonicalJcsJson(value: unknown, depth = 0): string {
+  if (depth > MAX_JCS_DEPTH) {
+    throw new Error(`Canonical JCS nesting depth exceeded (${MAX_JCS_DEPTH})`);
+  }
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (Object.is(value, -0)) {
+      throw new Error("Negative zero (-0) is forbidden in canonical JCS payload");
+    }
+    if (!Number.isFinite(value) || !Number.isSafeInteger(value)) {
+      throw new Error(`Non-safe-integer number in canonical JCS payload: ${String(value)}`);
+    }
+    return String(value);
+  }
+  if (typeof value === "string") return assertValidJcsString(value);
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      if (!(i in value) || value[i] === undefined) {
+        throw new Error(
+          `Sparse array hole or undefined element at index ${i} is forbidden in canonical JCS payload`,
+        );
+      }
+      parts.push(toCanonicalJcsJson(value[i], depth + 1));
+    }
+    return `[${parts.join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error("Non-plain object is forbidden in canonical JCS payload");
+    }
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const parts: string[] = [];
+    for (const k of keys) {
+      const v = rec[k];
+      if (v === undefined) {
+        throw new Error(`Undefined value for object key '${k}' is forbidden in canonical JCS payload`);
+      }
+      parts.push(`${assertValidJcsString(k)}:${toCanonicalJcsJson(v, depth + 1)}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  throw new Error(`Unsupported value type in canonical JCS payload: ${typeof value}`);
+}
+
+export function redactCaveatDetail(raw: string, redactor: PayloadRedactor): string {
+  const { candidates, depthExceeded } = collectUnescapeCandidates(raw);
+  if (depthExceeded) return "[REDACTED]";
+  let bestCount = 0;
+  let bestText = raw;
+  for (const candidate of candidates) {
+    const red = redactor.redactSecrets(candidate, false);
+    if (red.truncated) return "[REDACTED_TRUNCATED]";
+    if (red.redaction_count > bestCount) {
+      bestCount = red.redaction_count;
+      bestText = red.redacted_text.trim().length > 0 ? red.redacted_text : "[REDACTED]";
+    }
+  }
+  return bestCount > 0 ? bestText : raw;
+}
+
+export function parseSealedManifestCaveats(
+  manifestJson: string,
+  maxManifestBytes: number,
+  fallback: readonly Record<string, unknown>[],
+): readonly Record<string, unknown>[] {
+  const sealedManifestParsed = parseJsonRejectDuplicates(manifestJson, maxManifestBytes);
+  return sealedManifestParsed.ok &&
+    sealedManifestParsed.value !== null &&
+    typeof sealedManifestParsed.value === "object" &&
+    Array.isArray((sealedManifestParsed.value as Record<string, unknown>)["caveats"])
+    ? ((sealedManifestParsed.value as Record<string, unknown>)["caveats"] as readonly Record<string, unknown>[])
+    : fallback;
 }
 
 function nowRfc3339Utc(): string {
@@ -376,12 +476,16 @@ function loadResolvedDepsFromInventory(rawInventoryJson: string): readonly Resol
 export interface PipelineModelProviderConfig {
   readonly destinations: ReadonlyMap<string, DestinationConfig>;
   readonly routing: RoleRoutingConfig;
+  readonly patchGeneratorConfigured?: boolean;
   readonly fetchImpl?: typeof globalThis.fetch;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly clockMs?: () => number;
   readonly maxOutputTokens?: number;
   readonly timeoutMs?: number;
   readonly reservedTokensPerAttempt?: number;
+  readonly maxSteps?: number;
+  readonly maxTotalTokens?: number;
+  readonly maxResponseBytes?: number;
 }
 
 export interface PipelineVerifyOptions {
@@ -545,7 +649,1087 @@ interface CandidateBudgetStats {
   readonly model_tokens_used: number;
 }
 
-function executeCandidatePipeline(params: {
+function allowedToolsForRole(role: AgentRole): readonly ToolCallRequest["tool"][] {
+  switch (role) {
+    case "quarantined":
+      return [];
+    case "investigator":
+      return ["read_symbol_slice", "propose_hypothesis"];
+    case "skeptic":
+      return ["propose_objection"];
+    case "patch_generator":
+      return ["propose_patch"];
+  }
+}
+
+interface DynamicCaveatEntry {
+  readonly code: string;
+  readonly subject: string;
+  readonly detail: string;
+}
+
+interface DynamicLoopResult {
+  readonly model_calls_made: number;
+  readonly budget_stats: CandidateBudgetStats;
+  readonly routing_record: Record<string, unknown> | null;
+  readonly extra_caveats: readonly DynamicCaveatEntry[];
+  readonly extra_incidents: readonly string[];
+  readonly dynamic_artifacts: ReadonlyArray<{
+    readonly id: string;
+    readonly kind: string;
+    readonly content_utf8: string;
+    readonly origins: readonly string[];
+  }>;
+  readonly grounded_mitigation_symbol_id: string | null;
+  readonly investigator_verified: boolean;
+  readonly patch_status: "NotRequested" | "AttemptedUnvalidated";
+}
+
+const MAX_UNESCAPE_PASSES = 8;
+const SECRET_SCAN_CHUNK_BYTES = 128 * 1024;
+
+function decodeUnicodeEscapesOnce(input: string): string | null {
+  if (!input.includes("\\")) return null;
+  let changed = false;
+  let out = "";
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] === "\\" && i + 1 < input.length) {
+      const next = input[i + 1];
+      if (next === "\\") {
+        out += "\\";
+        i += 2;
+        changed = true;
+        continue;
+      }
+      if (next === "x" && i + 4 <= input.length) {
+        const hex = input.slice(i + 2, i + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          i += 4;
+          changed = true;
+          continue;
+        }
+      }
+      if (next === "u" && input[i + 2] === "{") {
+        const closeIdx = input.indexOf("}", i + 3);
+        if (closeIdx > i + 3 && closeIdx - (i + 3) <= 6) {
+          const hex = input.slice(i + 3, closeIdx);
+          if (/^[0-9a-fA-F]+$/.test(hex)) {
+            const cp = Number.parseInt(hex, 16);
+            if (cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+              out += String.fromCodePoint(cp);
+              i = closeIdx + 1;
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+      if (next === "u" && i + 6 <= input.length) {
+        const hiHex = input.slice(i + 2, i + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hiHex)) {
+          const hi = Number.parseInt(hiHex, 16);
+          if (
+            hi >= 0xd800 &&
+            hi <= 0xdbff &&
+            input[i + 6] === "\\" &&
+            input[i + 7] === "u" &&
+            i + 12 <= input.length
+          ) {
+            const loHex = input.slice(i + 8, i + 12);
+            if (/^[0-9a-fA-F]{4}$/.test(loHex)) {
+              const lo = Number.parseInt(loHex, 16);
+              if (lo >= 0xdc00 && lo <= 0xdfff) {
+                out += String.fromCodePoint(0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00));
+                i += 12;
+                changed = true;
+                continue;
+              }
+            }
+          }
+          if (hi < 0xd800 || hi > 0xdfff) {
+            out += String.fromCharCode(hi);
+            i += 6;
+            changed = true;
+            continue;
+          }
+        }
+      }
+    }
+    out += input[i] ?? "";
+    i += 1;
+  }
+  return changed ? out : null;
+}
+
+function collectUnescapeCandidates(raw: string): {
+  readonly candidates: readonly string[];
+  readonly depthExceeded: boolean;
+} {
+  const candidates: string[] = [raw];
+  let cur = raw;
+  for (let pass = 0; pass < MAX_UNESCAPE_PASSES; pass += 1) {
+    const next = decodeUnicodeEscapesOnce(cur);
+    if (next === null) {
+      if (cur.includes("\\") && (raw.includes("\\u") || raw.includes("\\x"))) {
+        candidates.push(cur.replaceAll("\\", ""));
+      }
+      return { candidates, depthExceeded: false };
+    }
+    candidates.push(next);
+    cur = next;
+    if (pass + 1 === MAX_UNESCAPE_PASSES && decodeUnicodeEscapesOnce(cur) !== null) {
+      return { candidates, depthExceeded: true };
+    }
+  }
+  if (cur.includes("\\") && (raw.includes("\\u") || raw.includes("\\x"))) {
+    candidates.push(cur.replaceAll("\\", ""));
+  }
+  return { candidates, depthExceeded: false };
+}
+
+export function batchHasSecret(
+  strings: readonly string[],
+  redactor: PayloadRedactor,
+  isFixDiff: boolean,
+): boolean {
+  const seen = new Set<string>();
+  const uniqueExpanded: string[] = [];
+  for (const s of strings) {
+    if (s.length === 0) continue;
+    const { candidates, depthExceeded } = collectUnescapeCandidates(s);
+    if (depthExceeded) return true;
+    for (const c of candidates) {
+      if (c.length > 0 && !seen.has(c)) {
+        seen.add(c);
+        uniqueExpanded.push(c);
+      }
+    }
+  }
+  // Scan in newline-delimited chunks (never splitting an individual string) to avoid per-element N-API amplification.
+  let chunkParts: string[] = [];
+  let chunkBytes = 0;
+  const flushChunk = (): boolean => {
+    if (chunkParts.length === 0) return false;
+    const res = redactor.redactSecrets(chunkParts.join("\n"), isFixDiff);
+    chunkParts = [];
+    chunkBytes = 0;
+    return res.redaction_count > 0 || res.truncated || (isFixDiff && res.required_evidence_destroyed);
+  };
+  for (const item of uniqueExpanded) {
+    const itemBytes = Buffer.byteLength(item, "utf8") + 1;
+    if (chunkParts.length > 0 && chunkBytes + itemBytes > SECRET_SCAN_CHUNK_BYTES) {
+      if (flushChunk()) return true;
+    }
+    chunkParts.push(item);
+    chunkBytes += itemBytes;
+  }
+  return flushChunk();
+}
+
+function collectJsonStrings(val: unknown, out: string[], depth = 0): boolean {
+  if (depth > MAX_JCS_DEPTH) return false;
+  if (typeof val === "string") {
+    out.push(val);
+    return true;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      if (!collectJsonStrings(item, out, depth + 1)) return false;
+    }
+    return true;
+  }
+  if (val !== null && typeof val === "object") {
+    for (const [k, v] of Object.entries(val)) {
+      out.push(k);
+      if (!collectJsonStrings(v, out, depth + 1)) return false;
+    }
+  }
+  return true;
+}
+
+function jsonValueHasSecret(
+  val: unknown,
+  redactor: PayloadRedactor,
+  isFixDiff: boolean,
+): boolean {
+  const strings: string[] = [];
+  if (!collectJsonStrings(val, strings, 0)) return true;
+  return batchHasSecret(strings, redactor, isFixDiff);
+}
+
+function containsSecretInDecodedJson(
+  raw: string,
+  redactor: PayloadRedactor,
+  isFixDiff: boolean,
+): boolean {
+  const strings: string[] = [raw];
+  const parsed = parseJsonRejectDuplicates(raw);
+  if (parsed.ok) {
+    if (!collectJsonStrings(parsed.value, strings, 0)) return true;
+  }
+  return batchHasSecret(strings, redactor, isFixDiff);
+}
+
+function makeRedactingModelAdapter(
+  inner: AuthorizedModelTransport,
+  redactor: PayloadRedactor,
+  isClosingEntered: () => boolean,
+): ModelAdapter {
+  return {
+    async invoke(request) {
+      if (isClosingEntered()) {
+        return {
+          ok: false,
+          code: "AuthorizationDenied",
+          reason: "Model call rejected after closing step entered",
+        };
+      }
+      const res = await inner.invoke(request);
+      if (!res.ok) return res;
+      const isFixDiff = request.role === "patch_generator";
+      if (res.response.raw_text !== null) {
+        if (containsSecretInDecodedJson(res.response.raw_text, redactor, isFixDiff)) {
+          return {
+            ok: false,
+            code: "RedactionBlocked",
+            reason: "Model output contained sensitive secret material; stopped immediately without persisting raw secret",
+          };
+        }
+      }
+      for (const tc of res.response.tool_calls) {
+        if (containsSecretInDecodedJson(tc.arguments_json, redactor, isFixDiff)) {
+          return {
+            ok: false,
+            code: "RedactionBlocked",
+            reason: "Model tool call contained sensitive secret material; stopped immediately without persisting raw secret",
+          };
+        }
+      }
+      return res;
+    },
+  };
+}
+
+function createRoleAuthIssuer(params: {
+  readonly policy: PolicyEngineBridgeHandle;
+  readonly mp: PipelineModelProviderConfig;
+  readonly route: RoleRouteSpec;
+  readonly redactor: PayloadRedactor;
+  readonly sessionId: string;
+  readonly systemPrompt: string;
+  readonly maxOutputTokens: number;
+  readonly timeoutMs: number;
+}) {
+  const { policy, mp, route, redactor, sessionId, systemPrompt, maxOutputTokens, timeoutMs } = params;
+  const allowedTools = allowedToolsForRole(route.role);
+  return {
+    issueModelCallAuth: async (_role: AgentRole, destId: string, payloadUtf8: string, now: number) => {
+      const dest = mp.destinations.get(destId);
+      if (dest === undefined) {
+        throw new Error(`Unknown model destination '${destId}'`);
+      }
+      const { payload_digest_hex } = computeAuthorizedRequestDigest(
+        dest,
+        {
+          role: route.role,
+          destination_id: destId,
+          model_id: route.model_id,
+          tool_mode: route.tool_mode,
+          system_prompt: systemPrompt,
+          user_payload: payloadUtf8,
+          allowed_tools: allowedTools,
+          max_output_tokens: maxOutputTokens,
+          timeout_ms: timeoutMs,
+        },
+        redactor,
+      );
+      const nonce = `dyn-${randomUUID()}`;
+      const expiresAtMs = now + timeoutMs;
+      policy.issueSingleUseNetworkAuth(
+        JSON.stringify({
+          operation: "ModelCall",
+          destination: dest.endpoint_url,
+          method: "POST",
+          session_id: sessionId,
+          payload_digest_hex,
+          nonce,
+          expires_at_ms: expiresAtMs,
+        }),
+      );
+      return {
+        operation: "ModelCall" as const,
+        destination: dest.endpoint_url,
+        method: "POST" as const,
+        session_id: sessionId as SessionId,
+        payload_digest: payload_digest_hex as Sha256Digest,
+        nonce,
+        expires_at_ms: expiresAtMs,
+      };
+    },
+  };
+}
+
+async function runDynamicDualLlmForCandidate(params: {
+  readonly addon: ReturnType<typeof loadCoreNapiAddon>;
+  readonly session: ReturnType<ReturnType<typeof loadCoreNapiAddon>["RepoSessionBridge"]["openTrustedRepo"]>;
+  readonly mp: PipelineModelProviderConfig;
+  readonly attemptId: string;
+  readonly cand: ResolvedCandidateJson;
+  readonly covEval: CoverageEvalJson;
+  readonly localOnly: boolean;
+}): Promise<DynamicLoopResult> {
+  const { addon, session, mp, attemptId, cand, covEval, localOnly } = params;
+  const target = cand.target;
+  if (target === null) {
+    return {
+      model_calls_made: 0,
+      budget_stats: { max_steps: 0, used_steps: 0, model_tokens_used: 0 },
+      routing_record: null,
+      extra_caveats: [],
+      extra_incidents: [],
+      dynamic_artifacts: [],
+      grounded_mitigation_symbol_id: null,
+      investigator_verified: false,
+      patch_status: "NotRequested",
+    };
+  }
+
+  const attemptPolicy = new addon.PolicyEngineBridge();
+  const clockMs = mp.clockMs ?? (() => Date.now());
+  const redactor: PayloadRedactor = {
+    redactSecrets: (raw, isFix) =>
+      JSON.parse(attemptPolicy.redactSecrets(raw, isFix)) as ReturnType<
+        PayloadRedactor["redactSecrets"]
+      >,
+  };
+
+  let closingEntered = false;
+  const transport = new AuthorizedModelTransport({
+    destinations: mp.destinations,
+    authConsumer: {
+      consumeSingleUseAuth: (p) =>
+        attemptPolicy.authorizeSingleUseNetwork(
+          p.operation,
+          p.destination,
+          p.method,
+          p.session_id,
+          p.payload_digest_hex,
+          p.nonce,
+          p.now_ms,
+          p.local_only,
+        ),
+    },
+    redactor,
+    localOnly,
+    clockMs,
+    ...(mp.maxResponseBytes !== undefined ? { maxResponseBytes: mp.maxResponseBytes } : {}),
+    ...(mp.fetchImpl !== undefined ? { fetchImpl: mp.fetchImpl } : {}),
+    ...(mp.env !== undefined ? { env: mp.env } : {}),
+  });
+  const modelAdapter = makeRedactingModelAdapter(transport, redactor, () => closingEntered);
+
+  const maxSteps = mp.maxSteps ?? 12;
+  const maxTokens = Math.min(mp.maxTotalTokens ?? 64_000, MAX_U32_TOKENS);
+  const maxOutputTokens = mp.maxOutputTokens ?? 256;
+  const timeoutMs = mp.timeoutMs ?? 15_000;
+  const reserved = mp.reservedTokensPerAttempt ?? Math.min(1024, Math.max(1, maxTokens));
+  const closingSteps = 2;
+  attemptPolicy.initBudget(
+    maxSteps,
+    maxTokens,
+    clockMs() + Math.max(60_000, timeoutMs * 8),
+    closingSteps,
+  );
+  const routingRecord = computeRoutingDiversity(mp.routing) as unknown as Record<string, unknown>;
+
+  const issuedGrantIds: string[] = [];
+  const grantExpiry = clockMs() + Math.max(60_000, timeoutMs * 8);
+  const issueGrant = (
+    suffix: string,
+    role: "Investigator" | "Skeptic" | "PatchGenerator",
+    operation: "ReadSymbolSlice" | "ProposeHypothesis" | "ProposeObjection" | "ProposePatch",
+    maxReadLimit: number,
+  ): string => {
+    const grantId = `gr-${attemptId}-${suffix}`;
+    attemptPolicy.issueToolCapability(
+      JSON.stringify({
+        grant_id: grantId,
+        session_id: session.sessionId,
+        role,
+        attempt_id: attemptId,
+        revision_hex: session.repoRevision,
+        operation,
+        max_read_limit: maxReadLimit,
+        expires_at_ms: grantExpiry,
+      }),
+    );
+    issuedGrantIds.push(grantId);
+    return grantId;
+  };
+
+  let runningAccountedTokens = 0;
+  let totalModelCalls = 0;
+  const extraCaveats: DynamicCaveatEntry[] = [];
+  const extraIncidents: string[] = [];
+  const dynamicArtifacts: Array<{
+    id: string;
+    kind: string;
+    content_utf8: string;
+    origins: readonly string[];
+  }> = [];
+  const verifiedCitations: Array<{ role: string; symbol_id: string }> = [];
+  const ungroundedCitations: Array<{ role: string; symbol_id: string; reason: string }> = [];
+  const roleOutcomes: Record<string, unknown> = {};
+
+  let stopDynamic = false;
+  let investigatorVerified = false;
+  let groundedMitigationSymbolId: string | null = null;
+  let patchStatus: "NotRequested" | "AttemptedUnvalidated" = "NotRequested";
+
+  const candidatePathSymbolIds = [
+    ...new Set([
+      ...covEval.paths.flatMap((p) => p.symbol_chain),
+      target.opaque_symbol_id,
+    ]),
+  ];
+
+  const budgetPort = {
+    reserveStepAndTokens: async (bound: number, now: number) => {
+      if (closingEntered) {
+        return {
+          ok: false as const,
+          code: "BudgetExhausted" as const,
+          reason: "Closing step already entered; additional model calls forbidden",
+        };
+      }
+      try {
+        const r = JSON.parse(attemptPolicy.reserveBudgetTokens(bound, now)) as {
+          ticket_id: string;
+          reserved_tokens: number;
+          used_steps: number;
+          accounted_tokens: number;
+        };
+        runningAccountedTokens = r.accounted_tokens;
+        return { ok: true as const, ...r };
+      } catch (err: unknown) {
+        return {
+          ok: false as const,
+          code: "BudgetExhausted" as const,
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    settleTokens: async (ticketId: string, attested: number | null) => {
+      const safeAttested =
+        attested !== null &&
+        Number.isInteger(attested) &&
+        attested >= 0 &&
+        attested <= MAX_U32_TOKENS
+          ? attested
+          : null;
+      const settled = JSON.parse(
+        attemptPolicy.settleBudgetTokens(ticketId, safeAttested),
+      ) as { accounted_tokens: number };
+      runningAccountedTokens = settled.accounted_tokens;
+    },
+  };
+
+  try {
+    const invReadGrant = issueGrant("inv-read", "Investigator", "ReadSymbolSlice", 65_536);
+    const invHypGrant = issueGrant("inv-hyp", "Investigator", "ProposeHypothesis", 65_536);
+    // M6B-08: Skeptic operates strictly in isolated context over hypothesis & validated references (zero ReadSymbolSlice).
+    const skObjGrant = issueGrant("sk-obj", "Skeptic", "ProposeObjection", 65_536);
+    const pgGrant =
+      mp.patchGeneratorConfigured === true
+        ? issueGrant("pg-patch", "PatchGenerator", "ProposePatch", 262_144)
+        : null;
+
+    const grantForRoleOp = (role: AgentRole, tool: ToolCallRequest["tool"]): { id: string; op: string } | null => {
+      if (role === "investigator") {
+        if (tool === "read_symbol_slice") return { id: invReadGrant, op: "ReadSymbolSlice" };
+        if (tool === "propose_hypothesis") return { id: invHypGrant, op: "ProposeHypothesis" };
+      } else if (role === "skeptic") {
+        if (tool === "propose_objection") return { id: skObjGrant, op: "ProposeObjection" };
+      } else if (role === "patch_generator" && pgGrant !== null) {
+        if (tool === "propose_patch") return { id: pgGrant, op: "ProposePatch" };
+      }
+      return null;
+    };
+
+    const toolsPort = {
+      executeAuthorizedTool: async (
+        ctx: {
+          readonly grant_id: string;
+          readonly role: AgentRole;
+          readonly session_id: SessionId;
+          readonly attempt_id: AttemptId;
+          readonly revision: GitCommitSha;
+          readonly now_ms: number;
+        },
+        call: ToolCallRequest,
+      ) => {
+        const mapped = grantForRoleOp(ctx.role, call.tool);
+        if (mapped === null) {
+          return {
+            ok: false as const,
+            code: "CapabilityDenied" as const,
+            reason: `Tool '${call.tool}' has no issued grant for role '${ctx.role}'`,
+          };
+        }
+        // M6B-02 defense-in-depth: reject secrets inside decoded tool-call arguments before any lookup or execution.
+        if (jsonValueHasSecret(call, redactor, call.tool === "propose_patch")) {
+          return {
+            ok: false as const,
+            code: "CapabilityDenied" as const,
+            reason: "RedactionBlocked: tool argument contained sensitive secret material",
+          };
+        }
+        const limit =
+          call.tool === "read_symbol_slice"
+            ? call.max_bytes
+            : call.tool === "propose_patch"
+              ? Buffer.byteLength(call.unified_diff, "utf8") || 1
+              : 1;
+        try {
+          attemptPolicy.authorizeToolCapability(
+            mapped.id,
+            ctx.role,
+            ctx.session_id,
+            ctx.attempt_id,
+            ctx.revision,
+            mapped.op,
+            limit,
+            ctx.now_ms,
+          );
+        } catch (err: unknown) {
+          return {
+            ok: false as const,
+            code: "CapabilityDenied" as const,
+            reason: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        if (call.tool === "read_symbol_slice") {
+          let loc: {
+            logical_path: string;
+            qualified_name: string;
+            start_line: number;
+            end_line: number;
+          };
+          try {
+            loc = JSON.parse(session.lookupSymbolLocation(call.symbol_id)) as typeof loc;
+          } catch (err: unknown) {
+            return {
+              ok: false as const,
+              code: "UnverifiedClaim" as const,
+              reason: err instanceof Error ? err.message : "unknown opaque symbol_id",
+            };
+          }
+          if (
+            call.end_line < call.start_line ||
+            call.start_line < loc.start_line ||
+            call.end_line > loc.end_line
+          ) {
+            return {
+              ok: false as const,
+              code: "InvalidToolCall" as const,
+              reason: `Requested line range ${call.start_line}..${call.end_line} falls outside symbol span ${loc.start_line}..${loc.end_line}`,
+            };
+          }
+          const slice = JSON.parse(
+            session.readBoundedSlice(loc.logical_path, call.start_line, call.end_line, call.max_bytes),
+          ) as {
+            content_utf8: string;
+            start_line: number;
+            end_line: number;
+            sha256: string;
+            truncated: boolean;
+            origins: readonly string[];
+          };
+          let viewText = slice.content_utf8;
+          let sanitized = false;
+          try {
+            const view = JSON.parse(
+              session.getSanitizedView(loc.logical_path, call.start_line, call.end_line, call.max_bytes),
+            ) as { sanitized_text: string };
+            viewText = view.sanitized_text;
+            sanitized = true;
+          } catch {
+            // Unsupported AST language: keep bounded slice redacted strictly below.
+          }
+          const red = redactor.redactSecrets(viewText, false);
+          return {
+            ok: true as const,
+            tool: "read_symbol_slice" as const,
+            payload_json: toCanonicalJcsJson({
+              content: red.redacted_text,
+              end_line: slice.end_line,
+              origins: slice.origins,
+              sanitized,
+              sha256: slice.sha256,
+              start_line: slice.start_line,
+              symbol_id: call.symbol_id,
+              truncated: slice.truncated,
+            }),
+            origins: ["UntrustedRepo"] as const,
+          };
+        }
+
+        return {
+          ok: true as const,
+          tool: call.tool,
+          payload_json: toCanonicalJcsJson({ accepted: true, tool: call.tool }),
+          origins: ["UntrustedModel"] as const,
+        };
+      },
+    };
+
+    const recordRoleFailure = (
+      roleLabel: string,
+      outcome: { readonly code: string; readonly reason: string; readonly attempts_used: number },
+    ): void => {
+      stopDynamic = true;
+      const isRedactionBlocked =
+        outcome.reason.startsWith("RedactionBlocked:") ||
+        outcome.reason.includes("RedactionBlocked:");
+      const caveatCode = isRedactionBlocked ? "RedactionBlocked" : outcome.code;
+      const safeDetail = isRedactionBlocked
+        ? `Role '${roleLabel}' output blocked by secret redactor; raw content discarded`
+        : redactor.redactSecrets(outcome.reason, false).redacted_text;
+      extraCaveats.push({
+        code: caveatCode,
+        subject: cand.source_id,
+        detail: safeDetail,
+      });
+      if (outcome.code === "BudgetExhausted") {
+        extraIncidents.push("BudgetExhausted");
+      } else if (outcome.code === "ModelOutputInvalid") {
+        extraIncidents.push("ModelOutputInvalid");
+      } else {
+        extraIncidents.push("InfraError");
+      }
+      roleOutcomes[roleLabel] = {
+        ok: false,
+        code: caveatCode,
+        attempts_used: outcome.attempts_used,
+      };
+    };
+
+    const verifyGrounding = (
+      roleLabel: string,
+      symId: string,
+      startLine: number,
+      endLine: number,
+      isMitigation: boolean,
+      trackedVar: string | null,
+    ): { readonly verified: boolean; readonly connectedToTainted: boolean; readonly reason: string | null } => {
+      try {
+        // M6B-01: NEVER pass untrusted model-supplied tracked_var as authoritative tracked_tainted_vars.
+        // Until core-intel emits authoritative tainted variable sets per candidate path, pass [] so
+        // mitigation grounding fails closed (§5.1, F-08).
+        const res = JSON.parse(
+          session.verifySymbolGrounding(
+            session.repoRevision,
+            symId,
+            startLine,
+            endLine,
+            candidatePathSymbolIds,
+            isMitigation,
+            trackedVar,
+            [],
+          ),
+        ) as {
+          verified: boolean;
+          connected_to_tainted_value?: boolean;
+          reason: string | null;
+        };
+        if (res.verified) {
+          verifiedCitations.push({ role: roleLabel, symbol_id: symId });
+          return {
+            verified: true,
+            connectedToTainted: res.connected_to_tainted_value === true,
+            reason: null,
+          };
+        }
+        const reason = res.reason ?? "UnverifiedClaim";
+        ungroundedCitations.push({ role: roleLabel, symbol_id: symId, reason });
+        extraCaveats.push({
+          code: "UnverifiedClaim",
+          subject: symId,
+          detail: reason,
+        });
+        return { verified: false, connectedToTainted: false, reason };
+      } catch (err: unknown) {
+        const reason = err instanceof Error ? err.message : String(err);
+        ungroundedCitations.push({ role: roleLabel, symbol_id: symId, reason });
+        extraCaveats.push({
+          code: "UnverifiedClaim",
+          subject: symId,
+          detail: reason,
+        });
+        return { verified: false, connectedToTainted: false, reason };
+      }
+    };
+
+    // 1. Investigator turn (bounded read-only snapshot tools + strict grounding).
+    const invPrompt =
+      "ROLE:investigator You analyze bounded sanitized repository slices. Never emit verdicts or host paths. Return strict JSON matching InvestigatorOutputSchema.";
+    const invPayload = toCanonicalJcsJson({
+      candidate_id: cand.candidate_id,
+      coverage_status: covEval.status,
+      end_line: target.end_line,
+      source_id: cand.source_id,
+      start_line: target.start_line,
+      static_path_symbol_ids: candidatePathSymbolIds,
+      target_symbol_id: target.opaque_symbol_id,
+    });
+    const invOut = await runRoleWithBoundedRepair(
+      {
+        route: mp.routing.investigator,
+        session_id: session.sessionId as SessionId,
+        attempt_id: attemptId as AttemptId,
+        revision: session.repoRevision as GitCommitSha,
+        grant_id: invReadGrant,
+        obligation_name: `investigator:${cand.source_id}`,
+        system_prompt: invPrompt,
+        user_payload: invPayload,
+        input_origins: ["UntrustedIntel", "UntrustedRepo"],
+        reserved_tokens_per_attempt: reserved,
+        max_output_tokens: maxOutputTokens,
+        timeout_ms: timeoutMs,
+        clock_ms: clockMs,
+      },
+      {
+        model: modelAdapter,
+        tools: toolsPort,
+        budget: budgetPort,
+        auth_issuer: createRoleAuthIssuer({
+          policy: attemptPolicy,
+          mp,
+          route: mp.routing.investigator,
+          redactor,
+          sessionId: session.sessionId,
+          systemPrompt: invPrompt,
+          maxOutputTokens,
+          timeoutMs,
+        }),
+      },
+    );
+    totalModelCalls += invOut.attempts_used;
+    let invSummaryForSkeptic = "";
+    if (!invOut.ok) {
+      recordRoleFailure("investigator", invOut);
+    } else if (invOut.output.role === "investigator") {
+      const invVerifiedIds: string[] = [];
+      for (const symId of invOut.output.cited_symbol_ids) {
+        const g = verifyGrounding(
+          "investigator",
+          symId,
+          invOut.output.start_line,
+          invOut.output.end_line,
+          false,
+          null,
+        );
+        if (g.verified) invVerifiedIds.push(symId);
+      }
+      investigatorVerified = invVerifiedIds.length > 0;
+      const summaryRed = redactor.redactSecrets(invOut.output.hypothesis_summary, false);
+      if (summaryRed.redaction_count > 0) {
+        recordRoleFailure("investigator", {
+          code: "TransportError",
+          reason: "RedactionBlocked: Investigator summary contained secret material",
+          attempts_used: invOut.attempts_used,
+        });
+      } else {
+        invSummaryForSkeptic = summaryRed.redacted_text;
+        roleOutcomes["investigator"] = {
+          ok: true,
+          attempts_used: invOut.attempts_used,
+          model_id: invOut.model_id_used,
+          verified_symbol_count: invVerifiedIds.length,
+        };
+        dynamicArtifacts.push({
+          id: `inv-report-${cand.candidate_id}`,
+          kind: "StaticEvidence",
+          content_utf8: toCanonicalJcsJson({
+            attempts_used: invOut.attempts_used,
+            cited_symbol_ids_verified: invVerifiedIds,
+            end_line: invOut.output.end_line,
+            hypothesis_summary: summaryRed.redacted_text,
+            model_family: invOut.model_family_used,
+            model_id: invOut.model_id_used,
+            provider: invOut.provider_used,
+            role: "investigator",
+            start_line: invOut.output.start_line,
+          }),
+          origins: invOut.provenance_origins,
+        });
+      }
+    }
+
+    // 2. Skeptic turn (independent context; receives ONLY verified citations & redacted summary).
+    if (!stopDynamic) {
+      const skPrompt =
+        "ROLE:skeptic Independently challenge the hypothesis and identify grounded mitigations. Never emit verdicts or host paths. Return strict JSON matching SkepticOutputSchema.";
+      const skPayload = toCanonicalJcsJson({
+        candidate_id: cand.candidate_id,
+        end_line: target.end_line,
+        hypothesis_summary: invSummaryForSkeptic,
+        source_id: cand.source_id,
+        start_line: target.start_line,
+        target_symbol_id: target.opaque_symbol_id,
+        verified_citations: verifiedCitations.map((c) => c.symbol_id),
+      });
+      const skOut = await runRoleWithBoundedRepair(
+        {
+          route: mp.routing.skeptic,
+          session_id: session.sessionId as SessionId,
+          attempt_id: attemptId as AttemptId,
+          revision: session.repoRevision as GitCommitSha,
+          grant_id: skObjGrant,
+          obligation_name: `skeptic:${cand.source_id}`,
+          system_prompt: skPrompt,
+          user_payload: skPayload,
+          input_origins: ["UntrustedIntel", "UntrustedRepo", "UntrustedModel"],
+          reserved_tokens_per_attempt: reserved,
+          max_output_tokens: maxOutputTokens,
+          timeout_ms: timeoutMs,
+          clock_ms: clockMs,
+        },
+        {
+          model: modelAdapter,
+          tools: toolsPort,
+          budget: budgetPort,
+          auth_issuer: createRoleAuthIssuer({
+            policy: attemptPolicy,
+            mp,
+            route: mp.routing.skeptic,
+            redactor,
+            sessionId: session.sessionId,
+            systemPrompt: skPrompt,
+            maxOutputTokens,
+            timeoutMs,
+          }),
+        },
+      );
+      totalModelCalls += skOut.attempts_used;
+      if (!skOut.ok) {
+        recordRoleFailure("skeptic", skOut);
+      } else if (skOut.output.role === "skeptic") {
+        const skVerifiedIds: string[] = [];
+        for (const symId of skOut.output.cited_symbol_ids) {
+          let spanStart = 1;
+          let spanEnd = 1;
+          try {
+            const loc = JSON.parse(session.lookupSymbolLocation(symId)) as {
+              start_line: number;
+              end_line: number;
+            };
+            spanStart = loc.start_line;
+            spanEnd = loc.end_line;
+          } catch {
+            // Leave 1..1 so Rust verifySymbolGrounding reports unknown symbol cleanly.
+          }
+          const g = verifyGrounding("skeptic", symId, spanStart, spanEnd, false, null);
+          if (g.verified) skVerifiedIds.push(symId);
+        }
+        if (skOut.output.mitigation_symbol_id !== undefined) {
+          let mStart = target.start_line;
+          let mEnd = target.end_line;
+          try {
+            const mLoc = JSON.parse(
+              session.lookupSymbolLocation(skOut.output.mitigation_symbol_id),
+            ) as { start_line: number; end_line: number };
+            mStart = mLoc.start_line;
+            mEnd = mLoc.end_line;
+          } catch {
+            // Leave target span so Rust verifySymbolGrounding rejects unknown symbol cleanly.
+          }
+          const mg = verifyGrounding(
+            "skeptic_mitigation",
+            skOut.output.mitigation_symbol_id,
+            mStart,
+            mEnd,
+            true,
+            skOut.output.tracked_var ?? null,
+          );
+          if (mg.verified && mg.connectedToTainted) {
+            groundedMitigationSymbolId = skOut.output.mitigation_symbol_id;
+          }
+        }
+        const skRed = redactor.redactSecrets(skOut.output.objection_summary, false);
+        if (skRed.redaction_count > 0) {
+          recordRoleFailure("skeptic", {
+            code: "TransportError",
+            reason: "RedactionBlocked: Skeptic objection contained secret material",
+            attempts_used: skOut.attempts_used,
+          });
+        } else {
+          roleOutcomes["skeptic"] = {
+            ok: true,
+            attempts_used: skOut.attempts_used,
+            grounded_mitigation: groundedMitigationSymbolId !== null,
+            model_id: skOut.model_id_used,
+            verified_symbol_count: skVerifiedIds.length,
+          };
+          dynamicArtifacts.push({
+            id: `skeptic-report-${cand.candidate_id}`,
+            kind: "StaticEvidence",
+            content_utf8: toCanonicalJcsJson({
+              attempts_used: skOut.attempts_used,
+              cited_symbol_ids_verified: skVerifiedIds,
+              grounded_mitigation_symbol_id: groundedMitigationSymbolId,
+              model_family: skOut.model_family_used,
+              model_id: skOut.model_id_used,
+              objection_summary: skRed.redacted_text,
+              provider: skOut.provider_used,
+              role: "skeptic",
+            }),
+            origins: skOut.provenance_origins,
+          });
+        }
+      }
+    }
+
+    // 3. Optional bounded PatchGenerator (M6B emits unvalidated PatchProposal ONLY — NEVER ValidatedFix!).
+    if (!stopDynamic && mp.patchGeneratorConfigured === true && pgGrant !== null) {
+      const pgPrompt =
+        "ROLE:patch_generator Propose a minimal unvalidated unified diff for human review and future sandbox validation. Never emit verdicts. Return strict JSON matching PatchGeneratorOutputSchema.";
+      const pgPayload = toCanonicalJcsJson({
+        candidate_id: cand.candidate_id,
+        end_line: target.end_line,
+        hypothesis_summary: invSummaryForSkeptic,
+        source_id: cand.source_id,
+        start_line: target.start_line,
+        target_symbol_id: target.opaque_symbol_id,
+        verified_citations: verifiedCitations.map((c) => c.symbol_id),
+      });
+      const pgOut = await runRoleWithBoundedRepair(
+        {
+          route: mp.routing.patch_generator,
+          session_id: session.sessionId as SessionId,
+          attempt_id: attemptId as AttemptId,
+          revision: session.repoRevision as GitCommitSha,
+          grant_id: pgGrant,
+          obligation_name: `patch_generator:${cand.source_id}`,
+          system_prompt: pgPrompt,
+          user_payload: pgPayload,
+          input_origins: ["UntrustedIntel", "UntrustedRepo", "UntrustedModel"],
+          reserved_tokens_per_attempt: reserved,
+          max_output_tokens: Math.max(maxOutputTokens, 512),
+          timeout_ms: timeoutMs,
+          clock_ms: clockMs,
+        },
+        {
+          model: modelAdapter,
+          tools: toolsPort,
+          budget: budgetPort,
+          auth_issuer: createRoleAuthIssuer({
+            policy: attemptPolicy,
+            mp,
+            route: mp.routing.patch_generator,
+            redactor,
+            sessionId: session.sessionId,
+            systemPrompt: pgPrompt,
+            maxOutputTokens: Math.max(maxOutputTokens, 512),
+            timeoutMs,
+          }),
+        },
+      );
+      totalModelCalls += pgOut.attempts_used;
+      if (!pgOut.ok) {
+        recordRoleFailure("patch_generator", pgOut);
+      } else if (pgOut.output.role === "patch_generator") {
+        const diffRed = redactor.redactSecrets(pgOut.output.unified_diff, true);
+        const ratRed = redactor.redactSecrets(pgOut.output.rationale, false);
+        if (
+          diffRed.redaction_count > 0 ||
+          diffRed.required_evidence_destroyed ||
+          ratRed.redaction_count > 0
+        ) {
+          recordRoleFailure("patch_generator", {
+            code: "TransportError",
+            reason: "RedactionBlocked: Patch proposal contained secret material",
+            attempts_used: pgOut.attempts_used,
+          });
+        } else {
+          patchStatus = "AttemptedUnvalidated";
+          roleOutcomes["patch_generator"] = {
+            ok: true,
+            attempts_used: pgOut.attempts_used,
+            model_id: pgOut.model_id_used,
+            pending_m6c_sandbox: true,
+          };
+          dynamicArtifacts.push({
+            id: `patch-proposal-${cand.candidate_id}`,
+            kind: "PatchDiff",
+            content_utf8: pgOut.output.unified_diff,
+            origins: pgOut.provenance_origins,
+          });
+          dynamicArtifacts.push({
+            id: `patch-meta-${cand.candidate_id}`,
+            kind: "StaticEvidence",
+            content_utf8: toCanonicalJcsJson({
+              label: "Unvalidated M6B proposal pending M6C sandbox verification",
+              pending_m6c_sandbox: true,
+              rationale: ratRed.redacted_text,
+              target_paths: pgOut.output.target_paths,
+            }),
+            origins: pgOut.provenance_origins,
+          });
+        }
+      }
+    }
+
+    // 4. Enter isolated closing envelope — rejects any extra model calls after this point (§5.3).
+    closingEntered = true;
+    attemptPolicy.consumeClosingStep();
+
+    dynamicArtifacts.push({
+      id: `grounding-${cand.candidate_id}`,
+      kind: "StaticEvidence",
+      content_utf8: toCanonicalJcsJson({
+        grounded_mitigation_symbol_id: groundedMitigationSymbolId,
+        investigator_verified: investigatorVerified,
+        role_outcomes: roleOutcomes,
+        routing_diversity: routingRecord,
+        ungrounded_citations: ungroundedCitations,
+        verified_citations: verifiedCitations,
+      }),
+      origins: ["UntrustedModel"],
+    });
+  } finally {
+    closingEntered = true;
+    for (const gid of issuedGrantIds) {
+      try {
+        attemptPolicy.revokeCapabilityGrant(gid);
+      } catch {
+        // Best-effort grant revocation on exit.
+      }
+    }
+  }
+
+  return {
+    model_calls_made: totalModelCalls,
+    budget_stats: {
+      max_steps: maxSteps,
+      used_steps: totalModelCalls,
+      model_tokens_used: runningAccountedTokens,
+    },
+    routing_record: routingRecord,
+    extra_caveats: extraCaveats,
+    extra_incidents: extraIncidents,
+    dynamic_artifacts: dynamicArtifacts,
+    grounded_mitigation_symbol_id: groundedMitigationSymbolId,
+    investigator_verified: investigatorVerified,
+    patch_status: patchStatus,
+  };
+}
+
+async function executeCandidatePipeline(params: {
+  readonly addon: ReturnType<typeof loadCoreNapiAddon>;
   readonly policy: PolicyEngineBridgeHandle;
   readonly session: ReturnType<ReturnType<typeof loadCoreNapiAddon>["RepoSessionBridge"]["openTrustedRepo"]>;
   readonly item: CandidateWorkItem;
@@ -558,14 +1742,14 @@ function executeCandidatePipeline(params: {
   readonly casRoot: string;
   readonly outDir: string | undefined;
   readonly staticOnly: boolean;
+  readonly localOnly: boolean;
   readonly summariesDigest: string;
   readonly indexDigest: string;
   readonly mcpIncidents: readonly string[];
-  readonly extraIncidents: readonly string[];
-  readonly routingRecord: Record<string, unknown> | null;
-  readonly budgetStats: CandidateBudgetStats;
-}): ExportedCandidateResult {
+  readonly modelProvider: PipelineModelProviderConfig | null;
+}): Promise<{ readonly result: ExportedCandidateResult; readonly model_calls_made: number }> {
   const {
+    addon,
     policy,
     session,
     item,
@@ -578,23 +1762,16 @@ function executeCandidatePipeline(params: {
     casRoot,
     outDir,
     staticOnly,
+    localOnly,
     summariesDigest,
     indexDigest,
     mcpIncidents,
-    extraIncidents,
-    routingRecord,
-    budgetStats,
+    modelProvider,
   } = params;
   const cand = item.candidate;
   const attemptId = `att-${cand.candidate_id}-${randomUUID().slice(0, 8)}`;
 
-  // 1. Create admitted attempt in `Queued` inside SQLite WAL ledger.
-  policy.createAttempt(ledgerPath, attemptId, config.policy.max_seal_retries);
-
-  // 2. Queued -> Analyzing
-  let ctx = submitFsm(policy, ledgerPath, attemptId, 0, "Queued", "StartAnalysis", {});
-
-  // 3. Evaluate 7-obligation coverage and Zero-Token Static Gate via Rust `core-intel`.
+  // 1. Evaluate 7-obligation coverage and Zero-Token Static Gate BEFORE creating an attempt (M6B-04).
   const covInput = JSON.stringify({
     report_id: `cov-${cand.candidate_id}`,
     target_resolution: cand.target_resolution,
@@ -616,23 +1793,134 @@ function executeCandidatePipeline(params: {
     covEval.unreachability_certificate !== null;
   const coverageComplete = covEval.status === "CompleteWithinScope";
 
-  // 4. Advance Analyzing -> Deciding / StaticReachable / UnknownCoverageGap (§6.1).
-  // Under `--static-only`, investigation is strictly disabled -> zero model/Docker calls (X-05).
+  // Fail closed with exit 1 when --static-only is omitted, no valid models routing exists,
+  // AND the Zero-Token Static Gate did NOT resolve this candidate as DismissedUnreachable.
+  // Checking BEFORE createAttempt guarantees zero stranded Analyzing rows in ledger.sqlite.
+  if (!staticOnly && !absenceProven && modelProvider === null) {
+    throw new Error(
+      "DynamicProvidersUnconfigured — pass --static-only or configure 'models' routing in config.json",
+    );
+  }
+
+  // 2. Create admitted attempt in `Queued` inside SQLite WAL ledger.
+  policy.createAttempt(ledgerPath, attemptId, config.policy.max_seal_retries);
+
+  try {
+  // 3. Queued -> Analyzing
+  let ctx = submitFsm(policy, ledgerPath, attemptId, 0, "Queued", "StartAnalysis", {});
+
+  const investigationAllowed =
+    !staticOnly && !absenceProven && cand.target_resolution === "Resolved" && modelProvider !== null;
+
+  // 4. Advance Analyzing -> Deciding / StaticReachable / UnknownCoverageGap / Investigating (§6.1).
   ctx = submitFsm(policy, ledgerPath, attemptId, ctx.seq, ctx.state, "AnalysisCompleted", {
     coverage_complete: coverageComplete,
     target_resolved: cand.target_resolution === "Resolved",
     absence_proven: absenceProven,
     feasible_path_proven: hasFeasibleStaticPath,
-    investigation_allowed: false,
+    investigation_allowed: investigationAllowed,
   });
   if (ctx.state === "StaticReachable" || ctx.state === "UnknownCoverageGap") {
     ctx = submitFsm(policy, ledgerPath, attemptId, ctx.seq, ctx.state, "DecideNext", {
-      investigation_allowed: false,
+      investigation_allowed: investigationAllowed,
       target_resolved: cand.target_resolution === "Resolved",
     });
   }
 
-  // 5. Build admissible static facts strictly anchored to real CAS evidence artifacts.
+  // 4b. Run dynamic Dual-LLM loop ONLY when FSM entered Investigating (never on Zero-Token short-circuit!).
+  let dynamicOutcome: DynamicLoopResult = {
+    model_calls_made: 0,
+    budget_stats: { max_steps: 0, used_steps: 0, model_tokens_used: 0 },
+    routing_record: null,
+    extra_caveats: [],
+    extra_incidents: [],
+    dynamic_artifacts: [],
+    grounded_mitigation_symbol_id: null,
+    investigator_verified: false,
+    patch_status: "NotRequested",
+  };
+  if (ctx.state === "Investigating" && modelProvider !== null) {
+    dynamicOutcome = await runDynamicDualLlmForCandidate({
+      addon,
+      session,
+      mp: modelProvider,
+      attemptId,
+      cand,
+      covEval,
+      localOnly,
+    });
+    if (dynamicOutcome.grounded_mitigation_symbol_id !== null) {
+      ctx = submitFsm(policy, ledgerPath, attemptId, ctx.seq, ctx.state, "MitigationInvoked", {});
+      ctx = submitFsm(
+        policy,
+        ledgerPath,
+        attemptId,
+        ctx.seq,
+        ctx.state,
+        "EvaluateMitigationPlan",
+        {
+          mitigation_check_authorized: false,
+          reachability_sandbox_authorized: false,
+        },
+      );
+    } else if (dynamicOutcome.investigator_verified) {
+      ctx = submitFsm(
+        policy,
+        ledgerPath,
+        attemptId,
+        ctx.seq,
+        ctx.state,
+        "HypothesisLikelyReachable",
+        {},
+      );
+      ctx = submitFsm(
+        policy,
+        ledgerPath,
+        attemptId,
+        ctx.seq,
+        ctx.state,
+        "EvaluateReachabilityPlan",
+        {
+          reachability_sandbox_authorized: false,
+        },
+      );
+    } else {
+      ctx = submitFsm(
+        policy,
+        ledgerPath,
+        attemptId,
+        ctx.seq,
+        ctx.state,
+        "InvestigationFinished",
+        {},
+      );
+    }
+  }
+
+  // 5. Build and pre-seal link ALL evidence artifacts via `putAndLinkArtifact` BEFORE `evaluateDecision`!
+  const linkedIds = new Set<string>();
+  const linkPreSeal = (
+    id: string,
+    kind: string,
+    contentUtf8: string,
+    origins: readonly string[],
+  ): void => {
+    if (linkedIds.has(id)) return;
+    linkedIds.add(id);
+    policy.putAndLinkArtifact(
+      JSON.stringify({
+        ledger_path: ledgerPath,
+        cas_root: casRoot,
+        attempt_id: attemptId,
+        artifact_id: id,
+        kind,
+        payload_utf8: contentUtf8,
+        trust_policy_json: trustPolicyRawJson,
+        origins: [...origins],
+      }),
+    );
+  };
+
   const extraArtifacts: Array<{
     id: string;
     kind: string;
@@ -640,52 +1928,75 @@ function executeCandidatePipeline(params: {
     origins: string[];
   }> = [];
   const addedExtraIds = new Set<string>();
-  const addExtraArtifact = (id: string, kind: string, contentUtf8: string, origins: string[]): void => {
+  const addExtraArtifact = (id: string, kind: string, contentUtf8: string, origins: readonly string[]): void => {
     if (addedExtraIds.has(id)) return;
     addedExtraIds.add(id);
-    extraArtifacts.push({ id, kind, content_utf8: contentUtf8, origins });
+    linkPreSeal(id, kind, contentUtf8, origins);
+    extraArtifacts.push({ id, kind, content_utf8: contentUtf8, origins: [...origins] });
   };
+
   // Materialize the manifest, index, and graph evidence artifacts referenced by coverage_report (D5).
   addExtraArtifact(
     `ev-manifest-${session.baseTreeDigest.slice(0, 12)}`,
     "StaticEvidence",
-    JSON.stringify({
-      kind: "manifest_evidence",
-      repo_revision: session.repoRevision,
+    toCanonicalJcsJson({
       base_tree_digest: session.baseTreeDigest,
       entries_digest: sha256Hex(session.listManifestEntries()),
+      kind: "manifest_evidence",
+      repo_revision: session.repoRevision,
     }),
     ["UntrustedRepo"],
   );
   addExtraArtifact(
     `ev-index-${indexDigest.slice(0, 12)}`,
     "StaticEvidence",
-    JSON.stringify({
-      kind: "index_evidence",
+    toCanonicalJcsJson({
       index_digest: indexDigest,
-      summaries_digest: summariesDigest,
       inventory_digest: sha256Hex(session.getIndexInventory()),
+      kind: "index_evidence",
+      summaries_digest: summariesDigest,
     }),
     ["UntrustedRepo"],
   );
   addExtraArtifact(
     `ev-graph-${covEval.graph_digest.slice(0, 12)}`,
     "StaticEvidence",
-    JSON.stringify({
-      kind: "graph_evidence",
+    toCanonicalJcsJson({
       graph_digest: covEval.graph_digest,
+      kind: "graph_evidence",
       reconciled: covEval.reconciled,
     }),
     ["UntrustedRepo"],
   );
+
+  for (const dynArt of dynamicOutcome.dynamic_artifacts) {
+    addExtraArtifact(dynArt.id, dynArt.kind, dynArt.content_utf8, dynArt.origins);
+  }
+
   const facts: Array<Record<string, unknown>> = [];
   const validatedPathIds: string[][] = covEval.paths.map((p) => [...p.symbol_chain]);
+
+  const covRef = `cov-${cand.candidate_id}`;
+  const budgetsRef = `budgets-${cand.candidate_id}`;
+  const routingRef = dynamicOutcome.routing_record !== null ? `routing-${cand.candidate_id}` : null;
+  const budgetsObj = {
+    max_steps: staticOnly ? 0 : dynamicOutcome.budget_stats.max_steps,
+    model_tokens_used: staticOnly ? 0 : dynamicOutcome.budget_stats.model_tokens_used,
+    static_only: staticOnly,
+    used_steps: staticOnly ? 0 : dynamicOutcome.budget_stats.used_steps,
+  };
+  linkPreSeal(covRef, "CoverageReport", toCanonicalJcsJson(covEval.coverage_report), ["UntrustedRepo"]);
+  linkPreSeal(budgetsRef, "StaticEvidence", toCanonicalJcsJson(budgetsObj), []);
+  if (routingRef !== null && dynamicOutcome.routing_record !== null) {
+    linkPreSeal(routingRef, "StaticEvidence", toCanonicalJcsJson(dynamicOutcome.routing_record), []);
+  }
 
   let staticCertRef: string | null = null;
   let staticCertJson: Record<string, unknown> | null = null;
   if (absenceProven && covEval.unreachability_certificate !== null) {
     staticCertRef = `static-cert-${cand.candidate_id}`;
     staticCertJson = covEval.unreachability_certificate;
+    linkPreSeal(staticCertRef, "StaticEvidence", toCanonicalJcsJson(staticCertJson), ["UntrustedRepo"]);
     facts.push({
       attempt_id: attemptId,
       candidate_id: cand.candidate_id,
@@ -701,7 +2012,7 @@ function executeCandidatePipeline(params: {
   } else if (hasFeasibleStaticPath) {
     const witnessId = `static-witness-${cand.candidate_id}`;
     const firstFeasible = covEval.paths.find((p) => p.is_feasible_static);
-    addExtraArtifact(witnessId, "StaticEvidence", JSON.stringify(firstFeasible), ["UntrustedRepo"]);
+    addExtraArtifact(witnessId, "StaticEvidence", toCanonicalJcsJson(firstFeasible), ["UntrustedRepo"]);
     facts.push({
       attempt_id: attemptId,
       candidate_id: cand.candidate_id,
@@ -716,23 +2027,37 @@ function executeCandidatePipeline(params: {
     });
   }
 
-  const caveats: Array<{
-    code: string;
-    subject: string;
-    evidence_id: string;
-    detail: string;
-  }> = [];
-  const rawCaveatEntries: Array<{
-    readonly code: string;
-    readonly subject: string;
-    readonly detail: string;
-  }> = item.extra_caveats.map((c) => ({
-    code: c.code,
-    subject: c.subject,
-    detail: c.detail,
-  }));
+  const caveatRedactor: PayloadRedactor = {
+    redactSecrets: (raw, isFix) =>
+      JSON.parse(policy.redactSecrets(raw, isFix)) as ReturnType<PayloadRedactor["redactSecrets"]>,
+  };
+  const baseCaveatEntries: DynamicCaveatEntry[] = [
+    ...item.extra_caveats.map((c) => ({
+      code: c.code,
+      subject: redactCaveatDetail(c.subject, caveatRedactor),
+      detail: redactCaveatDetail(c.detail, caveatRedactor),
+    })),
+    ...dynamicOutcome.extra_caveats.map((c) => ({
+      code: c.code,
+      subject: redactCaveatDetail(c.subject, caveatRedactor),
+      detail: redactCaveatDetail(c.detail, caveatRedactor),
+    })),
+  ];
+  const initialCaveatsPayload: Array<{ code: string; subject: string; evidence_id: string; detail: string }> = [];
+  if (baseCaveatEntries.length > 0) {
+    const caveatArtId = `caveat-ev-${cand.candidate_id}`;
+    addExtraArtifact(caveatArtId, "StaticEvidence", toCanonicalJcsJson(baseCaveatEntries), ["UntrustedIntel"]);
+    for (const c of baseCaveatEntries) {
+      initialCaveatsPayload.push({
+        code: c.code,
+        subject: c.subject,
+        evidence_id: caveatArtId,
+        detail: c.detail,
+      });
+    }
+  }
 
-  const incidents = [...new Set([...mcpIncidents, ...extraIncidents])].sort();
+  const incidents = [...new Set([...mcpIncidents, ...dynamicOutcome.extra_incidents])].sort();
   const obligations =
     item.force_blocked_reason !== undefined
       ? [
@@ -745,8 +2070,19 @@ function executeCandidatePipeline(params: {
         ]
       : [];
 
-  // 6. Run pure deterministic `core-policy::PureDecisionEngine` via `core-napi` first with empty
-  //    remediation so `remediation[]` can never influence the base verdict (§11.2).
+  const mitigationInput =
+    dynamicOutcome.grounded_mitigation_symbol_id !== null
+      ? {
+          status: "Incomplete",
+          invoked_and_anchored: true,
+          validated_path_count: 0,
+          dominance_ref: null,
+          all_paths_ref: null,
+          control_run_ref: null,
+        }
+      : null;
+
+  // 6. Run real ledger/CAS-verified `core-policy::PureDecisionEngine` via `core-napi` (§8.1–§8.2).
   const makeDecisionInput = (
     curRemediation: readonly Record<string, unknown>[],
     curCaveats: readonly { code: string; subject: string; evidence_id: string; detail: string }[],
@@ -765,37 +2101,17 @@ function executeCandidatePipeline(params: {
       obligations,
       incidents,
       static_only: staticOnly,
-      mitigation: null,
+      mitigation: mitigationInput,
       frozen_base_assessment: null,
-      patch_status: "NotRequested",
+      patch_status: dynamicOutcome.patch_status,
       fix_comparison: null,
       remediation: curRemediation,
       caveats: curCaveats,
       uncertainty_reasons: [],
     });
 
-  const buildCaveatsPayload = (
-    entries: ReadonlyArray<{ code: string; subject: string; detail: string }>,
-  ): Array<{ code: string; subject: string; evidence_id: string; detail: string }> => {
-    if (entries.length === 0) return [];
-    const caveatArtId = `caveat-ev-${cand.candidate_id}`;
-    const idx = extraArtifacts.findIndex((a) => a.id === caveatArtId);
-    const content = JSON.stringify(entries);
-    if (idx >= 0) {
-      extraArtifacts[idx] = { id: caveatArtId, kind: "StaticEvidence", content_utf8: content, origins: ["UntrustedIntel"] };
-    } else {
-      addExtraArtifact(caveatArtId, "StaticEvidence", content, ["UntrustedIntel"]);
-    }
-    return entries.map((c) => ({
-      code: c.code,
-      subject: c.subject,
-      evidence_id: caveatArtId,
-      detail: c.detail,
-    }));
-  };
-
   let decision = JSON.parse(
-    policy.evaluateDecision(makeDecisionInput([], buildCaveatsPayload(rawCaveatEntries))),
+    policy.evaluateDecision(makeDecisionInput([], initialCaveatsPayload), ledgerPath, casRoot),
   ) as DecisionOutputJson;
 
   // 6b. Construct signed Tier 1 & opt-in Tier 3 remediation[] for non-Dismissed* advisories (D8, W-C).
@@ -874,10 +2190,11 @@ function executeCandidatePipeline(params: {
     }
 
     const candidateRemediation: Record<string, unknown>[] = [];
+    const tier1CaveatEntries: DynamicCaveatEntry[] = [];
     if (tier1Entry !== null) {
       candidateRemediation.push(tier1Entry);
     } else if (tier1InvalidReason !== null) {
-      rawCaveatEntries.push({
+      tier1CaveatEntries.push({
         code: "Tier1ValidationFailed",
         subject: cand.source_id,
         detail: tier1InvalidReason,
@@ -904,12 +2221,12 @@ function executeCandidatePipeline(params: {
       addExtraArtifact(
         guidanceRef,
         "RemediationGuidance",
-        JSON.stringify({
-          label: "Non vérifié, revue requise",
-          unverified: true,
-          review_required: true,
+        toCanonicalJcsJson({
           advisory_id: adv.advisory_id,
           guidance: sanitizedGuidance.text,
+          label: "Non vérifié, revue requise",
+          review_required: true,
+          unverified: true,
         }),
         ["UntrustedIntel"],
       );
@@ -919,31 +2236,73 @@ function executeCandidatePipeline(params: {
       });
     }
 
+    const buildTier1CaveatsPayload = (
+      extraEntries: readonly DynamicCaveatEntry[],
+    ): Array<{ code: string; subject: string; evidence_id: string; detail: string }> => {
+      if (extraEntries.length === 0) return [...initialCaveatsPayload];
+      const caveatTier1Id = `caveat-tier1-${cand.candidate_id}`;
+      addExtraArtifact(caveatTier1Id, "StaticEvidence", toCanonicalJcsJson(extraEntries), ["UntrustedIntel"]);
+      return [
+        ...initialCaveatsPayload,
+        ...extraEntries.map((c) => ({
+          code: c.code,
+          subject: c.subject,
+          evidence_id: caveatTier1Id,
+          detail: c.detail,
+        })),
+      ];
+    };
+
     if (candidateRemediation.length > 0) {
-      const rebuiltCaveats = buildCaveatsPayload(rawCaveatEntries);
+      const rebuiltCaveats = buildTier1CaveatsPayload(tier1CaveatEntries);
       try {
         decision = JSON.parse(
-          policy.evaluateDecision(makeDecisionInput(candidateRemediation, rebuiltCaveats)),
+          policy.evaluateDecision(
+            makeDecisionInput(candidateRemediation, rebuiltCaveats),
+            ledgerPath,
+            casRoot,
+          ),
         ) as DecisionOutputJson;
       } catch {
         // Fail closed: drop Tier 1 on Rust validation rejection and record caveat (W-C).
         const withoutTier1 = candidateRemediation.filter((r) => r["tier"] !== 1);
-        if (candidateRemediation.some((r) => r["tier"] === 1)) {
-          rawCaveatEntries.push({
-            code: "Tier1ValidationFailed",
-            subject: cand.source_id,
-            detail: "Rust policy engine rejected Tier 1 upgrade fields (W-C)",
-          });
-        }
+        const failEntries: DynamicCaveatEntry[] = candidateRemediation.some((r) => r["tier"] === 1)
+          ? [
+              ...tier1CaveatEntries,
+              {
+                code: "Tier1ValidationFailed",
+                subject: cand.source_id,
+                detail: "Rust policy engine rejected Tier 1 upgrade fields (W-C)",
+              },
+            ]
+          : tier1CaveatEntries;
         decision = JSON.parse(
-          policy.evaluateDecision(makeDecisionInput(withoutTier1, buildCaveatsPayload(rawCaveatEntries))),
+          policy.evaluateDecision(
+            makeDecisionInput(withoutTier1, buildTier1CaveatsPayload(failEntries)),
+            ledgerPath,
+            casRoot,
+          ),
         ) as DecisionOutputJson;
       }
-    } else if (rawCaveatEntries.length > caveats.length) {
+    } else if (tier1CaveatEntries.length > 0) {
       decision = JSON.parse(
-        policy.evaluateDecision(makeDecisionInput([], buildCaveatsPayload(rawCaveatEntries))),
+        policy.evaluateDecision(
+          makeDecisionInput([], buildTier1CaveatsPayload(tier1CaveatEntries)),
+          ledgerPath,
+          casRoot,
+        ),
       ) as DecisionOutputJson;
     }
+  }
+
+  // M6B Soundness Guarantee: without M6C live sandbox 2x2 verification, NEVER emit ValidatedFix or Tier 2.
+  if (
+    decision.verdict === "ValidatedFix" ||
+    decision.remediation.some((r) => r["tier"] === 2)
+  ) {
+    throw new Error(
+      "M6B SoundnessViolation: ValidatedFix and Tier2VerifiedPatch are strictly forbidden without M6C sandbox 2x2 validation",
+    );
   }
 
   // 7. Deciding -> Sealing (freezing seq & prefix boundary per §10.3).
@@ -952,9 +2311,8 @@ function executeCandidatePipeline(params: {
   });
   const frozenSeq = ctx.frozen_seq ?? ctx.seq;
 
-  const covRef = `cov-${cand.candidate_id}`;
-  const budgetsRef = `budgets-${cand.candidate_id}`;
   const transitionsRef = `transitions-${cand.candidate_id}`;
+  const notRunReason = staticOnly ? "static-only" : "m6b-no-sandbox";
 
   const bundleDraft = {
     schema_version: "lynceus-bundle/v3.1",
@@ -987,10 +2345,10 @@ function executeCandidatePipeline(params: {
     coverage_report_ref: covRef,
     validated_path_ids: validatedPathIds,
     static_certificate_ref: staticCertRef,
-    mitigation_symbol_id: null,
+    mitigation_symbol_id: dynamicOutcome.grounded_mitigation_symbol_id,
     mitigation: {
       status: decision.mitigation_status,
-      invoked_and_anchored: false,
+      invoked_and_anchored: dynamicOutcome.grounded_mitigation_symbol_id !== null,
       validated_path_count: 0,
       dominance_ref: null,
       all_paths_ref: null,
@@ -1006,18 +2364,18 @@ function executeCandidatePipeline(params: {
     comparison_id: null,
     regression_scope_ref: null,
     before: {
-      security: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: "static-only" },
-      regression: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: "static-only" },
+      security: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: notRunReason },
+      regression: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: notRunReason },
     },
     after: {
-      security: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: "static-only" },
-      regression: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: "static-only" },
+      security: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: notRunReason },
+      regression: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: notRunReason },
     },
     runs: [],
     incidents,
     obligations,
     budgets_ref: budgetsRef,
-    routing_ref: routingRecord !== null ? `routing-${cand.candidate_id}` : null,
+    routing_ref: routingRef,
     transitions_ref: transitionsRef,
     frozen_seq: frozenSeq,
     artifacts: [],
@@ -1035,13 +2393,8 @@ function executeCandidatePipeline(params: {
     allow_unverified_guidance_tier3: allowTier3Guidance,
     bundle: bundleDraft,
     coverage_report: covEval.coverage_report,
-    budgets: {
-      max_steps: staticOnly ? 0 : budgetStats.max_steps,
-      used_steps: staticOnly ? 0 : budgetStats.used_steps,
-      model_tokens_used: staticOnly ? 0 : budgetStats.model_tokens_used,
-      static_only: staticOnly,
-    },
-    routing: routingRecord,
+    budgets: budgetsObj,
+    routing: dynamicOutcome.routing_record,
     static_certificate: staticCertJson,
     extra_artifacts: extraArtifacts,
   };
@@ -1049,28 +2402,41 @@ function executeCandidatePipeline(params: {
   try {
     policy.sealAndPublish(JSON.stringify(sealReq));
   } catch (err: unknown) {
-    const stateObj = JSON.parse(policy.loadAttemptState(ledgerPath, attemptId)) as { state: string };
+    const safeErrReason = err instanceof Error ? err.message : String(err);
+    let stateObj = JSON.parse(policy.loadAttemptState(ledgerPath, attemptId)) as { state: string };
+    // M6B-P2-08: Ensure pre-publish sealAndPublish rejections never strand an attempt in Sealing.
+    if (stateObj.state === "Sealing") {
+      try {
+        policy.blockPublication(ledgerPath, attemptId, safeErrReason.slice(0, 256));
+        stateObj = JSON.parse(policy.loadAttemptState(ledgerPath, attemptId)) as { state: string };
+      } catch {
+        // Best-effort transition; still never emit a verdict.
+      }
+    }
     const techStatus = stateObj.state === "Aborted" ? "Aborted" : "PublicationBlocked";
     return {
-      attempt_id: attemptId,
-      candidate_id: cand.candidate_id,
-      source_id: cand.source_id,
-      source_type: cand.source_type,
-      technical_status: techStatus,
-      target_resolution: cand.target_resolution,
-      verdict: null,
-      subject: null,
-      decision_rule_id: null,
-      proof_origin: null,
-      advisory: null,
-      review_required: true,
-      coverage_status: decision.coverage_status,
-      caveats: decision.caveats,
-      uncertainty_reasons: decision.uncertainty_reasons,
-      remediation: decision.remediation,
-      bundle_digest: null,
-      bundle_dir: null,
-      error_reason: err instanceof Error ? err.message : String(err),
+      model_calls_made: dynamicOutcome.model_calls_made,
+      result: {
+        attempt_id: attemptId,
+        candidate_id: cand.candidate_id,
+        source_id: cand.source_id,
+        source_type: cand.source_type,
+        technical_status: techStatus,
+        target_resolution: cand.target_resolution,
+        verdict: null,
+        subject: null,
+        decision_rule_id: null,
+        proof_origin: null,
+        advisory: null,
+        review_required: true,
+        coverage_status: decision.coverage_status,
+        caveats: decision.caveats,
+        uncertainty_reasons: decision.uncertainty_reasons,
+        remediation: decision.remediation,
+        bundle_digest: null,
+        bundle_dir: null,
+        error_reason: safeErrReason,
+      },
     };
   }
 
@@ -1104,25 +2470,28 @@ function executeCandidatePipeline(params: {
 
   if (!verified.valid) {
     return {
-      attempt_id: attemptId,
-      candidate_id: cand.candidate_id,
-      source_id: cand.source_id,
-      source_type: cand.source_type,
-      technical_status: "InvalidEvidence",
-      target_resolution: cand.target_resolution,
-      verdict: null,
-      subject: null,
-      decision_rule_id: null,
-      proof_origin: null,
-      advisory: null,
-      review_required: true,
-      coverage_status: decision.coverage_status,
-      caveats: decision.caveats,
-      uncertainty_reasons: decision.uncertainty_reasons,
-      remediation: decision.remediation,
-      bundle_digest: loaded.bundle_digest,
-      bundle_dir: null,
-      error_reason: verified.reason ?? "offline read-back verification failed",
+      model_calls_made: dynamicOutcome.model_calls_made,
+      result: {
+        attempt_id: attemptId,
+        candidate_id: cand.candidate_id,
+        source_id: cand.source_id,
+        source_type: cand.source_type,
+        technical_status: "InvalidEvidence",
+        target_resolution: cand.target_resolution,
+        verdict: null,
+        subject: null,
+        decision_rule_id: null,
+        proof_origin: null,
+        advisory: null,
+        review_required: true,
+        coverage_status: decision.coverage_status,
+        caveats: decision.caveats,
+        uncertainty_reasons: decision.uncertainty_reasons,
+        remediation: decision.remediation,
+        bundle_digest: loaded.bundle_digest,
+        bundle_dir: null,
+        error_reason: verified.reason ?? "offline read-back verification failed",
+      },
     };
   }
 
@@ -1131,27 +2500,46 @@ function executeCandidatePipeline(params: {
       ? exportVerifiedBundleDirectory(casRoot, outDir, attemptId, loaded.manifest_json, loaded.seal_json)
       : null;
 
+  // M6B-P2-02: Return redacted/sealed manifest caveats rather than pre-seal decision.caveats.
+  const sealedCaveats = parseSealedManifestCaveats(
+    loaded.manifest_json,
+    trustPolicy.max_manifest_bytes,
+    decision.caveats,
+  );
+
   return {
-    attempt_id: attemptId,
-    candidate_id: cand.candidate_id,
-    source_id: cand.source_id,
-    source_type: cand.source_type,
-    technical_status: "Finalized",
-    target_resolution: cand.target_resolution,
-    verdict: verified.verdict ?? decision.verdict,
-    subject: decision.subject,
-    decision_rule_id: verified.rule_id ?? decision.decision_rule_id,
-    proof_origin: decision.proof_origin,
-    advisory: verified.advisory ?? decision.advisory,
-    review_required: verified.review_required ?? decision.review_required,
-    coverage_status: decision.coverage_status,
-    caveats: decision.caveats,
-    uncertainty_reasons: decision.uncertainty_reasons,
-    remediation: decision.remediation,
-    bundle_digest: loaded.bundle_digest,
-    bundle_dir: bundleDir,
-    ...(item.summary_text !== undefined ? { summary_text: item.summary_text } : {}),
+    model_calls_made: dynamicOutcome.model_calls_made,
+    result: {
+      attempt_id: attemptId,
+      candidate_id: cand.candidate_id,
+      source_id: cand.source_id,
+      source_type: cand.source_type,
+      technical_status: "Finalized",
+      target_resolution: cand.target_resolution,
+      verdict: verified.verdict ?? decision.verdict,
+      subject: decision.subject,
+      decision_rule_id: verified.rule_id ?? decision.decision_rule_id,
+      proof_origin: decision.proof_origin,
+      advisory: verified.advisory ?? decision.advisory,
+      review_required: verified.review_required ?? decision.review_required,
+      coverage_status: decision.coverage_status,
+      caveats: sealedCaveats,
+      uncertainty_reasons: decision.uncertainty_reasons,
+      remediation: decision.remediation,
+      bundle_digest: loaded.bundle_digest,
+      bundle_dir: bundleDir,
+      ...(item.summary_text !== undefined ? { summary_text: item.summary_text } : {}),
+    },
   };
+  } catch (err: unknown) {
+    try {
+      const safeReason = err instanceof Error ? err.message : String(err);
+      policy.abortAttempt(ledgerPath, attemptId, safeReason.slice(0, 256));
+    } catch {
+      // Best-effort abort: never mask the original error or mutate terminal states.
+    }
+    throw err;
+  }
 }
 
 export async function runVerifyOrScanAiPipeline(
@@ -1162,16 +2550,46 @@ export async function runVerifyOrScanAiPipeline(
   if (opts.format === "sarif" && (command !== "verify" || opts.sarifPath === undefined)) {
     throw new Error("--format sarif requires --sarif <file> (refusing to write JSON into report.sarif)");
   }
-  // A-12: Fail closed when --static-only is omitted and no live model provider is configured.
-  if (!opts.staticOnly && opts.modelProvider === undefined) {
-    throw new Error(
-      "DynamicProvidersUnconfigured — pass --static-only or configure model routing / sandbox providers",
-    );
-  }
 
   const addon = loadCoreNapiAddon(opts.nativeAddonPath);
   const { config, trustPolicy, trustPolicyPath, ledgerPath, casRoot, snapshotRoot } =
     loadOperatorConfig(opts.configDir);
+
+  // Enforce --local-only BEFORE opening any repo session, issuing any Rust auth nonce, or opening any socket.
+  if (!opts.staticOnly && opts.localOnly) {
+    if (opts.modelProvider !== undefined) {
+      for (const dest of opts.modelProvider.destinations.values()) {
+        const check = validateStrictHttpAuthority(dest.endpoint_url);
+        if (!check.ok || !check.isLoopback || !dest.is_local_loopback) {
+          throw new LocalOnlyViolationError(
+            `remote model endpoint '${dest.endpoint_url}' blocked by --local-only`,
+          );
+        }
+      }
+    } else if (config.models !== undefined) {
+      assertModelsAllowedUnderLocalOnly(config.models);
+    }
+  }
+
+  let activeModelProvider: PipelineModelProviderConfig | null = null;
+  if (!opts.staticOnly) {
+    if (opts.modelProvider !== undefined) {
+      activeModelProvider = opts.modelProvider;
+    } else if (config.models !== undefined) {
+      const resolved = resolveModelsConfigToProvider(config.models, {
+        localOnly: opts.localOnly,
+      });
+      activeModelProvider = {
+        destinations: resolved.destinations,
+        routing: resolved.routing,
+        patchGeneratorConfigured: resolved.patchGeneratorConfigured,
+        maxSteps: resolved.maxSteps,
+        maxTotalTokens: resolved.maxTotalTokens,
+        timeoutMs: resolved.timeoutMs,
+        maxResponseBytes: resolved.maxResponseBytes,
+      };
+    }
+  }
   const trustPolicyFileRes = readRegularFileNoFollow(
     trustPolicyPath,
     MAX_TRUST_POLICY_BYTES,
@@ -1514,206 +2932,13 @@ export async function runVerifyOrScanAiPipeline(
       }
     }
 
-    // A-12: Wire @lynceus/agent-runtime + @lynceus/model-transport when dynamic modelProvider is configured.
-    let routingRecord: Record<string, unknown> | null = null;
-    const dynamicBudgetByCandidate = new Map<string, CandidateBudgetStats>();
-    const dynamicIncidentsByCandidate = new Map<string, readonly string[]>();
-    if (!opts.staticOnly && opts.modelProvider !== undefined) {
-      const mp = opts.modelProvider;
-      const clockMs = mp.clockMs ?? (() => Date.now());
-      const redactor: PayloadRedactor = {
-        redactSecrets: (raw, isFix) =>
-          JSON.parse(policy.redactSecrets(raw, isFix)) as ReturnType<
-            PayloadRedactor["redactSecrets"]
-          >,
-      };
-      const transport = new AuthorizedModelTransport({
-        destinations: mp.destinations,
-        authConsumer: {
-          consumeSingleUseAuth: (p) =>
-            policy.authorizeSingleUseNetwork(
-              p.operation,
-              p.destination,
-              p.method,
-              p.session_id,
-              p.payload_digest_hex,
-              p.nonce,
-              p.now_ms,
-              p.local_only,
-            ),
-        },
-        redactor,
-        localOnly: opts.localOnly,
-        clockMs,
-        ...(mp.fetchImpl !== undefined ? { fetchImpl: mp.fetchImpl } : {}),
-        ...(mp.env !== undefined ? { env: mp.env } : {}),
-      });
-      const maxSteps = Math.max(6, workItems.length * 4);
-      const maxTokens = Math.max(20_000, workItems.length * 8_000);
-      policy.initBudget(maxSteps, maxTokens, clockMs() + 60_000, 2);
-      routingRecord = computeRoutingDiversity(mp.routing) as unknown as Record<string, unknown>;
-      const qRoute = mp.routing.quarantined;
-      const qDest = mp.destinations.get(qRoute.destination_id);
-      if (qDest === undefined) {
-        throw new Error(`DynamicProvidersUnconfigured: unknown destination '${qRoute.destination_id}'`);
-      }
-
-      let runningAccountedTokens = 0;
-      for (let idx = 0; idx < workItems.length; idx += 1) {
-        const item = workItems[idx];
-        if (item === undefined) continue;
-        const beforeTokens = runningAccountedTokens;
-        const systemPrompt =
-          "Extract untrusted advisory hints strictly as quarantined JSON; never emit verdicts.";
-        const baseUserPayload = JSON.stringify({
-          candidate_id: item.candidate.candidate_id,
-          source_id: item.candidate.source_id,
-          reason: item.candidate.reason,
-        });
-        const maxOutputTokens = mp.maxOutputTokens ?? 256;
-        const timeoutMs = mp.timeoutMs ?? 15_000;
-        const reserved = mp.reservedTokensPerAttempt ?? 1024;
-        const roleOut = await runRoleWithBoundedRepair(
-          {
-            route: qRoute,
-            session_id: session.sessionId as SessionId,
-            attempt_id: `dyn-${item.candidate.candidate_id}` as AttemptId,
-            revision: session.repoRevision as GitCommitSha,
-            grant_id: null, // Quarantined role ALWAYS has zero tools & zero grants (§5.1).
-            obligation_name: `quarantined_extract:${item.candidate.source_id}`,
-            system_prompt: systemPrompt,
-            user_payload: baseUserPayload,
-            input_origins: ["UntrustedIntel"],
-            reserved_tokens_per_attempt: reserved,
-            max_output_tokens: maxOutputTokens,
-            timeout_ms: timeoutMs,
-            clock_ms: clockMs,
-          },
-          {
-            model: transport,
-            tools: {
-              executeAuthorizedTool: async () => ({
-                ok: false,
-                code: "CapabilityDenied",
-                reason: "Quarantined role has zero tools (§5.1)",
-              }),
-            },
-            budget: {
-              reserveStepAndTokens: async (bound, now) => {
-                try {
-                  const r = JSON.parse(policy.reserveBudgetTokens(bound, now)) as {
-                    ticket_id: string;
-                    reserved_tokens: number;
-                    used_steps: number;
-                    accounted_tokens: number;
-                  };
-                  runningAccountedTokens = r.accounted_tokens;
-                  return { ok: true, ...r };
-                } catch (err: unknown) {
-                  return {
-                    ok: false,
-                    code: "BudgetExhausted",
-                    reason: err instanceof Error ? err.message : String(err),
-                  };
-                }
-              },
-              settleTokens: async (ticketId, attested) => {
-                const safeAttested =
-                  attested !== null &&
-                  Number.isInteger(attested) &&
-                  attested >= 0 &&
-                  attested <= MAX_U32_TOKENS
-                    ? attested
-                    : null;
-                const settled = JSON.parse(
-                  policy.settleBudgetTokens(ticketId, safeAttested),
-                ) as { accounted_tokens: number };
-                runningAccountedTokens = settled.accounted_tokens;
-              },
-            },
-            auth_issuer: {
-              issueModelCallAuth: async (_role, destId, payloadUtf8, now) => {
-                const dest = mp.destinations.get(destId);
-                if (dest === undefined) {
-                  throw new Error(`Unknown model destination '${destId}'`);
-                }
-                const { payload_digest_hex } = computeAuthorizedRequestDigest(
-                  dest,
-                  {
-                    role: qRoute.role,
-                    destination_id: destId,
-                    model_id: qRoute.model_id,
-                    tool_mode: qRoute.tool_mode,
-                    system_prompt: systemPrompt,
-                    user_payload: payloadUtf8,
-                    allowed_tools: [],
-                    max_output_tokens: maxOutputTokens,
-                    timeout_ms: timeoutMs,
-                  },
-                  redactor,
-                );
-                const nonce = `dyn-${randomUUID()}`;
-                const expiresAtMs = now + timeoutMs;
-                policy.issueSingleUseNetworkAuth(
-                  JSON.stringify({
-                    operation: "ModelCall",
-                    destination: dest.endpoint_url,
-                    method: "POST",
-                    session_id: session.sessionId,
-                    payload_digest_hex,
-                    nonce,
-                    expires_at_ms: expiresAtMs,
-                  }),
-                );
-                return {
-                  operation: "ModelCall",
-                  destination: dest.endpoint_url,
-                  method: "POST",
-                  session_id: session.sessionId as SessionId,
-                  payload_digest: payload_digest_hex as Sha256Digest,
-                  nonce,
-                  expires_at_ms: expiresAtMs,
-                };
-              },
-            },
-          },
-        );
-        modelCallsMade += roleOut.attempts_used;
-        const candidateKey = `${idx}:${item.candidate.candidate_id}`;
-        dynamicBudgetByCandidate.set(candidateKey, {
-          max_steps: maxSteps,
-          used_steps: roleOut.attempts_used,
-          model_tokens_used: Math.max(0, runningAccountedTokens - beforeTokens),
-        });
-        if (!roleOut.ok) {
-          workItems[idx] = {
-            ...item,
-            extra_caveats: [
-              ...item.extra_caveats,
-              {
-                code: roleOut.code,
-                subject: item.candidate.source_id,
-                evidence_id: `dyn-${item.candidate.candidate_id}`,
-                detail: roleOut.reason,
-              },
-            ],
-          };
-          if (roleOut.code === "BudgetExhausted") {
-            dynamicIncidentsByCandidate.set(candidateKey, ["BudgetExhausted"]);
-          } else if (roleOut.code === "TransportError" || roleOut.code === "CapabilityDenied") {
-            dynamicIncidentsByCandidate.set(candidateKey, ["InfraError"]);
-          }
-        }
-      }
-    }
-
     const results: ExportedCandidateResult[] = [];
     const resultsBySarifKey = new Map<string, ExportedCandidateResult>();
     for (let idx = 0; idx < workItems.length; idx += 1) {
       const item = workItems[idx];
       if (item === undefined) continue;
-      const candidateKey = `${idx}:${item.candidate.candidate_id}`;
-      const res = executeCandidatePipeline({
+      const out = await executeCandidatePipeline({
+        addon,
         policy,
         session,
         item,
@@ -1726,20 +2951,16 @@ export async function runVerifyOrScanAiPipeline(
         casRoot,
         outDir: opts.outDir,
         staticOnly: opts.staticOnly,
+        localOnly: opts.localOnly,
         summariesDigest,
         indexDigest,
         mcpIncidents,
-        extraIncidents: dynamicIncidentsByCandidate.get(candidateKey) ?? [],
-        routingRecord,
-        budgetStats: dynamicBudgetByCandidate.get(candidateKey) ?? {
-          max_steps: 0,
-          used_steps: 0,
-          model_tokens_used: 0,
-        },
+        modelProvider: activeModelProvider,
       });
-      results.push(res);
+      modelCallsMade += out.model_calls_made;
+      results.push(out.result);
       if (item.sarif_key !== undefined) {
-        resultsBySarifKey.set(item.sarif_key, res);
+        resultsBySarifKey.set(item.sarif_key, out.result);
       }
     }
 

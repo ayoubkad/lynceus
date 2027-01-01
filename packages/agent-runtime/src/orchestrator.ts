@@ -93,7 +93,7 @@ function allowedToolsForRole(role: AgentRole): readonly ToolCallRequest["tool"][
     case "investigator":
       return ["read_symbol_slice", "propose_hypothesis"];
     case "skeptic":
-      return ["read_symbol_slice", "propose_objection"];
+      return ["propose_objection"];
     case "patch_generator":
       return ["propose_patch"];
   }
@@ -210,6 +210,8 @@ export async function runRoleWithBoundedRepair(
   const executedTools: ToolExecutionResult[] = [];
   let repairFeedback: string | undefined;
   let attemptsUsed = 0;
+  let sawTransportError = false;
+  let sawNonTransportFailure = false;
 
   for (let attempt = 0; attempt <= MAX_REPAIRS_AFTER_INITIAL; attempt += 1) {
     const nowMs = input.clock_ms();
@@ -309,6 +311,7 @@ export async function runRoleWithBoundedRepair(
           preserve_independent_witnesses: true,
         };
       }
+      sawTransportError = true;
       repairFeedback = `${result.code}: ${result.reason}`;
       continue;
     }
@@ -338,6 +341,7 @@ export async function runRoleWithBoundedRepair(
           preserve_independent_witnesses: true,
         };
       }
+      sawNonTransportFailure = true;
       repairFeedback = extracted.reason;
       continue;
     }
@@ -400,14 +404,24 @@ export async function runRoleWithBoundedRepair(
           preserve_independent_witnesses: true,
         };
       }
-      // If response was purely a parsed JSON-Action envelope, request final structured role output next repair step.
-      if (extracted.fromJsonAction) {
-        repairFeedback = "Tool call authorized and executed. Return final strict role JSON object.";
+      // If response was purely a parsed JSON-Action envelope or native tool_call with null raw_text,
+      // return bounded sanitized tool output and request final strict role JSON object next repair step.
+      if (extracted.fromJsonAction || result.response.raw_text === null) {
+        const toolSummary = executedTools
+          .map((t) => (t.ok ? `${t.tool}:${t.payload_json}` : `DENIED:${t.code}`))
+          .join("\n")
+          .slice(0, 8_192);
+        sawNonTransportFailure = true;
+        repairFeedback =
+          toolSummary.length > 0
+            ? `Tool call authorized and executed.\n[TOOL_RESULTS]: ${toolSummary}\nReturn final strict role JSON object.`
+            : "Tool call authorized and executed. Return final strict role JSON object.";
         continue;
       }
     }
 
     if (result.response.raw_text === null) {
+      sawNonTransportFailure = true;
       repairFeedback = "Model returned null raw_text; strict role JSON object required.";
       continue;
     }
@@ -415,10 +429,12 @@ export async function runRoleWithBoundedRepair(
     // Strict JSON parse (duplicate-key rejection) + role schema validation + zero verdict injection.
     const validated = safeParseStrictJson(roleSchema, result.response.raw_text);
     if (!validated.ok) {
+      sawNonTransportFailure = true;
       repairFeedback = `Schema validation failed: ${validated.error}`;
       continue;
     }
     if (containsForbiddenVerdictAttempt(validated.data)) {
+      sawNonTransportFailure = true;
       repairFeedback = "Output illegally referenced a verdict or NeedsHumanReview.";
       continue;
     }
@@ -439,6 +455,19 @@ export async function runRoleWithBoundedRepair(
   }
 
   // Repair cap exhausted (initial + 2 repairs = 3 attempts). Stop ONLY this obligation (§5.2, X-03).
+  // Preserve TransportError classification when every failure was a transport/timeout/HTTP error (M6B-13).
+  if (sawTransportError && !sawNonTransportFailure) {
+    return {
+      ok: false,
+      code: "TransportError",
+      obligation_stopped: input.obligation_name,
+      reason: `Model transport failed after ${attemptsUsed} attempts: ${repairFeedback ?? "unknown transport error"}`,
+      attempts_used: attemptsUsed,
+      repairs_used: Math.max(0, attemptsUsed - 1),
+      delegate_to_rust_decision: true,
+      preserve_independent_witnesses: true,
+    };
+  }
   return {
     ok: false,
     code: "ModelOutputInvalid",
