@@ -432,6 +432,57 @@ impl SqliteLedgerStore {
         row.map(Sha256Digest::parse).transpose()
     }
 
+    /// Looks up `(digest, kind, length)` for an artifact already linked to `attempt_id`.
+    pub fn lookup_artifact_meta(
+        &self,
+        attempt_id: &AttemptId,
+        artifact_id: &ArtifactId,
+    ) -> Result<Option<(Sha256Digest, String, u64)>, PolicyError> {
+        let row: Option<(String, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT aa.digest, a.kind, a.length
+                 FROM attempt_artifacts aa
+                 JOIN artifacts a ON a.digest = aa.digest
+                 WHERE aa.attempt_id = ?1 AND aa.artifact_id = ?2",
+                params![attempt_id.as_str(), artifact_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| PolicyError::AdapterFailure(e.to_string()))?;
+        match row {
+            None => Ok(None),
+            Some((dg, kind, len)) => Ok(Some((
+                Sha256Digest::parse(dg)?,
+                kind,
+                u64::try_from(len).map_err(|_| PolicyError::IntegerOutOfSafeRange(len))?,
+            ))),
+        }
+    }
+
+    /// Looks up `(kind, length)` for an existing `artifacts` row keyed by `digest`.
+    pub fn lookup_digest_meta(
+        &self,
+        digest: &Sha256Digest,
+    ) -> Result<Option<(String, u64)>, PolicyError> {
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT kind, length FROM artifacts WHERE digest = ?1",
+                params![digest.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| PolicyError::AdapterFailure(e.to_string()))?;
+        match row {
+            None => Ok(None),
+            Some((kind, len)) => Ok(Some((
+                kind,
+                u64::try_from(len).map_err(|_| PolicyError::IntegerOutOfSafeRange(len))?,
+            ))),
+        }
+    }
+
     /// Persists an active sandbox container ID linked to `attempt_id` so orphan
     /// reconciliation works across process restarts (X-09).
     pub fn register_sandbox_container(

@@ -167,6 +167,12 @@ impl RepoSessionBridge {
     pub fn evaluate_static_coverage(&mut self, input_json: String) -> Result<String> {
         self.inner.evaluate_static_coverage(input_json)
     }
+
+    /// Resolves an opaque symbol handle to snapshot-relative metadata without exposing host paths.
+    #[napi]
+    pub fn lookup_symbol_location(&self, symbol_id: String) -> Result<String> {
+        self.inner.lookup_symbol_location(symbol_id)
+    }
 }
 
 /// Stateful bridge exposing `core-policy` grants, single-use network auths, budgets,
@@ -418,6 +424,37 @@ impl PolicyEngineBridge {
     ) -> Result<String> {
         self.inner
             .submit_transition(ledger_path, envelope_json, guards_json)
+    }
+
+    /// Atomically validates, redacts, writes a CAS blob, and links it to `attempt_artifacts` pre-seal.
+    #[napi]
+    pub fn put_and_link_artifact(&self, request_json: String) -> Result<String> {
+        self.inner.put_and_link_artifact(request_json)
+    }
+
+    /// Cleanly transitions a non-terminal attempt to `Aborted` via existing FSM transitions (§6.1–§6.2).
+    /// Leaves `Finalized`, `Aborted`, and `PublicationBlocked` attempts untouched.
+    #[napi]
+    pub fn abort_attempt(
+        &self,
+        ledger_path: String,
+        attempt_id: String,
+        reason: String,
+    ) -> Result<String> {
+        self.inner.abort_attempt(ledger_path, attempt_id, reason)
+    }
+
+    /// Transitions a `Sealing` attempt cleanly to `PublicationBlocked` via
+    /// `CompleteSealing(seal_commit_succeeded = false)` (§6.1).
+    #[napi]
+    pub fn block_publication(
+        &self,
+        ledger_path: String,
+        attempt_id: String,
+        reason: String,
+    ) -> Result<String> {
+        self.inner
+            .block_publication(ledger_path, attempt_id, reason)
     }
 
     /// Runs the pure deterministic `core-policy` decision matrix (§8.1–§8.2).
