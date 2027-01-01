@@ -1,15 +1,29 @@
 // Public surface of `@lynceus/cli`.
 
 export {
+  assertModelsAllowedUnderLocalOnly,
   assertOutsideGitRepo,
+  DEFAULT_MODEL_BUDGETS,
   defaultConfigDir,
   defaultStateDir,
   initOperatorEnvironment,
   loadOperatorConfig,
+  LocalOnlyViolationError,
+  ModelBudgetsSchema,
+  ModelEndpointUrlSchema,
+  ModelProviderSchema,
+  ModelRoleProfileSchema,
+  ModelsConfigSchema,
   OperatorConfigSchema,
+  resolveModelsConfigToProvider,
   TrustPolicyFileSchema,
+  type ConfigModelProvider,
   type InitResult,
+  type ModelBudgetsConfig,
+  type ModelRoleProfile,
+  type ModelsConfig,
   type OperatorConfig,
+  type ResolvedModelsRouting,
   type TrustPolicyFile,
 } from "./config.js";
 

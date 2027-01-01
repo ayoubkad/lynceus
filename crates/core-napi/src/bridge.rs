@@ -717,6 +717,37 @@ impl RepoSessionState {
         }
         to_jcs_string(&JcsValue::Object(obj))
     }
+
+    /// Resolves an opaque symbol handle to snapshot-relative metadata without exposing host paths.
+    pub(crate) fn lookup_symbol_location(&self, symbol_id: String) -> Result<String> {
+        if symbol_id.len() > 128 {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "symbol_id exceeds maximum length (128 bytes)",
+            ));
+        }
+        let sym = OpaqueSymbolId::parse(symbol_id)
+            .map_err(|_| NapiError::new(Status::InvalidArg, "Invalid symbol_id"))?;
+        let loc = self.inner.lookup_symbol(&sym).ok_or_else(|| {
+            NapiError::new(Status::InvalidArg, "Unknown symbol_id in snapshot index")
+        })?;
+        let mut obj = BTreeMap::new();
+        obj.insert("end_line".into(), safe_int(loc.end_line as i64)?);
+        obj.insert(
+            "logical_path".into(),
+            JcsValue::String(loc.logical_path.clone()),
+        );
+        obj.insert(
+            "qualified_name".into(),
+            JcsValue::String(loc.qualified_name.clone()),
+        );
+        obj.insert("start_line".into(), safe_int(loc.start_line as i64)?);
+        obj.insert(
+            "symbol_id".into(),
+            JcsValue::String(sym.as_str().to_owned()),
+        );
+        to_jcs_string(&JcsValue::Object(obj))
+    }
 }
 
 #[derive(Default)]
@@ -1374,6 +1405,356 @@ impl PolicyEngineState {
         to_jcs_string(&JcsValue::Object(obj))
     }
 
+    /// Atomically validates, redacts, writes a CAS blob, and links it to `attempt_artifacts`
+    /// pre-seal, enforcing `trust_policy.max_artifact_bytes` and non-terminal attempt state.
+    pub(crate) fn put_and_link_artifact(&self, request_json: String) -> Result<String> {
+        let val =
+            parse_strict_json(request_json.as_bytes(), MAX_FFI_JSON_BYTES).map_err(to_napi_err)?;
+        let JcsValue::Object(map) = val else {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "put_and_link_artifact request must be a JSON object",
+            ));
+        };
+        expect_allowed_keys(
+            &map,
+            &[
+                "ledger_path",
+                "cas_root",
+                "attempt_id",
+                "artifact_id",
+                "kind",
+                "payload_utf8",
+                "trust_policy_json",
+            ],
+            &["origins"],
+        )?;
+
+        let ledger_path_str = req_json_str(&map, "ledger_path")?;
+        let cas_root_str = req_json_str(&map, "cas_root")?;
+        let attempt_id =
+            AttemptId::parse(req_json_str(&map, "attempt_id")?).map_err(to_napi_err)?;
+        let raw_artifact_id = req_json_str(&map, "artifact_id")?;
+        if !is_valid_artifact_id(raw_artifact_id) {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "invalid artifact_id: must be 1..=256 ASCII [A-Za-z0-9._-] without '..' or '.'",
+            ));
+        }
+        let artifact_id = ArtifactId::parse(raw_artifact_id).map_err(to_napi_err)?;
+        let kind = parse_artifact_kind_label(req_json_str(&map, "kind")?).map_err(to_napi_err)?;
+        if matches!(
+            kind,
+            ArtifactKind::BundleManifest
+                | ArtifactKind::SealEnvelope
+                | ArtifactKind::TransitionPrefix
+        ) {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "put_and_link_artifact forbids BundleManifest, SealEnvelope, and TransitionPrefix kinds",
+            ));
+        }
+
+        let tp_raw = req_json_str(&map, "trust_policy_json")?;
+        if tp_raw.trim().is_empty() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "trust_policy_json must not be empty",
+            ));
+        }
+        let tp = parse_trust_policy_json(tp_raw)?;
+
+        let origins = opt_json_str_vec(&map, "origins")?
+            .into_iter()
+            .map(|s| parse_trust_level_label(&s))
+            .collect::<Result<Vec<_>>>()?;
+
+        let payload_utf8 = req_json_str(&map, "payload_utf8")?;
+        let raw_bytes = payload_utf8.as_bytes();
+        if raw_bytes.len() > tp.max_artifact_bytes {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                format!(
+                    "SizeLimitExceeded: artifact '{}' ({} bytes) exceeds trust_policy.max_artifact_bytes ({})",
+                    artifact_id.as_str(),
+                    raw_bytes.len(),
+                    tp.max_artifact_bytes
+                ),
+            ));
+        }
+
+        let is_fix_diff = kind == ArtifactKind::PatchDiff;
+        let red = redact_artifact_payload(raw_bytes, is_fix_diff);
+        if is_fix_diff && (red.required_evidence_destroyed || red.redaction_count > 0) {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "PatchDiff altered by secret redaction or truncation; refusing to persist (§3.3.5)",
+            ));
+        }
+        if kind == ArtifactKind::CoverageReport
+            && (red.required_evidence_destroyed || red.truncated)
+        {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "CoverageReport redaction destroyed required evidence or truncated payload; refusing to persist",
+            ));
+        }
+        if red.truncated {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "artifact payload truncated by SecretRedactor; refusing to persist",
+            ));
+        }
+        if red.redacted_bytes.len() > tp.max_artifact_bytes {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                format!(
+                    "SizeLimitExceeded: redacted artifact '{}' ({} bytes) exceeds trust_policy.max_artifact_bytes ({})",
+                    artifact_id.as_str(),
+                    red.redacted_bytes.len(),
+                    tp.max_artifact_bytes
+                ),
+            ));
+        }
+
+        // Validate ledger state and conflict check BEFORE opening or touching CAS.
+        let ledger_path = Path::new(ledger_path_str);
+        if !ledger_path.is_file() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "ledger_path must refer to an existing SQLite ledger file",
+            ));
+        }
+        let mut ledger = SqliteLedgerStore::open(ledger_path).map_err(to_napi_err)?;
+        let ctx = ledger
+            .load_attempt(&attempt_id)
+            .map_err(to_napi_err)?
+            .ok_or_else(|| {
+                NapiError::new(
+                    Status::InvalidArg,
+                    format!("unknown attempt_id '{}'", attempt_id.as_str()),
+                )
+            })?;
+        if ctx.state.is_terminal() || ctx.state == PipelineState::PublicationBlocked {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                format!(
+                    "cannot link artifact into terminal or blocked attempt state {:?}",
+                    ctx.state
+                ),
+            ));
+        }
+
+        let digest = red.redacted_digest.clone();
+        let kind_str = format!("{:?}", kind);
+        let expected_len = u64::try_from(red.redacted_bytes.len())
+            .map_err(|_| NapiError::new(Status::InvalidArg, "artifact length overflow"))?;
+        if let Some((existing_digest, existing_kind, existing_len)) = ledger
+            .lookup_artifact_meta(&attempt_id, &artifact_id)
+            .map_err(to_napi_err)?
+            && (existing_digest != digest
+                || existing_kind != kind_str
+                || existing_len != expected_len)
+        {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "attempt artifact_id already linked with conflicting digest, kind, or length",
+            ));
+        }
+        if let Some((existing_kind, existing_len)) =
+            ledger.lookup_digest_meta(&digest).map_err(to_napi_err)?
+            && (existing_kind != kind_str || existing_len != expected_len)
+        {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "ledger artifact row conflicts with existing digest",
+            ));
+        }
+
+        let mut cas = FsArtifactStore::open_with_max_object_bytes(
+            Path::new(cas_root_str),
+            tp.max_artifact_bytes,
+        )
+        .map_err(to_napi_err)?;
+        let prov = Provenance::new(
+            origins,
+            Vec::<ArtifactId>::new(),
+            NonEmptyString::parse("put-and-link").map_err(to_napi_err)?,
+            NonEmptyString::parse("1.0").map_err(to_napi_err)?,
+        );
+        let rec = cas
+            .put_immutable(
+                artifact_id.clone(),
+                kind,
+                &red.redacted_bytes,
+                &digest,
+                prov,
+            )
+            .map_err(to_napi_err)?;
+        ledger
+            .record_artifact_link(&attempt_id, &rec)
+            .map_err(to_napi_err)?;
+
+        let mut out = BTreeMap::new();
+        out.insert(
+            "artifact_id".into(),
+            JcsValue::String(rec.id.as_str().to_owned()),
+        );
+        out.insert("byte_len".into(), safe_int(rec.length as i64)?);
+        out.insert("kind".into(), JcsValue::String(format!("{:?}", rec.kind)));
+        out.insert(
+            "raw_sha256".into(),
+            JcsValue::String(red.raw_digest.as_str().to_owned()),
+        );
+        out.insert(
+            "redaction_count".into(),
+            safe_int(red.redaction_count as i64)?,
+        );
+        out.insert(
+            "sha256".into(),
+            JcsValue::String(rec.digest.as_str().to_owned()),
+        );
+        to_jcs_string(&JcsValue::Object(out))
+    }
+
+    /// Cleanly transitions a non-terminal attempt to `Aborted` via existing pure FSM events
+    /// (`PriorityStop -> DecideNext -> CompleteSealing(false) -> AbandonPublication`).
+    /// Leaves `Finalized`, `Aborted`, and `PublicationBlocked` attempts untouched.
+    pub(crate) fn abort_attempt(
+        &self,
+        ledger_path: String,
+        attempt_id: String,
+        reason: String,
+    ) -> Result<String> {
+        let att_id = AttemptId::parse(attempt_id).map_err(to_napi_err)?;
+        let lp = Path::new(&ledger_path);
+        if !lp.is_file() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "ledger_path must refer to an existing SQLite ledger file",
+            ));
+        }
+        let mut ledger = SqliteLedgerStore::open(lp).map_err(to_napi_err)?;
+        let mut ctx = ledger
+            .load_attempt(&att_id)
+            .map_err(to_napi_err)?
+            .ok_or_else(|| {
+                NapiError::new(Status::InvalidArg, "unknown attempt_id in abort_attempt")
+            })?;
+        let digest = sha256_digest(format!("abort:{}:{}", att_id.as_str(), reason).as_bytes());
+        let mut append_step = |ctx: &mut core_policy::AttemptContext,
+                               tag: &str,
+                               event: AttemptEvent,
+                               guards: core_policy::TransitionGuards|
+         -> Result<()> {
+            let ev_id = EventId::parse(format!("ev-{}-abort-{tag}", ctx.seq.saturating_add(1)))
+                .map_err(to_napi_err)?;
+            let env = core_policy::TransitionEnvelope {
+                attempt_id: att_id.clone(),
+                event_id: ev_id,
+                expected_state: ctx.state,
+                expected_seq: ctx.seq,
+                payload_digest: digest.clone(),
+                event,
+            };
+            let (next_ctx, _) = ledger.append_event(&env, &guards).map_err(to_napi_err)?;
+            *ctx = next_ctx;
+            Ok(())
+        };
+
+        if ctx.state.is_terminal() || ctx.state == PipelineState::PublicationBlocked {
+            return attempt_ctx_to_jcs(&ctx);
+        }
+        if ctx.state.is_working() {
+            append_step(
+                &mut ctx,
+                "stop",
+                AttemptEvent::PriorityStop,
+                core_policy::TransitionGuards::default(),
+            )?;
+        }
+        if ctx.state == PipelineState::Deciding {
+            append_step(
+                &mut ctx,
+                "seal",
+                AttemptEvent::DecideNext,
+                core_policy::TransitionGuards {
+                    fix_check_eligible: false,
+                    ..core_policy::TransitionGuards::default()
+                },
+            )?;
+        }
+        if ctx.state == PipelineState::Sealing {
+            append_step(
+                &mut ctx,
+                "block",
+                AttemptEvent::CompleteSealing,
+                core_policy::TransitionGuards {
+                    seal_commit_succeeded: false,
+                    ..core_policy::TransitionGuards::default()
+                },
+            )?;
+        }
+        if ctx.state == PipelineState::PublicationBlocked {
+            append_step(
+                &mut ctx,
+                "abandon",
+                AttemptEvent::AbandonPublication,
+                core_policy::TransitionGuards::default(),
+            )?;
+        }
+        attempt_ctx_to_jcs(&ctx)
+    }
+
+    /// Transitions a `Sealing` attempt cleanly to `PublicationBlocked` via
+    /// `CompleteSealing(seal_commit_succeeded = false)` without exposing `Finalized`.
+    /// Leaves non-`Sealing` attempts untouched; rejects unknown `attempt_id`.
+    pub(crate) fn block_publication(
+        &self,
+        ledger_path: String,
+        attempt_id: String,
+        reason: String,
+    ) -> Result<String> {
+        let att_id = AttemptId::parse(attempt_id).map_err(to_napi_err)?;
+        let lp = Path::new(&ledger_path);
+        if !lp.is_file() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "ledger_path must refer to an existing SQLite ledger file",
+            ));
+        }
+        let mut ledger = SqliteLedgerStore::open(lp).map_err(to_napi_err)?;
+        let ctx = ledger
+            .load_attempt(&att_id)
+            .map_err(to_napi_err)?
+            .ok_or_else(|| {
+                NapiError::new(
+                    Status::InvalidArg,
+                    "unknown attempt_id in block_publication",
+                )
+            })?;
+        if ctx.state != PipelineState::Sealing {
+            return attempt_ctx_to_jcs(&ctx);
+        }
+        let digest = sha256_digest(format!("block:{}:{}", att_id.as_str(), reason).as_bytes());
+        let ev_id = EventId::parse(format!("ev-{}-block-pub", ctx.seq.saturating_add(1)))
+            .map_err(to_napi_err)?;
+        let env = core_policy::TransitionEnvelope {
+            attempt_id: att_id,
+            event_id: ev_id,
+            expected_state: PipelineState::Sealing,
+            expected_seq: ctx.seq,
+            payload_digest: digest,
+            event: AttemptEvent::CompleteSealing,
+        };
+        let guards = core_policy::TransitionGuards {
+            seal_commit_succeeded: false,
+            ..core_policy::TransitionGuards::default()
+        };
+        let (next_ctx, _) = ledger.append_event(&env, &guards).map_err(to_napi_err)?;
+        attempt_ctx_to_jcs(&next_ctx)
+    }
+
     pub(crate) fn evaluate_decision(
         &self,
         input_json: String,
@@ -1517,6 +1898,11 @@ impl PolicyEngineState {
             .ok_or_else(|| NapiError::new(Status::InvalidArg, "missing required field 'bundle'"))?;
         let mut bundle = decode_evidence_bundle(&to_jcs_bytes(bundle_val), MAX_FFI_JSON_BYTES)
             .map_err(to_napi_err)?;
+        // M6B-P2-05: Validate EVERY artifact_id referenced in bundle strictly before any CAS/SQLite write.
+        validate_bundle_artifact_ids(&bundle)?;
+        // M6B-02 / M6B-P2-02 / M6B-P2-09: Redact ALL free-text manifest fields (incl. fixed-point escapes)
+        // before precheck, digesting, or signing; preserve distinct caveats differing only by redacted secret.
+        redact_bundle_free_text(&mut bundle)?;
 
         let cov_val = map.get("coverage_report").ok_or_else(|| {
             NapiError::new(
@@ -1527,8 +1913,8 @@ impl PolicyEngineState {
         let cov_raw_report = decode_coverage_report(&to_jcs_bytes(cov_val), MAX_FFI_JSON_BYTES)
             .map_err(to_napi_err)?;
         let cov_raw_bytes = encode_coverage_report(&cov_raw_report).map_err(to_napi_err)?;
-        // S8 / F-E: Redact serialized coverage_report bytes before persisting to CAS.
-        let cov_red = SecretRedactor::default().redact(&cov_raw_bytes, false, &[]);
+        // S8 / F-E / M6B-02: Redact serialized coverage_report bytes (incl. decoded JSON escapes) before persisting.
+        let cov_red = redact_artifact_payload(&cov_raw_bytes, false);
         if cov_red.required_evidence_destroyed || cov_red.truncated {
             return Err(NapiError::new(
                 Status::InvalidArg,
@@ -1542,9 +1928,15 @@ impl PolicyEngineState {
         let budgets_val = map.get("budgets").ok_or_else(|| {
             NapiError::new(Status::InvalidArg, "missing required field 'budgets'")
         })?;
-        // A-03: Redact serialized budgets bytes before persisting to CAS.
+        // A-03 / M6B-02 / M6B-P2-07: Redact serialized budgets bytes and refuse truncation.
         let budgets_raw_bytes = to_jcs_bytes(budgets_val);
-        let budgets_red = SecretRedactor::default().redact(&budgets_raw_bytes, false, &[]);
+        let budgets_red = redact_artifact_payload(&budgets_raw_bytes, false);
+        if budgets_red.truncated {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "budgets payload truncated by SecretRedactor; refusing to seal",
+            ));
+        }
 
         let mut ledger = SqliteLedgerStore::open(Path::new(ledger_path)).map_err(to_napi_err)?;
         let ctx = ledger
@@ -1597,9 +1989,9 @@ impl PolicyEngineState {
         let routing_bytes = match (bundle.routing_ref.as_ref(), map.get("routing")) {
             (Some(routing_id), Some(routing_val)) if !matches!(routing_val, JcsValue::Null) => {
                 insert_planned(&mut planned_ids, routing_id)?;
-                // S8 / F-E: Redact serialized routing bytes before persisting to CAS.
+                // S8 / F-E / M6B-02: Redact serialized routing bytes (incl. decoded JSON escapes) before persisting to CAS.
                 let raw = to_jcs_bytes(routing_val);
-                let red = SecretRedactor::default().redact(&raw, false, &[]);
+                let red = redact_artifact_payload(&raw, false);
                 if red.required_evidence_destroyed || red.truncated {
                     return Err(NapiError::new(
                         Status::InvalidArg,
@@ -1616,9 +2008,9 @@ impl PolicyEngineState {
         ) {
             (Some(cert_id), Some(cert_val)) if !matches!(cert_val, JcsValue::Null) => {
                 insert_planned(&mut planned_ids, cert_id)?;
-                // S8 / F-E: Redact serialized static_certificate bytes before persisting to CAS.
+                // S8 / F-E / M6B-02: Redact serialized static_certificate bytes (incl. decoded JSON escapes) before persisting to CAS.
                 let raw = to_jcs_bytes(cert_val);
-                let red = SecretRedactor::default().redact(&raw, false, &[]);
+                let red = redact_artifact_payload(&raw, false);
                 if red.required_evidence_destroyed || red.truncated {
                     return Err(NapiError::new(
                         Status::InvalidArg,
@@ -1648,7 +2040,14 @@ impl PolicyEngineState {
                     ));
                 };
                 expect_exact_keys(em, &["id", "kind", "content_utf8", "origins"])?;
-                let id = ArtifactId::parse(req_json_str(em, "id")?).map_err(to_napi_err)?;
+                let raw_id = req_json_str(em, "id")?;
+                if !is_valid_artifact_id(raw_id) {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "invalid artifact_id: must be 1..=256 ASCII [A-Za-z0-9._-] without '..' or '.'",
+                    ));
+                }
+                let id = ArtifactId::parse(raw_id).map_err(to_napi_err)?;
                 let kind =
                     parse_artifact_kind_label(req_json_str(em, "kind")?).map_err(to_napi_err)?;
                 // A-03: Reject self-referencing manifest/seal kinds inside extra_artifacts (§9.1).
@@ -1664,13 +2063,24 @@ impl PolicyEngineState {
                 insert_planned(&mut planned_ids, &id)?;
                 let raw_content = req_json_str(em, "content_utf8")?;
                 let is_fix_diff = kind == ArtifactKind::PatchDiff;
-                let red =
-                    SecretRedactor::default().redact(raw_content.as_bytes(), is_fix_diff, &[]);
-                // §3.3.5: Any redaction or truncation of a PatchDiff invalidates ValidatedFix.
-                if is_fix_diff && red.required_evidence_destroyed {
+                let red = redact_artifact_payload(raw_content.as_bytes(), is_fix_diff);
+                // §3.3.5 / M6B-02 / M6B-P2-07: Fail closed on altered PatchDiff, CoverageReport destruction, or ANY truncation.
+                if is_fix_diff && (red.required_evidence_destroyed || red.redaction_count > 0) {
                     return Err(NapiError::new(
                         Status::InvalidArg,
                         "PatchDiff altered by secret redaction or truncation; refusing to seal (§3.3.5)",
+                    ));
+                }
+                if kind == ArtifactKind::CoverageReport && red.required_evidence_destroyed {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "CoverageReport redaction destroyed required evidence; refusing to seal",
+                    ));
+                }
+                if red.truncated {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "artifact payload truncated by SecretRedactor; refusing to seal",
                     ));
                 }
                 let origins = opt_json_str_vec(em, "origins")?
@@ -1927,6 +2337,59 @@ impl PolicyEngineState {
                     trust_policy.max_manifest_bytes
                 ),
             ));
+        }
+
+        // M6B-03 / M6B-P2-01 / M6B-P2-05: Pre-check EVERY planned artifact both internally
+        // (unique artifact_id + consistent (kind, length) per digest) and against existing ledger
+        // links and rows BEFORE opening or writing ANY blob to CAS so conflicts leave zero orphans.
+        let mut seen_ids: BTreeSet<ArtifactId> = BTreeSet::new();
+        let mut seen_digests: BTreeMap<Sha256Digest, (String, u64)> = BTreeMap::new();
+        for rec in &preview_bundle.artifacts {
+            if !is_valid_artifact_id(rec.id.as_str()) {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "invalid artifact_id: must be 1..=256 ASCII [A-Za-z0-9._-] without '..' or '.'",
+                ));
+            }
+            if !seen_ids.insert(rec.id.clone()) {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    format!("duplicate artifact id '{}' in bundle", rec.id.as_str()),
+                ));
+            }
+            let kind_str = format!("{:?}", rec.kind);
+            if let Some((prev_kind, prev_len)) = seen_digests.get(&rec.digest) {
+                if prev_kind != &kind_str || *prev_len != rec.length {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "artifact integrity conflict: duplicate digest with conflicting kind or length in bundle",
+                    ));
+                }
+            } else {
+                seen_digests.insert(rec.digest.clone(), (kind_str.clone(), rec.length));
+            }
+            if let Some((existing_digest, existing_kind, existing_len)) = ledger
+                .lookup_artifact_meta(&bundle.attempt_id, &rec.id)
+                .map_err(to_napi_err)?
+                && (existing_digest != rec.digest
+                    || existing_kind != kind_str
+                    || existing_len != rec.length)
+            {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "artifact integrity conflict: pre-linked attempt artifact conflicts with seal payload",
+                ));
+            }
+            if let Some((existing_kind, existing_len)) = ledger
+                .lookup_digest_meta(&rec.digest)
+                .map_err(to_napi_err)?
+                && (existing_kind != kind_str || existing_len != rec.length)
+            {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "artifact integrity conflict: ledger artifact row conflicts with existing digest",
+                ));
+            }
         }
 
         let mut cas = FsArtifactStore::open(Path::new(cas_root)).map_err(to_napi_err)?;
@@ -2932,6 +3395,463 @@ impl SandboxState {
                 Err(to_napi_err(err))
             }
         }
+    }
+}
+
+fn is_valid_artifact_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 256
+        && raw != "."
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn attempt_ctx_to_jcs(ctx: &core_policy::AttemptContext) -> Result<String> {
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "attempt_id".into(),
+        JcsValue::String(ctx.attempt_id.as_str().to_owned()),
+    );
+    obj.insert("fix_started".into(), JcsValue::Bool(ctx.fix_started));
+    obj.insert(
+        "frozen_seq".into(),
+        match ctx.frozen_seq {
+            Some(v) => safe_int(v as i64)?,
+            None => JcsValue::Null,
+        },
+    );
+    obj.insert(
+        "scheduling_closed".into(),
+        JcsValue::Bool(ctx.scheduling_closed),
+    );
+    obj.insert("seq".into(), safe_int(ctx.seq as i64)?);
+    obj.insert("state".into(), JcsValue::String(format!("{:?}", ctx.state)));
+    to_jcs_string(&JcsValue::Object(obj))
+}
+
+struct RedactedPayload {
+    redacted_bytes: Vec<u8>,
+    raw_digest: Sha256Digest,
+    redacted_digest: Sha256Digest,
+    redaction_count: usize,
+    truncated: bool,
+    required_evidence_destroyed: bool,
+}
+
+const MAX_UNESCAPE_PASSES: usize = 8;
+
+fn validate_bundle_artifact_ids(bundle: &EvidenceBundle) -> Result<()> {
+    let check = |id: &ArtifactId| -> Result<()> {
+        if is_valid_artifact_id(id.as_str()) {
+            Ok(())
+        } else {
+            Err(NapiError::new(
+                Status::InvalidArg,
+                "invalid artifact_id: must be 1..=256 ASCII [A-Za-z0-9._-] without '..' or '.'",
+            ))
+        }
+    };
+    check(&bundle.coverage_report_ref)?;
+    check(&bundle.budgets_ref)?;
+    check(&bundle.transitions_ref)?;
+    for opt_ref in [
+        bundle.static_certificate_ref.as_ref(),
+        bundle.mitigation.dominance_ref.as_ref(),
+        bundle.mitigation.all_paths_ref.as_ref(),
+        bundle.patch.application_ref.as_ref(),
+        bundle.regression_scope_ref.as_ref(),
+        bundle.routing_ref.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        check(opt_ref)?;
+    }
+    for fact in &bundle.facts {
+        for r in &fact.evidence_refs {
+            check(r)?;
+        }
+    }
+    for r in &bundle.base_assessment.evidence_refs {
+        check(r)?;
+    }
+    for c in &bundle.caveats {
+        check(&c.evidence_id)?;
+    }
+    for run in bundle
+        .runs
+        .iter()
+        .chain(&bundle.before_security.runs)
+        .chain(&bundle.before_regression.runs)
+        .chain(&bundle.after_security.runs)
+        .chain(&bundle.after_regression.runs)
+    {
+        check(&run.expected_ref)?;
+        if let Some(obs) = &run.observed_ref {
+            check(obs)?;
+        }
+    }
+    for rem in &bundle.remediation {
+        match rem {
+            RemediationAdvice::Tier1Upgrade(_) => {}
+            RemediationAdvice::Tier2VerifiedPatch { patch_ref, .. } => check(patch_ref)?,
+            RemediationAdvice::Tier3UnverifiedGuidance { guidance_ref } => check(guidance_ref)?,
+        }
+    }
+    for art in &bundle.artifacts {
+        check(&art.id)?;
+    }
+    Ok(())
+}
+
+fn redact_manifest_text_field(raw: &str, redactor: &SecretRedactor) -> Result<(String, bool)> {
+    let (red_text, count, destroyed, truncated) =
+        redact_string_with_unicode_escapes(raw, redactor, false);
+    if count > 0 || destroyed || truncated {
+        let safe = if red_text.trim().is_empty() {
+            "[REDACTED]".to_owned()
+        } else {
+            red_text
+        };
+        Ok((safe, true))
+    } else {
+        Ok((raw.to_owned(), false))
+    }
+}
+
+fn redact_bundle_free_text(bundle: &mut EvidenceBundle) -> Result<()> {
+    let redactor = SecretRedactor::default();
+    // Deduplicate true pre-redaction duplicates first, then preserve distinct caveats
+    // even if their redacted `detail` texts collide (M6B-P2-09).
+    bundle.caveats.sort();
+    bundle.caveats.dedup();
+    let mut seen_caveats: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    let mut redacted_caveats = Vec::with_capacity(bundle.caveats.len());
+    for mut c in std::mem::take(&mut bundle.caveats) {
+        let (safe_subject, sub_changed) =
+            redact_manifest_text_field(c.subject.as_str(), &redactor)?;
+        let (mut safe_detail, det_changed) =
+            redact_manifest_text_field(c.detail.as_str(), &redactor)?;
+        let mut key = (
+            c.code.as_str().to_owned(),
+            safe_subject.clone(),
+            c.evidence_id.as_str().to_owned(),
+            safe_detail.clone(),
+        );
+        if (sub_changed || det_changed) && seen_caveats.contains(&key) {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{safe_detail} (#{n})");
+                key.3 = candidate.clone();
+                if !seen_caveats.contains(&key) {
+                    safe_detail = candidate;
+                    break;
+                }
+                n = n.saturating_add(1);
+            }
+        }
+        seen_caveats.insert(key);
+        c.subject = NonEmptyString::parse(safe_subject).map_err(to_napi_err)?;
+        c.detail = NonEmptyString::parse(safe_detail).map_err(to_napi_err)?;
+        redacted_caveats.push(c);
+    }
+    redacted_caveats.sort();
+    bundle.caveats = redacted_caveats;
+
+    let mut next_assumptions = Vec::with_capacity(bundle.coverage_assumptions.len());
+    for a in std::mem::take(&mut bundle.coverage_assumptions) {
+        let (safe_a, _) = redact_manifest_text_field(a.as_str(), &redactor)?;
+        next_assumptions.push(NonEmptyString::parse(safe_a).map_err(to_napi_err)?);
+    }
+    next_assumptions.sort();
+    bundle.coverage_assumptions = next_assumptions;
+
+    for slot in [
+        &mut bundle.before_security,
+        &mut bundle.before_regression,
+        &mut bundle.after_security,
+        &mut bundle.after_regression,
+    ] {
+        if let Some(reason) = slot.reason.take() {
+            let (safe_r, _) = redact_manifest_text_field(reason.as_str(), &redactor)?;
+            slot.reason = Some(NonEmptyString::parse(safe_r).map_err(to_napi_err)?);
+        }
+    }
+    Ok(())
+}
+
+fn decode_hex_bytes(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes).ok()?;
+    u32::from_str_radix(s, 16).ok()
+}
+
+fn decode_unicode_escapes_once(input: &str) -> Option<String> {
+    if !input.contains('\\') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && let Some(&next) = bytes.get(i + 1)
+        {
+            if next == b'\\' {
+                out.push('\\');
+                i += 2;
+                changed = true;
+                continue;
+            }
+            if next == b'x'
+                && let Some(hex) = bytes.get(i + 2..i + 4)
+                && let Some(cp) = decode_hex_bytes(hex)
+                && let Some(ch) = char::from_u32(cp)
+            {
+                out.push(ch);
+                i += 4;
+                changed = true;
+                continue;
+            }
+            if next == b'u' && bytes.get(i + 2) == Some(&b'{') {
+                let mut end = i + 3;
+                while end < bytes.len() && end - (i + 3) <= 6 && bytes[end] != b'}' {
+                    end += 1;
+                }
+                if end > i + 3
+                    && end - (i + 3) <= 6
+                    && bytes.get(end) == Some(&b'}')
+                    && let Some(hex) = bytes.get(i + 3..end)
+                    && let Some(cp) = decode_hex_bytes(hex)
+                    && let Some(ch) = char::from_u32(cp)
+                {
+                    out.push(ch);
+                    i = end + 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            if next == b'u'
+                && let Some(hex) = bytes.get(i + 2..i + 6)
+                && let Some(code_u32) = decode_hex_bytes(hex)
+                && let Ok(code) = u16::try_from(code_u32)
+            {
+                if (0xD800..=0xDBFF).contains(&code)
+                    && bytes.get(i + 6) == Some(&b'\\')
+                    && bytes.get(i + 7) == Some(&b'u')
+                    && let Some(low_hex) = bytes.get(i + 8..i + 12)
+                    && let Some(low_u32) = decode_hex_bytes(low_hex)
+                    && let Ok(low) = u16::try_from(low_u32)
+                    && (0xDC00..=0xDFFF).contains(&low)
+                {
+                    let cp = 0x10000 + ((u32::from(code - 0xD800)) << 10) + u32::from(low - 0xDC00);
+                    if let Some(ch) = char::from_u32(cp) {
+                        out.push(ch);
+                        i += 12;
+                        changed = true;
+                        continue;
+                    }
+                }
+                if let Some(ch) = char::from_u32(u32::from(code)) {
+                    out.push(ch);
+                    i += 6;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+fn disambiguate_redacted_key(map: &BTreeMap<String, JcsValue>, key: String) -> String {
+    if !map.contains_key(&key) {
+        return key;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = if let Some(prefix) = key.strip_suffix(']') {
+            format!("{prefix}#{n}]")
+        } else {
+            format!("{key}#{n}")
+        };
+        if !map.contains_key(&candidate) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+fn redact_string_with_unicode_escapes(
+    s: &str,
+    redactor: &SecretRedactor,
+    is_fix_diff: bool,
+) -> (String, usize, bool, bool) {
+    let direct = redactor.redact(s.as_bytes(), is_fix_diff, &[]);
+    let mut best_text = String::from_utf8_lossy(&direct.redacted_bytes).into_owned();
+    let mut count = direct.redaction_count;
+    let mut destroyed = direct.required_evidence_destroyed;
+    let mut truncated = direct.truncated;
+
+    let mut cur = s.to_owned();
+    let mut depth_exceeded = false;
+    for pass in 0..MAX_UNESCAPE_PASSES {
+        let Some(next) = decode_unicode_escapes_once(&cur) else {
+            break;
+        };
+        let esc_red = redactor.redact(next.as_bytes(), is_fix_diff, &[]);
+        if esc_red.redaction_count > count {
+            count = esc_red.redaction_count;
+            best_text = String::from_utf8_lossy(&esc_red.redacted_bytes).into_owned();
+        }
+        destroyed |= esc_red.required_evidence_destroyed;
+        truncated |= esc_red.truncated;
+        cur = next;
+        if pass + 1 == MAX_UNESCAPE_PASSES && decode_unicode_escapes_once(&cur).is_some() {
+            depth_exceeded = true;
+        }
+    }
+    if depth_exceeded {
+        return ("[REDACTED]".to_owned(), count.max(1), true, truncated);
+    }
+    if cur.contains('\\') && (s.contains("\\u") || s.contains("\\x")) {
+        let stripped = cur.replace('\\', "");
+        let strip_red = redactor.redact(stripped.as_bytes(), is_fix_diff, &[]);
+        if strip_red.redaction_count > count {
+            count = strip_red.redaction_count;
+            best_text = String::from_utf8_lossy(&strip_red.redacted_bytes).into_owned();
+        }
+        destroyed |= strip_red.required_evidence_destroyed;
+        truncated |= strip_red.truncated;
+    }
+    (best_text, count, destroyed, truncated)
+}
+
+fn redact_json_value_strings(
+    val: JcsValue,
+    redactor: &SecretRedactor,
+    is_fix_diff: bool,
+) -> (JcsValue, usize, bool, bool) {
+    match val {
+        JcsValue::String(s) => {
+            let (out, count, destroyed, truncated) =
+                redact_string_with_unicode_escapes(&s, redactor, is_fix_diff);
+            if count > 0 {
+                (JcsValue::String(out), count, destroyed, truncated)
+            } else {
+                (JcsValue::String(s), 0, destroyed, truncated)
+            }
+        }
+        JcsValue::Array(items) => {
+            let mut total = 0usize;
+            let mut destroyed = false;
+            let mut truncated = false;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let (next_item, c, d, t) = redact_json_value_strings(item, redactor, is_fix_diff);
+                total = total.saturating_add(c);
+                destroyed |= d;
+                truncated |= t;
+                out.push(next_item);
+            }
+            (JcsValue::Array(out), total, destroyed, truncated)
+        }
+        JcsValue::Object(map) => {
+            let mut total = 0usize;
+            let mut destroyed = false;
+            let mut truncated = false;
+            let mut out = BTreeMap::new();
+            let mut redacted_entries: Vec<(String, JcsValue)> = Vec::new();
+            // Pass 1: preserve all unredacted keys (e.g., pre-existing literal "[REDACTED]") verbatim.
+            for (k, v) in map {
+                let (rk, kc, kd, kt) =
+                    redact_string_with_unicode_escapes(&k, redactor, is_fix_diff);
+                let (rv, vc, vd, vt) = redact_json_value_strings(v, redactor, is_fix_diff);
+                total = total.saturating_add(kc).saturating_add(vc);
+                destroyed |= kd || vd;
+                truncated |= kt || vt;
+                if kc > 0 {
+                    redacted_entries.push((rk, rv));
+                } else {
+                    out.insert(k, rv);
+                }
+            }
+            // Pass 2: insert redacted keys using disambiguation without shifting literal keys.
+            for (rk, rv) in redacted_entries {
+                let final_key = disambiguate_redacted_key(&out, rk);
+                out.insert(final_key, rv);
+            }
+            (JcsValue::Object(out), total, destroyed, truncated)
+        }
+        other => (other, 0, false, false),
+    }
+}
+
+fn redact_artifact_payload(raw_bytes: &[u8], is_fix_diff: bool) -> RedactedPayload {
+    let redactor = SecretRedactor::default();
+    let raw_red = redactor.redact(raw_bytes, is_fix_diff, &[]);
+    let raw_text = std::str::from_utf8(raw_bytes).ok();
+    let has_escape = raw_text.is_some_and(|s| s.contains('\\'));
+
+    if let Ok(parsed) = parse_strict_json(raw_bytes, MAX_FFI_JSON_BYTES) {
+        let (clean_val, decoded_hits, decoded_destroyed, decoded_truncated) =
+            redact_json_value_strings(parsed, &redactor, is_fix_diff);
+        if has_escape || decoded_hits > 0 || decoded_destroyed {
+            let canon_bytes = to_jcs_bytes(&clean_val);
+            let post_red = redactor.redact(&canon_bytes, is_fix_diff, &[]);
+            let total_hits = raw_red
+                .redaction_count
+                .max(decoded_hits.saturating_add(post_red.redaction_count));
+            let truncated = raw_red.truncated || decoded_truncated || post_red.truncated;
+            let destroyed = raw_red.required_evidence_destroyed
+                || decoded_destroyed
+                || post_red.required_evidence_destroyed
+                || (is_fix_diff && total_hits > 0);
+            return RedactedPayload {
+                redacted_bytes: post_red.redacted_bytes,
+                raw_digest: raw_red.raw_digest,
+                redacted_digest: post_red.redacted_digest,
+                redaction_count: total_hits,
+                truncated,
+                required_evidence_destroyed: destroyed,
+            };
+        }
+    } else if has_escape && let Some(s) = raw_text {
+        let (esc_best_text, esc_hits, esc_destroyed, esc_truncated) =
+            redact_string_with_unicode_escapes(s, &redactor, is_fix_diff);
+        if esc_hits > raw_red.redaction_count || esc_destroyed {
+            let out_bytes = esc_best_text.into_bytes();
+            let out_digest = sha256_digest(&out_bytes);
+            return RedactedPayload {
+                redacted_bytes: out_bytes,
+                raw_digest: raw_red.raw_digest,
+                redacted_digest: out_digest,
+                redaction_count: esc_hits.max(usize::from(esc_destroyed)),
+                truncated: raw_red.truncated || esc_truncated,
+                required_evidence_destroyed: raw_red.required_evidence_destroyed
+                    || esc_destroyed
+                    || (is_fix_diff && (esc_hits > 0 || esc_destroyed)),
+            };
+        }
+    }
+
+    RedactedPayload {
+        redacted_bytes: raw_red.redacted_bytes,
+        raw_digest: raw_red.raw_digest,
+        redacted_digest: raw_red.redacted_digest,
+        redaction_count: raw_red.redaction_count,
+        truncated: raw_red.truncated,
+        required_evidence_destroyed: raw_red.required_evidence_destroyed,
     }
 }
 
@@ -5863,6 +6783,1283 @@ mod tests {
                 )
                 .is_ok(),
             "non-canonical path to ledger A must resolve to the same canonical key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m6b_put_and_link_artifact_enforces_atomicity_bounds_redaction_and_idempotency() {
+        let dir = temp_bridge_dir("m6b-put-link");
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let cas = dir.join("cas").to_string_lossy().into_owned();
+        let key_path = dir.join("op.key").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+
+        let key_meta_raw = policy
+            .init_operator_key(key_path.clone(), "op-m6b".into())
+            .unwrap();
+        let JcsValue::Object(key_meta) =
+            parse_strict_json(key_meta_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected key meta object");
+        };
+        let JcsValue::String(pub_hex) = key_meta.get("public_key_hex").unwrap() else {
+            panic!("expected public_key_hex");
+        };
+
+        let rev = "b".repeat(40);
+        let tree = "c".repeat(64);
+        let pol_dg = "d".repeat(64);
+        let quote = |s: &str| to_jcs_string(&JcsValue::String(s.to_owned())).unwrap();
+        let tp_with_cap = |max_art: usize| -> String {
+            format!(
+                r#"{{"allowed_keys":{{"op-m6b":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":1048576,"max_seal_bytes":65536,"max_artifact_bytes":{max_art},"revocation_state_fresh":true}}"#
+            )
+        };
+        let count_cas_files = |root: &str| -> usize {
+            let mut count = 0usize;
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if let Ok(sub) = std::fs::read_dir(p) {
+                            count += sub.flatten().filter(|e| e.path().is_file()).count();
+                        }
+                    } else if p.is_file() {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let count_links = |att: &str| -> i64 {
+            let out = std::process::Command::new("sqlite3")
+                .arg(&lp)
+                .arg(format!(
+                    "SELECT COUNT(*) FROM attempt_artifacts WHERE attempt_id = '{att}';"
+                ))
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<i64>()
+                .unwrap()
+        };
+
+        let att = "att-m6b-1";
+        policy.create_attempt(lp.clone(), att.into(), 2).unwrap();
+        let dg = "a".repeat(64);
+        policy
+            .submit_transition(
+                lp.clone(),
+                format!(r#"{{"attempt_id":"{att}","event_id":"e1","expected_state":"Queued","expected_seq":0,"payload_digest":"{dg}","event":"StartAnalysis"}}"#),
+                "{}".into(),
+            )
+            .unwrap();
+
+        let tp_small = tp_with_cap(128);
+        let tp_ok = tp_with_cap(65536);
+
+        // 1. Oversized payload leaves casAfter == casBefore and 0 attempt_artifacts rows.
+        let big_payload = "x".repeat(129);
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"ev-big","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&big_payload),
+                    quote(&tp_small)
+                ))
+                .is_err()
+        );
+        assert_eq!(count_cas_files(&cas), 0);
+        assert_eq!(count_links(att), 0);
+
+        // 2. Invalid artifact_id values rejected with zero side effects.
+        for bad_id in [
+            "../evil",
+            "a/b",
+            "a\\b",
+            "",
+            ".",
+            "..",
+            "bad\u{0000}id",
+            "bad\nid",
+        ] {
+            assert!(
+                policy
+                    .put_and_link_artifact(format!(
+                        r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":{},"kind":"StaticEvidence","payload_utf8":"{{}}","trust_policy_json":{}}}"#,
+                        quote(&lp),
+                        quote(&cas),
+                        quote(bad_id),
+                        quote(&tp_ok)
+                    ))
+                    .is_err(),
+                "expected invalid artifact_id {bad_id:?} to be rejected"
+            );
+        }
+        assert_eq!(count_cas_files(&cas), 0);
+        assert_eq!(count_links(att), 0);
+
+        // 3. Unknown attempt_id rejected with zero side effects.
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"att-unknown","artifact_id":"ev-1","kind":"StaticEvidence","payload_utf8":"{{}}","trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&tp_ok)
+                ))
+                .is_err()
+        );
+        assert_eq!(count_cas_files(&cas), 0);
+
+        // 4. Missing, invalid, and zero-bound trust_policy_json rejected.
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"ev-1","kind":"StaticEvidence","payload_utf8":"{{}}"}}"#,
+                    quote(&lp),
+                    quote(&cas)
+                ))
+                .is_err()
+        );
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"ev-1","kind":"StaticEvidence","payload_utf8":"{{}}","trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&tp_with_cap(0))
+                ))
+                .is_err()
+        );
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"ev-1","kind":"StaticEvidence","payload_utf8":"{{}}","trust_policy_json":{},"extra_bad":1}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&tp_ok)
+                ))
+                .is_err()
+        );
+        // Duplicate JSON keys rejected.
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","attempt_id":"{att}","artifact_id":"ev-1","kind":"StaticEvidence","payload_utf8":"{{}}","trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&tp_ok)
+                ))
+                .is_err()
+        );
+        // Self-referencing kinds rejected pre-seal.
+        for bad_kind in ["BundleManifest", "SealEnvelope", "TransitionPrefix"] {
+            assert!(
+                policy
+                    .put_and_link_artifact(format!(
+                        r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"ev-self","kind":"{bad_kind}","payload_utf8":"{{}}","trust_policy_json":{}}}"#,
+                        quote(&lp),
+                        quote(&cas),
+                        quote(&tp_ok)
+                    ))
+                    .is_err()
+            );
+        }
+        assert_eq!(count_cas_files(&cas), 0);
+        assert_eq!(count_links(att), 0);
+
+        // 5. Secret redaction: PatchDiff containing secret is rejected; StaticEvidence is redacted.
+        let secret_tok = "ghp_1234567890abcdefghijklmnopqrstuvwx";
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"diff-secret","kind":"PatchDiff","payload_utf8":{},"trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&format!("--- a/x.py\n+++ b/x.py\n+KEY={secret_tok}\n")),
+                    quote(&tp_ok)
+                ))
+                .is_err()
+        );
+        assert_eq!(count_cas_files(&cas), 0);
+        let red_ref_raw = policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"ev-red","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{},"origins":["UntrustedModel"]}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(&format!(r#"{{"note":"{secret_tok}"}}"#)),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        let JcsValue::Object(red_ref) =
+            parse_strict_json(red_ref_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected ArtifactRef object");
+        };
+        let JcsValue::String(red_sha) = red_ref.get("sha256").unwrap() else {
+            panic!("expected sha256");
+        };
+        let JcsValue::String(raw_sha) = red_ref.get("raw_sha256").unwrap() else {
+            panic!("expected raw_sha256");
+        };
+        assert_ne!(red_sha, raw_sha);
+        let stored_red =
+            std::fs::read_to_string(Path::new(&cas).join(&red_sha[..2]).join(red_sha)).unwrap();
+        assert!(!stored_red.contains(secret_tok));
+        assert!(stored_red.contains("[REDACTED]"));
+
+        // 6. Conflicting digest for already-linked artifact_id rejected with zero orphan CAS blob.
+        let cas_before_conflict = count_cas_files(&cas);
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"ev-red","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(r#"{"different":true}"#),
+                    quote(&tp_ok)
+                ))
+                .is_err()
+        );
+        assert_eq!(count_cas_files(&cas), cas_before_conflict);
+
+        // 7. Link valid witness artifact + evaluate_decision(ledger, cas) succeeds; unlinked fails closed.
+        let witness_json = r#"{"entry":"main","target":"run_query"}"#;
+        let wit_raw = policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"static-witness-1","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{},"origins":["UntrustedRepo"]}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(witness_json),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        let JcsValue::Object(wit_ref) =
+            parse_strict_json(wit_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected witness ArtifactRef");
+        };
+        assert_eq!(
+            wit_ref.get("artifact_id"),
+            Some(&JcsValue::String("static-witness-1".into()))
+        );
+        assert_eq!(
+            wit_ref.get("kind"),
+            Some(&JcsValue::String("StaticEvidence".into()))
+        );
+        assert_eq!(
+            wit_ref.get("byte_len"),
+            Some(&safe_int(witness_json.len() as i64).unwrap())
+        );
+        // Idempotent re-link returns identical ref and adds zero files.
+        let cas_before_relink = count_cas_files(&cas);
+        let wit_raw_2 = policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"static-witness-1","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{},"origins":["UntrustedRepo"]}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(witness_json),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        assert_eq!(wit_raw, wit_raw_2);
+        assert_eq!(count_cas_files(&cas), cas_before_relink);
+
+        let make_dec_input = |ref_id: &str| {
+            format!(
+                r#"{{"attempt_id":"{att}","candidate_id":"cand-1","repo_revision":"{rev}","base_tree_digest":"{tree}","scope_digest":"{tree}","target_resolution":"Resolved","target_symbol_id":"sym-1","policy":{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}},"coverage":{},"facts":[{{"attempt_id":"{att}","candidate_id":"cand-1","repo_revision":"{rev}","base_tree_digest":"{tree}","scope_digest":"{tree}","claim":"StaticReachableWitness","subject":"Base","origin":"Static","status":"Admissible","evidence_refs":["{ref_id}"]}}],"obligations":[],"incidents":[],"static_only":false,"mitigation":null,"frozen_base_assessment":null,"patch_status":"NotRequested","fix_comparison":null,"remediation":[],"caveats":[],"uncertainty_reasons":[]}}"#,
+                minimal_coverage_json(att)
+            )
+        };
+        assert!(
+            policy
+                .evaluate_decision(
+                    make_dec_input("unlinked-ref"),
+                    Some(lp.clone()),
+                    Some(cas.clone()),
+                )
+                .is_err()
+        );
+        let dec_ok = policy
+            .evaluate_decision(
+                make_dec_input("static-witness-1"),
+                Some(lp.clone()),
+                Some(cas.clone()),
+            )
+            .unwrap();
+        assert!(dec_ok.contains("ConfirmedReachable"));
+
+        // 8. Pre-link cov + budgets, then seal_and_publish idempotently -> Finalized.
+        let att_seal = "att-m6b-seal";
+        let frozen_seq = advance_bridge_to_sealing(&policy, &lp, att_seal);
+        let cov_json = minimal_coverage_json(att_seal);
+        let cov_val = parse_strict_json(cov_json.as_bytes(), MAX_FFI_JSON_BYTES).unwrap();
+        let cov_canon = to_jcs_string(&cov_val).unwrap();
+        let budgets_canon =
+            r#"{"max_steps":4,"model_tokens_used":0,"static_only":true,"used_steps":0}"#;
+        policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_seal}","artifact_id":"cov-{att_seal}","kind":"CoverageReport","payload_utf8":{},"trust_policy_json":{},"origins":["UntrustedRepo"]}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(&cov_canon),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_seal}","artifact_id":"budgets-{att_seal}","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{}}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(budgets_canon),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        let links_before_seal = count_links(att_seal);
+        let seal_req = format!(
+            r#"{{
+                "ledger_path":{},"cas_root":{},"key_path":{},"key_id":"op-m6b",
+                "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                "seal_event_id":"e-s-{att_seal}","block_event_id":"e-b-{att_seal}",
+                "trust_policy_json":{},
+                "bundle":{{
+                    "schema_version":"lynceus-bundle/v3.1",
+                    "attempt_id":"{att_seal}","candidate_id":"cand-1","source_type":"Sarif",
+                    "source_record_digest":"{tree}","repo_id":"repo-1","repo_revision":"{rev}",
+                    "base_tree_digest":"{tree}","scope_digest":"{tree}","target_resolution":"Resolved",
+                    "target_symbol_id":"sym-1","policy_version":"v3.1","policy_digest":"{pol_dg}",
+                    "decision_rule_id":"R-Default","isolation_profile":"core-napi","static_only":true,
+                    "verdict":"NeedsHumanReview","subject":"Base","advisory":false,"review_required":true,
+                    "proof_origin":"None",
+                    "base_assessment":{{"verdict":"NeedsHumanReview","proof_origin":"None","rule_id":"R-Default","evidence_refs":[]}},
+                    "facts":[],"caveats":[],
+                    "uncertainty_reasons":[{{"code":"CoverageGap","subject":"coverage","evidence_id":"coverage_report","affected_claims":[]}}],
+                    "coverage_status":"Incomplete","coverage_assumptions":[],
+                    "coverage_report_ref":"cov-{att_seal}","validated_path_ids":[],
+                    "static_certificate_ref":null,"mitigation_symbol_id":null,
+                    "mitigation":{{"status":"NotInvoked","invoked_and_anchored":false,"validated_path_count":0,"dominance_ref":null,"all_paths_ref":null,"control_run_ref":null}},
+                    "patch":{{"status":"NotRequested","diff_digest":null,"applied_tree_digest":null,"application_ref":null}},
+                    "remediation":[],"comparison_id":null,"regression_scope_ref":null,
+                    "before":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}}},
+                    "after":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}}},
+                    "runs":[],"incidents":[],"obligations":[],
+                    "budgets_ref":"budgets-{att_seal}","routing_ref":null,
+                    "transitions_ref":"transitions-{att_seal}","frozen_seq":{frozen_seq},"artifacts":[]
+                }},
+                "coverage_report":{cov_canon},
+                "budgets":{budgets_canon},
+                "routing":null,"static_certificate":null,"extra_artifacts":[]
+            }}"#,
+            quote(&lp),
+            quote(&cas),
+            quote(&key_path),
+            quote(&tp_ok)
+        );
+        policy.seal_and_publish(seal_req).unwrap();
+        // Only transitions-{att_seal} link should be newly added (cov & budgets reused idempotently).
+        assert_eq!(count_links(att_seal), links_before_seal + 1);
+
+        // 9. Linking into already-Finalized attempt rejected with zero new CAS blobs.
+        let cas_after_seal = count_cas_files(&cas);
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_seal}","artifact_id":"late-art","kind":"StaticEvidence","payload_utf8":"{{\"late\":1}}","trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&tp_ok)
+                ))
+                .is_err()
+        );
+        assert_eq!(count_cas_files(&cas), cas_after_seal);
+
+        // 10. Linking into PublicationBlocked attempt rejected with zero new CAS blobs.
+        let att_blk = "att-m6b-blocked";
+        let blk_seq = advance_bridge_to_sealing(&policy, &lp, att_blk);
+        {
+            let mut raw_ledger = SqliteLedgerStore::open(Path::new(&lp)).unwrap();
+            let env = core_policy::TransitionEnvelope {
+                attempt_id: AttemptId::parse(att_blk).unwrap(),
+                event_id: EventId::parse("e-blk").unwrap(),
+                expected_state: PipelineState::Sealing,
+                expected_seq: blk_seq,
+                payload_digest: Sha256Digest::parse(dg).unwrap(),
+                event: AttemptEvent::CompleteSealing,
+            };
+            let guards = core_policy::TransitionGuards {
+                seal_commit_succeeded: false,
+                ..core_policy::TransitionGuards::default()
+            };
+            raw_ledger.append_event(&env, &guards).unwrap();
+        }
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_blk}","artifact_id":"blk-art","kind":"StaticEvidence","payload_utf8":"{{\"blk\":1}}","trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&tp_ok)
+                ))
+                .is_err()
+        );
+        assert_eq!(count_cas_files(&cas), cas_after_seal);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m6b_lookup_symbol_location_hides_host_paths() {
+        let dir = temp_bridge_dir("m6b-lookup-sym");
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        let snaps = dir.join("snaps");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&snaps).unwrap();
+        std::fs::write(
+            repo.join("app.py"),
+            "def main():\n    return run_query('ok')\n\ndef run_query(x):\n    return x\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let rev = git(&["rev-parse", "HEAD"]);
+
+        let mut sess = RepoSessionState::open_trusted_repo(
+            repo.to_string_lossy().into_owned(),
+            rev,
+            snaps.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let sum_dg = PolicyEngineState::new().builtin_summaries_digest();
+        sess.index_and_analyze(state.to_string_lossy().into_owned(), sum_dg)
+            .unwrap();
+        let cands_raw = sess
+            .resolve_cve_targets(
+                r#"{"advisory_id":"PY/Q","source_type":"Sarif","package_name":null,"installed_version":null,"affected_version":null,"sarif_location":{"logical_path":"app.py","line":4},"affected_functions":[],"affected_imports":[],"fix_diff":null,"remote_fix_ref_required":false,"remote_fix_ref_allowed":false}"#.into(),
+            )
+            .unwrap();
+        let JcsValue::Array(cands) =
+            parse_strict_json(cands_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected array");
+        };
+        let JcsValue::Object(c0) = &cands[0] else {
+            panic!("expected object");
+        };
+        let JcsValue::Object(target) = c0.get("target").unwrap() else {
+            panic!("expected target");
+        };
+        let JcsValue::String(sym_id) = target.get("opaque_symbol_id").unwrap() else {
+            panic!("expected symbol id");
+        };
+        let loc_raw = sess.lookup_symbol_location(sym_id.clone()).unwrap();
+        assert!(!loc_raw.contains(repo.to_string_lossy().as_ref()));
+        assert!(!loc_raw.contains(snaps.to_string_lossy().as_ref()));
+        assert!(loc_raw.contains("\"logical_path\":\"app.py\""));
+        assert!(
+            sess.lookup_symbol_location("nonexistent-sym".into())
+                .is_err()
+        );
+        sess.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m6b_pass2_red_artifact_id_secret_expansion_aborted_escaped_json_and_symbol_error_bound() {
+        let dir = temp_bridge_dir("m6b-p2-red");
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let cas = dir.join("cas").to_string_lossy().into_owned();
+        let key_path = dir.join("op.key").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+
+        let key_meta_raw = policy
+            .init_operator_key(key_path.clone(), "op-m6b2".into())
+            .unwrap();
+        let JcsValue::Object(key_meta) =
+            parse_strict_json(key_meta_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected key meta object");
+        };
+        let JcsValue::String(pub_hex) = key_meta.get("public_key_hex").unwrap() else {
+            panic!("expected public_key_hex");
+        };
+
+        let rev = "b".repeat(40);
+        let tree = "c".repeat(64);
+        let pol_dg = "d".repeat(64);
+        let dg = "a".repeat(64);
+        let quote = |s: &str| to_jcs_string(&JcsValue::String(s.to_owned())).unwrap();
+        let tp_with_cap = |max_art: usize| -> String {
+            format!(
+                r#"{{"allowed_keys":{{"op-m6b2":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":1048576,"max_seal_bytes":65536,"max_artifact_bytes":{max_art},"revocation_state_fresh":true}}"#
+            )
+        };
+        let count_cas_files = |root: &str| -> usize {
+            let mut count = 0usize;
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if let Ok(sub) = std::fs::read_dir(p) {
+                            count += sub.flatten().filter(|e| e.path().is_file()).count();
+                        }
+                    } else if p.is_file() {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        let att = "att-p2-red";
+        policy.create_attempt(lp.clone(), att.into(), 2).unwrap();
+        policy
+            .submit_transition(
+                lp.clone(),
+                format!(r#"{{"attempt_id":"{att}","event_id":"e1","expected_state":"Queued","expected_seq":0,"payload_digest":"{dg}","event":"StartAnalysis"}}"#),
+                "{}".into(),
+            )
+            .unwrap();
+        let tp_ok = tp_with_cap(65536);
+
+        // 1. Secret expansion pushing redacted bytes > max_artifact_bytes rejected with 0 CAS writes.
+        let raw_short_secret = "password=123456"; // 15 bytes -> "password=[REDACTED]" (19 bytes)
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"ev-exp","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(raw_short_secret),
+                    quote(&tp_with_cap(17))
+                ))
+                .is_err()
+        );
+        assert_eq!(count_cas_files(&cas), 0);
+
+        // 2. M6B-07: C1 control, bidi override, zero-width char, colon, and 5000-byte artifact_id rejected.
+        let long_id = "a".repeat(5000);
+        for bad_id in [
+            "ev\u{0085}id",
+            "ev\u{202e}id",
+            "ev\u{200b}id",
+            "ev:1",
+            long_id.as_str(),
+        ] {
+            assert!(
+                policy
+                    .put_and_link_artifact(format!(
+                        r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":{},"kind":"StaticEvidence","payload_utf8":"{{}}","trust_policy_json":{}}}"#,
+                        quote(&lp),
+                        quote(&cas),
+                        quote(bad_id),
+                        quote(&tp_ok)
+                    ))
+                    .is_err(),
+                "expected strict ASCII artifact_id rejection for {bad_id:?}"
+            );
+        }
+        assert_eq!(count_cas_files(&cas), 0);
+
+        // 3. M6B-02: JSON-escaped secret rejected on PatchDiff (0 CAS writes) and redacted on JSON artifact.
+        let esc_diff = "--- a/x.py\n+++ b/x.py\n+KEY=ghp_\\u0061bcdefghijklmnopqrstuvwxyz123456\n";
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"diff-esc","kind":"PatchDiff","payload_utf8":{},"trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(esc_diff),
+                    quote(&tp_ok)
+                ))
+                .is_err(),
+            "PatchDiff with JSON/unicode-escaped secret must be rejected"
+        );
+        assert_eq!(count_cas_files(&cas), 0);
+
+        let esc_json = r#"{"note":"ghp_\u0061bcdefghijklmnopqrstuvwxyz123456"}"#;
+        let esc_ref_raw = policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"ev-esc","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{}}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(esc_json),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        let JcsValue::Object(esc_ref) =
+            parse_strict_json(esc_ref_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected ArtifactRef");
+        };
+        assert!(
+            matches!(esc_ref.get("redaction_count"), Some(JcsValue::Int(n)) if n.get() >= 1),
+            "expected redaction_count >= 1 for JSON-escaped secret, got {esc_ref_raw}"
+        );
+        let JcsValue::String(esc_sha) = esc_ref.get("sha256").unwrap() else {
+            panic!("expected sha256");
+        };
+        let esc_blob =
+            std::fs::read_to_string(Path::new(&cas).join(&esc_sha[..2]).join(esc_sha)).unwrap();
+        assert!(!esc_blob.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(!esc_blob.contains(r"ghp_\u0061bcdefghijklmnopqrstuvwxyz123456"));
+        assert!(esc_blob.contains("[REDACTED]"));
+
+        // 4. Aborted terminal state rejects put_and_link_artifact with 0 new CAS blobs.
+        let att_ab = "att-p2-aborted";
+        let ab_seq = advance_bridge_to_sealing(&policy, &lp, att_ab);
+        {
+            let mut raw_ledger = SqliteLedgerStore::open(Path::new(&lp)).unwrap();
+            let env1 = core_policy::TransitionEnvelope {
+                attempt_id: AttemptId::parse(att_ab).unwrap(),
+                event_id: EventId::parse("e-ab1").unwrap(),
+                expected_state: PipelineState::Sealing,
+                expected_seq: ab_seq,
+                payload_digest: Sha256Digest::parse(dg.clone()).unwrap(),
+                event: AttemptEvent::CompleteSealing,
+            };
+            let g1 = core_policy::TransitionGuards {
+                seal_commit_succeeded: false,
+                ..core_policy::TransitionGuards::default()
+            };
+            let out1 = raw_ledger.append_event(&env1, &g1).unwrap();
+            let env2 = core_policy::TransitionEnvelope {
+                attempt_id: AttemptId::parse(att_ab).unwrap(),
+                event_id: EventId::parse("e-ab2").unwrap(),
+                expected_state: PipelineState::PublicationBlocked,
+                expected_seq: out1.0.seq,
+                payload_digest: Sha256Digest::parse(dg.clone()).unwrap(),
+                event: AttemptEvent::AbandonPublication,
+            };
+            raw_ledger
+                .append_event(&env2, &core_policy::TransitionGuards::default())
+                .unwrap();
+        }
+        let cas_before_ab = count_cas_files(&cas);
+        assert!(
+            policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_ab}","artifact_id":"ab-art","kind":"StaticEvidence","payload_utf8":"{{}}","trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&tp_ok)
+                ))
+                .is_err()
+        );
+        assert_eq!(count_cas_files(&cas), cas_before_ab);
+
+        // 5. M6B-03: pre-linked ev-conflict with D1 followed by seal_and_publish with D2 writes 0 orphan CAS blobs.
+        let att_c = "att-p2-conflict";
+        let frozen_seq = advance_bridge_to_sealing(&policy, &lp, att_c);
+        policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_c}","artifact_id":"ev-conflict","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{}}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(r#"{"v":"D1"}"#),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        let cas_before_conflict = count_cas_files(&cas);
+        let cov_c = to_jcs_string(
+            &parse_strict_json(minimal_coverage_json(att_c).as_bytes(), MAX_FFI_JSON_BYTES)
+                .unwrap(),
+        )
+        .unwrap();
+        let secret_caveat = "ghp_9876543210abcdefghijklmnopqrstuvwxyz";
+        let seal_conflict = format!(
+            r#"{{
+                "ledger_path":{},"cas_root":{},"key_path":{},"key_id":"op-m6b2",
+                "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                "seal_event_id":"e-sc","block_event_id":"e-bc",
+                "trust_policy_json":{},
+                "bundle":{{
+                    "schema_version":"lynceus-bundle/v3.1",
+                    "attempt_id":"{att_c}","candidate_id":"cand-1","source_type":"Sarif",
+                    "source_record_digest":"{tree}","repo_id":"repo-1","repo_revision":"{rev}",
+                    "base_tree_digest":"{tree}","scope_digest":"{tree}","target_resolution":"Resolved",
+                    "target_symbol_id":"sym-1","policy_version":"v3.1","policy_digest":"{pol_dg}",
+                    "decision_rule_id":"R-Default","isolation_profile":"core-napi","static_only":true,
+                    "verdict":"NeedsHumanReview","subject":"Base","advisory":false,"review_required":true,
+                    "proof_origin":"None",
+                    "base_assessment":{{"verdict":"NeedsHumanReview","proof_origin":"None","rule_id":"R-Default","evidence_refs":[]}},
+                    "facts":[],"caveats":[],
+                    "uncertainty_reasons":[{{"code":"CoverageGap","subject":"coverage","evidence_id":"coverage_report","affected_claims":[]}}],
+                    "coverage_status":"Incomplete","coverage_assumptions":[],
+                    "coverage_report_ref":"cov-{att_c}","validated_path_ids":[],
+                    "static_certificate_ref":null,"mitigation_symbol_id":null,
+                    "mitigation":{{"status":"NotInvoked","invoked_and_anchored":false,"validated_path_count":0,"dominance_ref":null,"all_paths_ref":null,"control_run_ref":null}},
+                    "patch":{{"status":"NotRequested","diff_digest":null,"applied_tree_digest":null,"application_ref":null}},
+                    "remediation":[],"comparison_id":null,"regression_scope_ref":null,
+                    "before":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}}},
+                    "after":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}}},
+                    "runs":[],"incidents":[],"obligations":[],
+                    "budgets_ref":"budgets-{att_c}","routing_ref":null,
+                    "transitions_ref":"transitions-{att_c}","frozen_seq":{frozen_seq},"artifacts":[]
+                }},
+                "coverage_report":{cov_c},
+                "budgets":{{"max_steps":1,"model_tokens_used":0,"static_only":true,"used_steps":0}},
+                "routing":null,"static_certificate":null,
+                "extra_artifacts":[{{"id":"ev-conflict","kind":"StaticEvidence","content_utf8":{},"origins":[]}}]
+            }}"#,
+            quote(&lp),
+            quote(&cas),
+            quote(&key_path),
+            quote(&tp_ok),
+            quote(r#"{"v":"D2"}"#)
+        );
+        assert!(policy.seal_and_publish(seal_conflict).is_err());
+        assert_eq!(
+            count_cas_files(&cas),
+            cas_before_conflict,
+            "seal_and_publish must not leave orphan CAS blobs on pre-linked digest conflict"
+        );
+
+        // 6. M6B-02 (seal_and_publish): raw secret in caveat.detail is redacted in sealed BundleManifest.
+        let att_cv = "att-p2-caveat-red";
+        let cv_seq = advance_bridge_to_sealing(&policy, &lp, att_cv);
+        let cov_cv = to_jcs_string(
+            &parse_strict_json(minimal_coverage_json(att_cv).as_bytes(), MAX_FFI_JSON_BYTES)
+                .unwrap(),
+        )
+        .unwrap();
+        let seal_cv = format!(
+            r#"{{
+                "ledger_path":{},"cas_root":{},"key_path":{},"key_id":"op-m6b2",
+                "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                "seal_event_id":"e-scv","block_event_id":"e-bcv",
+                "trust_policy_json":{},
+                "bundle":{{
+                    "schema_version":"lynceus-bundle/v3.1",
+                    "attempt_id":"{att_cv}","candidate_id":"cand-1","source_type":"Sarif",
+                    "source_record_digest":"{tree}","repo_id":"repo-1","repo_revision":"{rev}",
+                    "base_tree_digest":"{tree}","scope_digest":"{tree}","target_resolution":"Resolved",
+                    "target_symbol_id":"sym-1","policy_version":"v3.1","policy_digest":"{pol_dg}",
+                    "decision_rule_id":"R-Default","isolation_profile":"core-napi","static_only":true,
+                    "verdict":"NeedsHumanReview","subject":"Base","advisory":false,"review_required":true,
+                    "proof_origin":"None",
+                    "base_assessment":{{"verdict":"NeedsHumanReview","proof_origin":"None","rule_id":"R-Default","evidence_refs":[]}},
+                    "facts":[],
+                    "caveats":[{{"code":"CapabilityDenied","subject":"PY/R","evidence_id":"caveat-ev-{att_cv}","detail":"err {secret_caveat}"}}],
+                    "uncertainty_reasons":[{{"code":"CoverageGap","subject":"coverage","evidence_id":"coverage_report","affected_claims":[]}}],
+                    "coverage_status":"Incomplete","coverage_assumptions":[],
+                    "coverage_report_ref":"cov-{att_cv}","validated_path_ids":[],
+                    "static_certificate_ref":null,"mitigation_symbol_id":null,
+                    "mitigation":{{"status":"NotInvoked","invoked_and_anchored":false,"validated_path_count":0,"dominance_ref":null,"all_paths_ref":null,"control_run_ref":null}},
+                    "patch":{{"status":"NotRequested","diff_digest":null,"applied_tree_digest":null,"application_ref":null}},
+                    "remediation":[],"comparison_id":null,"regression_scope_ref":null,
+                    "before":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}}},
+                    "after":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}}},
+                    "runs":[],"incidents":[],"obligations":[],
+                    "budgets_ref":"budgets-{att_cv}","routing_ref":null,
+                    "transitions_ref":"transitions-{att_cv}","frozen_seq":{cv_seq},"artifacts":[]
+                }},
+                "coverage_report":{cov_cv},
+                "budgets":{{"max_steps":1,"model_tokens_used":0,"static_only":true,"used_steps":0}},
+                "routing":null,"static_certificate":null,
+                "extra_artifacts":[{{"id":"caveat-ev-{att_cv}","kind":"StaticEvidence","content_utf8":{},"origins":[]}}]
+            }}"#,
+            quote(&lp),
+            quote(&cas),
+            quote(&key_path),
+            quote(&tp_ok),
+            quote(&format!(r#"{{"detail":"err {secret_caveat}"}}"#))
+        );
+        policy.seal_and_publish(seal_cv).unwrap();
+        let loaded_raw = policy
+            .load_sealed_bundle(lp.clone(), cas.clone(), att_cv.into())
+            .unwrap();
+        assert!(!loaded_raw.contains(secret_caveat));
+        assert!(loaded_raw.contains("[REDACTED]"));
+
+        // 7. M6B-12: lookup_symbol_location caps length and never echoes raw unknown symbol_id.
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        let snaps = dir.join("snaps");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&snaps).unwrap();
+        std::fs::write(repo.join("app.py"), "def f():\n    return 1\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let r_head = git(&["rev-parse", "HEAD"]);
+        let mut sess = RepoSessionState::open_trusted_repo(
+            repo.to_string_lossy().into_owned(),
+            r_head,
+            snaps.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let huge = "S".repeat(10_000);
+        let err_huge = sess.lookup_symbol_location(huge).unwrap_err();
+        assert!(
+            err_huge.reason.len() < 256,
+            "lookup_symbol_location error must be bounded, got len {}",
+            err_huge.reason.len()
+        );
+        let err_unk = sess
+            .lookup_symbol_location("sym_secret_probe_value".into())
+            .unwrap_err();
+        assert!(
+            !err_unk.reason.contains("sym_secret_probe_value"),
+            "lookup_symbol_location error must not echo raw symbol_id: {}",
+            err_unk.reason
+        );
+        sess.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m6b_pass2_fix_red_regressions() {
+        let dir = temp_bridge_dir("m6b-p2-fix");
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let cas = dir.join("cas").to_string_lossy().into_owned();
+        let key_path = dir.join("op.key").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+
+        let key_meta_raw = policy
+            .init_operator_key(key_path.clone(), "op-p2f".into())
+            .unwrap();
+        let JcsValue::Object(key_meta) =
+            parse_strict_json(key_meta_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected key meta object");
+        };
+        let JcsValue::String(pub_hex) = key_meta.get("public_key_hex").unwrap() else {
+            panic!("expected public_key_hex");
+        };
+        let rev = "b".repeat(40);
+        let tree = "c".repeat(64);
+        let pol_dg = "d".repeat(64);
+        let dg = "a".repeat(64);
+        let quote = |s: &str| to_jcs_string(&JcsValue::String(s.to_owned())).unwrap();
+        let tp_ok = format!(
+            r#"{{"allowed_keys":{{"op-p2f":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":2097152,"max_seal_bytes":65536,"max_artifact_bytes":2097152,"revocation_state_fresh":true}}"#
+        );
+        let count_cas_files = |root: &str| -> usize {
+            let mut count = 0usize;
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if let Ok(sub) = std::fs::read_dir(p) {
+                            count += sub.flatten().filter(|e| e.path().is_file()).count();
+                        }
+                    } else if p.is_file() {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let count_links = |att: &str| -> i64 {
+            let out = std::process::Command::new("sqlite3")
+                .arg(&lp)
+                .arg(format!(
+                    "SELECT COUNT(*) FROM attempt_artifacts WHERE attempt_id = '{att}';"
+                ))
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<i64>()
+                .unwrap()
+        };
+        let make_seal_req = |att: &str,
+                             frozen_seq: u64,
+                             cas_dir: &str,
+                             extra_bundle: &str,
+                             extra_arts: &str|
+         -> String {
+            let cov = to_jcs_string(
+                &parse_strict_json(minimal_coverage_json(att).as_bytes(), MAX_FFI_JSON_BYTES)
+                    .unwrap(),
+            )
+            .unwrap();
+            format!(
+                r#"{{
+                    "ledger_path":{},"cas_root":{},"key_path":{},"key_id":"op-p2f",
+                    "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                    "seal_event_id":"e-s-{att}","block_event_id":"e-b-{att}",
+                    "trust_policy_json":{},
+                    "bundle":{{
+                        "schema_version":"lynceus-bundle/v3.1",
+                        "attempt_id":"{att}","candidate_id":"cand-1","source_type":"Sarif",
+                        "source_record_digest":"{tree}","repo_id":"repo-1","repo_revision":"{rev}",
+                        "base_tree_digest":"{tree}","scope_digest":"{tree}","target_resolution":"Resolved",
+                        "target_symbol_id":"sym-1","policy_version":"v3.1","policy_digest":"{pol_dg}",
+                        "decision_rule_id":"R-Default","isolation_profile":"core-napi","static_only":true,
+                        "verdict":"NeedsHumanReview","subject":"Base","advisory":false,"review_required":true,
+                        "proof_origin":"None",
+                        "base_assessment":{{"verdict":"NeedsHumanReview","proof_origin":"None","rule_id":"R-Default","evidence_refs":[]}},
+                        "facts":[],
+                        "uncertainty_reasons":[{{"code":"CoverageGap","subject":"coverage","evidence_id":"coverage_report","affected_claims":[]}}],
+                        "coverage_status":"Incomplete",
+                        "coverage_report_ref":"cov-{att}","validated_path_ids":[],
+                        "static_certificate_ref":null,"mitigation_symbol_id":null,
+                        "mitigation":{{"status":"NotInvoked","invoked_and_anchored":false,"validated_path_count":0,"dominance_ref":null,"all_paths_ref":null,"control_run_ref":null}},
+                        "patch":{{"status":"NotRequested","diff_digest":null,"applied_tree_digest":null,"application_ref":null}},
+                        "remediation":[],"comparison_id":null,"regression_scope_ref":null,
+                        "after":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}}},
+                        "runs":[],"incidents":[],"obligations":[],
+                        "budgets_ref":"budgets-{att}","routing_ref":null,
+                        "transitions_ref":"transitions-{att}","frozen_seq":{frozen_seq},"artifacts":[],
+                        {extra_bundle}
+                    }},
+                    "coverage_report":{cov},
+                    "budgets":{{"max_steps":1,"model_tokens_used":0,"static_only":true,"used_steps":0}},
+                    "routing":null,"static_certificate":null,
+                    "extra_artifacts":{extra_arts}
+                }}"#,
+                quote(&lp),
+                quote(cas_dir),
+                quote(&key_path),
+                quote(&tp_ok)
+            )
+        };
+        let std_bundle_tail = r#""caveats":[],"coverage_assumptions":[],"before":{"security":{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"},"regression":{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}"#;
+
+        // 1. M6B-P2-01: internal duplicate digest with mismatched kind in single seal_and_publish
+        //    leaves 0 orphan CAS blobs, 0 links, and state unchanged.
+        let att_dup = "att-p2f-dup-kind";
+        let fseq_dup = advance_bridge_to_sealing(&policy, &lp, att_dup);
+        let cas_before_dup = count_cas_files(&cas);
+        let err_dup = policy
+            .seal_and_publish(make_seal_req(
+                att_dup,
+                fseq_dup,
+                &cas,
+                std_bundle_tail,
+                r#"[{"id":"same-bytes-1","kind":"StaticEvidence","content_utf8":"{\"same\":true}","origins":[]},{"id":"same-bytes-2","kind":"RemediationGuidance","content_utf8":"{\"same\":true}","origins":[]}]"#,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            err_dup.status,
+            Status::InvalidArg,
+            "unexpected error: {err_dup}"
+        );
+        assert_eq!(count_cas_files(&cas), cas_before_dup);
+        assert_eq!(count_links(att_dup), 0);
+        assert!(
+            policy
+                .load_attempt_state(lp.clone(), att_dup.into())
+                .unwrap()
+                .contains(r#""state":"Sealing""#)
+        );
+
+        // 1b. M6B-P2-01: put_and_link_artifact kind-flip with alternate cas_root writes 0 blobs.
+        let att_kf = "att-p2f-kf";
+        policy.create_attempt(lp.clone(), att_kf.into(), 2).unwrap();
+        policy
+            .submit_transition(
+                lp.clone(),
+                format!(r#"{{"attempt_id":"{att_kf}","event_id":"e1","expected_state":"Queued","expected_seq":0,"payload_digest":"{dg}","event":"StartAnalysis"}}"#),
+                "{}".into(),
+            )
+            .unwrap();
+        policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_kf}","artifact_id":"kf-1","kind":"StaticEvidence","payload_utf8":"{{\"kf\":1}}","trust_policy_json":{}}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        let alt_cas = dir.join("cas-alt").to_string_lossy().into_owned();
+        let err_kf = policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_kf}","artifact_id":"kf-1","kind":"RemediationGuidance","payload_utf8":"{{\"kf\":1}}","trust_policy_json":{}}}"#,
+                quote(&lp),
+                quote(&alt_cas),
+                quote(&tp_ok)
+            ))
+            .unwrap_err();
+        assert_eq!(err_kf.status, Status::InvalidArg);
+        assert_eq!(count_cas_files(&alt_cas), 0);
+
+        // 2. M6B-P2-02: \\u0061, \x61, \u005cu005cu0061, \u{61}, and 10x nested escape rejected in PatchDiff (0 CAS writes).
+        let cas_before_esc = count_cas_files(&cas);
+        let deep_10x = format!(
+            "--- a/x.py\n+++ b/x.py\n+KEY=ghp_{}u0061bcdefghijklmnopqrstuvwxyz123456\n",
+            r"\u005c".repeat(10)
+        );
+        for (tag, diff_body) in [
+            ("dbl", "--- a/x.py\n+++ b/x.py\n+KEY=ghp_\\\\u0061bcdefghijklmnopqrstuvwxyz123456\n".to_owned()),
+            ("hex", "--- a/x.py\n+++ b/x.py\n+KEY=ghp_\\x61bcdefghijklmnopqrstuvwxyz123456\n".to_owned()),
+            ("triple", "--- a/x.py\n+++ b/x.py\n+KEY=ghp_\\u005cu005cu0061bcdefghijklmnopqrstuvwxyz123456\n".to_owned()),
+            ("braced", "--- a/x.py\n+++ b/x.py\n+KEY=ghp_\\u{61}bcdefghijklmnopqrstuvwxyz123456\n".to_owned()),
+            ("deep10", deep_10x),
+        ] {
+            let err = policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_kf}","artifact_id":"diff-{tag}","kind":"PatchDiff","payload_utf8":{},"trust_policy_json":{}}}"#,
+                    quote(&lp),
+                    quote(&cas),
+                    quote(&diff_body),
+                    quote(&tp_ok)
+                ))
+                .unwrap_err();
+            assert_eq!(err.status, Status::InvalidArg, "PatchDiff {tag} must be rejected");
+        }
+        assert_eq!(count_cas_files(&cas), cas_before_esc);
+
+        // 2b. M6B-P2-02 & M6B-P2-09: raw secrets in coverage_assumptions, before.security.reason, caveats[].subject
+        //     redacted in sealed manifest, and distinct caveats differing only by secret are not collapsed.
+        let att_mf = "att-p2f-mf";
+        let fseq_mf = advance_bridge_to_sealing(&policy, &lp, att_mf);
+        let sec_a = "ghp_3333333333333333333333333333";
+        let sec_b = "ghp_4444444444444444444444444444";
+        let mf_tail = format!(
+            r#""caveats":[{{"code":"Cap","subject":"csubj {sec_a}","evidence_id":"ev-mf","detail":"tok {sec_a}"}},{{"code":"Cap","subject":"csubj {sec_a}","evidence_id":"ev-mf","detail":"tok {sec_b}"}}],"coverage_assumptions":["asm {sec_a}"],"before":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"rsn {sec_a}"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}}}"#
+        );
+        let sealed_mf = policy
+            .seal_and_publish(make_seal_req(
+                att_mf,
+                fseq_mf,
+                &cas,
+                &mf_tail,
+                r#"[{"id":"ev-mf","kind":"StaticEvidence","content_utf8":"{}","origins":[]}]"#,
+            ))
+            .unwrap();
+        assert!(!sealed_mf.contains(sec_a), "manifest leaked sec_a");
+        assert!(!sealed_mf.contains(sec_b), "manifest leaked sec_b");
+        let loaded_mf = policy
+            .load_sealed_bundle(lp.clone(), cas.clone(), att_mf.into())
+            .unwrap();
+        let JcsValue::Object(loaded_obj) =
+            parse_strict_json(loaded_mf.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected loaded obj");
+        };
+        let JcsValue::String(manifest_json) = loaded_obj.get("manifest_json").unwrap() else {
+            panic!("expected manifest_json");
+        };
+        assert!(!manifest_json.contains(sec_a));
+        assert!(!manifest_json.contains(sec_b));
+        let JcsValue::Object(m_obj) =
+            parse_strict_json(manifest_json.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected manifest object");
+        };
+        let JcsValue::Array(caveats_arr) = m_obj.get("caveats").unwrap() else {
+            panic!("expected caveats array");
+        };
+        assert_eq!(
+            caveats_arr.len(),
+            2,
+            "distinct caveats differing only by redacted secret must not collapse: {manifest_json}"
+        );
+
+        // 3. M6B-P2-05: bidi override artifact_id rejected in seal_and_publish (0 CAS writes).
+        let att_bidi = "att-p2f-bidi";
+        let fseq_bidi = advance_bridge_to_sealing(&policy, &lp, att_bidi);
+        let cas_before_bidi = count_cas_files(&cas);
+        let bidi_tail = r#""caveats":[{"code":"Cap","subject":"s","evidence_id":"ev-bad\u202eid","detail":"d"}],"coverage_assumptions":[],"before":{"security":{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"},"regression":{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static-only"}}"#;
+        let err_bidi = policy
+            .seal_and_publish(make_seal_req(
+                att_bidi,
+                fseq_bidi,
+                &cas,
+                bidi_tail,
+                r#"[{"id":"ev-bad\u202eid","kind":"StaticEvidence","content_utf8":"{}","origins":[]}]"#,
+            ))
+            .unwrap_err();
+        assert_eq!(err_bidi.status, Status::InvalidArg);
+        assert_eq!(count_cas_files(&cas), cas_before_bidi);
+
+        // 4. M6B-P2-07: 300 KB non-PatchDiff extra_artifact rejected (no silent truncation, 0 CAS writes);
+        //    two distinct secret JSON keys produce [REDACTED] and [REDACTED#2] preserving BOTH values.
+        let att_300 = "att-p2f-300k";
+        let fseq_300 = advance_bridge_to_sealing(&policy, &lp, att_300);
+        let big_300 = format!(r#"{{"data":"{}"}}"#, "a".repeat(300_000));
+        let err_300 = policy
+            .seal_and_publish(make_seal_req(
+                att_300,
+                fseq_300,
+                &cas,
+                std_bundle_tail,
+                &format!(
+                    r#"[{{"id":"ev-300k","kind":"StaticEvidence","content_utf8":{},"origins":[]}}]"#,
+                    quote(&big_300)
+                ),
+            ))
+            .unwrap_err();
+        assert_eq!(err_300.status, Status::InvalidArg);
+        assert_eq!(count_cas_files(&cas), cas_before_bidi);
+
+        let k1 = "ghp_1111111111111111111111111111";
+        let k2 = "ghp_2222222222222222222222222222";
+        let kcol_raw = policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_kf}","artifact_id":"ev-kcol","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{}}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(&format!(r#"{{"{k1}":"val1","{k2}":"val2"}}"#)),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        let JcsValue::Object(kcol_ref) =
+            parse_strict_json(kcol_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected kcol ref");
+        };
+        let JcsValue::String(kcol_sha) = kcol_ref.get("sha256").unwrap() else {
+            panic!("expected sha256");
+        };
+        let kcol_blob =
+            std::fs::read_to_string(Path::new(&cas).join(&kcol_sha[..2]).join(kcol_sha)).unwrap();
+        assert!(!kcol_blob.contains(k1));
+        assert!(!kcol_blob.contains(k2));
+        assert_eq!(kcol_blob, r#"{"[REDACTED#2]":"val2","[REDACTED]":"val1"}"#);
+
+        // P2-1: Secret key sorting before '[' (e.g. AKIA...) MUST NOT rename pre-existing literal "[REDACTED]" / "[REDACTED#2]" keys.
+        let akia = "AKIAIOSFODNN7EXAMPLE";
+        let akia_raw = policy
+            .put_and_link_artifact(format!(
+                r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att_kf}","artifact_id":"ev-kcol-akia","kind":"StaticEvidence","payload_utf8":{},"trust_policy_json":{}}}"#,
+                quote(&lp),
+                quote(&cas),
+                quote(&format!(r#"{{"{akia}":"secA","[REDACTED]":"lit1","[REDACTED#2]":"lit2"}}"#)),
+                quote(&tp_ok)
+            ))
+            .unwrap();
+        let JcsValue::Object(akia_ref) =
+            parse_strict_json(akia_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected akia ref");
+        };
+        let JcsValue::String(akia_sha) = akia_ref.get("sha256").unwrap() else {
+            panic!("expected sha256");
+        };
+        let akia_blob =
+            std::fs::read_to_string(Path::new(&cas).join(&akia_sha[..2]).join(akia_sha)).unwrap();
+        assert!(!akia_blob.contains(akia));
+        assert_eq!(
+            akia_blob,
+            r#"{"[REDACTED#2]":"lit2","[REDACTED#3]":"secA","[REDACTED]":"lit1"}"#
+        );
+
+        // 5. M6B-P2-10: direct abort_attempt FSM matrix (Queued, Analyzing, Sealing, Aborted, Finalized, PublicationBlocked, unknown).
+        let a_q = "att-p2f-ab-q";
+        policy.create_attempt(lp.clone(), a_q.into(), 2).unwrap();
+        assert!(
+            policy
+                .abort_attempt(
+                    lp.clone(),
+                    a_q.into(),
+                    "stop sk-proj1234567890abcdefghijklmnop".into()
+                )
+                .unwrap()
+                .contains(r#""state":"Aborted""#)
+        );
+        // Idempotent on Aborted.
+        assert!(
+            policy
+                .abort_attempt(lp.clone(), a_q.into(), "again".into())
+                .unwrap()
+                .contains(r#""state":"Aborted""#)
+        );
+        let a_an = "att-p2f-ab-an";
+        policy.create_attempt(lp.clone(), a_an.into(), 2).unwrap();
+        policy
+            .submit_transition(
+                lp.clone(),
+                format!(r#"{{"attempt_id":"{a_an}","event_id":"e1","expected_state":"Queued","expected_seq":0,"payload_digest":"{dg}","event":"StartAnalysis"}}"#),
+                "{}".into(),
+            )
+            .unwrap();
+        assert!(
+            policy
+                .abort_attempt(lp.clone(), a_an.into(), "err".into())
+                .unwrap()
+                .contains(r#""state":"Aborted""#)
+        );
+        let a_seal = "att-p2f-ab-seal";
+        let _ = advance_bridge_to_sealing(&policy, &lp, a_seal);
+        assert!(
+            policy
+                .abort_attempt(lp.clone(), a_seal.into(), "err".into())
+                .unwrap()
+                .contains(r#""state":"Aborted""#)
+        );
+        // Finalized untouched.
+        assert!(
+            policy
+                .abort_attempt(lp.clone(), att_mf.into(), "late".into())
+                .unwrap()
+                .contains(r#""state":"Finalized""#)
+        );
+        // PublicationBlocked untouched.
+        let a_pb = "att-p2f-ab-pb";
+        let pb_seq = advance_bridge_to_sealing(&policy, &lp, a_pb);
+        {
+            let mut raw_ledger = SqliteLedgerStore::open(Path::new(&lp)).unwrap();
+            let env = core_policy::TransitionEnvelope {
+                attempt_id: AttemptId::parse(a_pb).unwrap(),
+                event_id: EventId::parse("e-pb").unwrap(),
+                expected_state: PipelineState::Sealing,
+                expected_seq: pb_seq,
+                payload_digest: Sha256Digest::parse(dg).unwrap(),
+                event: AttemptEvent::CompleteSealing,
+            };
+            raw_ledger
+                .append_event(
+                    &env,
+                    &core_policy::TransitionGuards {
+                        seal_commit_succeeded: false,
+                        ..core_policy::TransitionGuards::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert!(
+            policy
+                .abort_attempt(lp.clone(), a_pb.into(), "blocked".into())
+                .unwrap()
+                .contains(r#""state":"PublicationBlocked""#)
+        );
+        // Unknown attempt rejected.
+        assert_eq!(
+            policy
+                .abort_attempt(lp.clone(), "no-such-att".into(), "x".into())
+                .unwrap_err()
+                .status,
+            Status::InvalidArg
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

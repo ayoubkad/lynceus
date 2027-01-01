@@ -863,23 +863,33 @@ test("A-12: verify without --static-only fails closed with DynamicProvidersUncon
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
-      hits.push(Buffer.concat(chunks).toString("utf8"));
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      hits.push(bodyText);
+      const payload = JSON.parse(bodyText) as {
+        messages?: ReadonlyArray<{ role: string; content: string }>;
+      };
+      const sysMsg = payload.messages?.find((m) => m.role === "system")?.content ?? "";
+      const userMsg = payload.messages?.find((m) => m.role === "user")?.content ?? "";
+      const symMatch = /"target_symbol_id"\s*:\s*"([^"]+)"/.exec(userMsg);
+      const symId = symMatch?.[1] ?? "sym-unknown";
+      const isSkeptic = sysMsg.includes("ROLE:skeptic");
+      const content = isSkeptic
+        ? JSON.stringify({
+            role: "skeptic",
+            objection_summary: "No verified mitigation guards run_query input.",
+            cited_symbol_ids: [symId],
+          })
+        : JSON.stringify({
+            role: "investigator",
+            hypothesis_summary: "Unverified reachable path hypothesis into run_query.",
+            cited_symbol_ids: [symId],
+            start_line: 4,
+            end_line: 5,
+          });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  role: "quarantined",
-                  trust_level: "Untrusted",
-                  extracted_summary: "Unverified advisory summary from local model",
-                  candidate_hints: ["unused_dead"],
-                  diagnostics: [],
-                }),
-              },
-            },
-          ],
+          choices: [{ message: { content } }],
           usage: { prompt_tokens: 12, completion_tokens: 18, total_tokens: 30 },
         }),
       );
@@ -897,6 +907,7 @@ test("A-12: verify without --static-only fails closed with DynamicProvidersUncon
     const rev = createFixturePythonRepo(repo);
     assert.equal(runCli(["init", "--config-dir", cfg]).status, 0);
 
+    // Target reachable `run_query` (line 5) so the Zero-Token Static Gate does not short-circuit.
     const sarifPath = path.join(tmp, "f.sarif");
     fs.writeFileSync(
       sarifPath,
@@ -904,12 +915,12 @@ test("A-12: verify without --static-only fails closed with DynamicProvidersUncon
         version: "2.1.0",
         runs: [
           {
-            tool: { driver: { name: "codeql", rules: [{ id: "PY/DEAD" }] } },
+            tool: { driver: { name: "codeql", rules: [{ id: "PY/REACH" }] } },
             results: [
               {
-                ruleId: "PY/DEAD",
-                message: { text: "dead" },
-                locations: [{ physicalLocation: { artifactLocation: { uri: "app.py" }, region: { startLine: 7 } } }],
+                ruleId: "PY/REACH",
+                message: { text: "reachable user_input" },
+                locations: [{ physicalLocation: { artifactLocation: { uri: "app.py" }, region: { startLine: 5 } } }],
               },
             ],
           },
@@ -918,11 +929,11 @@ test("A-12: verify without --static-only fails closed with DynamicProvidersUncon
       "utf8",
     );
 
-    // Omitting --static-only without configured provider MUST fail closed.
+    // Omitting --static-only without configured provider MUST fail closed (exit 1).
     const unconf = runCli([
       "verify", "--repo", repo, "--rev", rev, "--sarif", sarifPath, "--config-dir", cfg, "--local-only",
     ]);
-    assert.notEqual(unconf.status, 0);
+    assert.equal(unconf.status, 1);
     assert.match(unconf.stderr, /DynamicProvidersUnconfigured/);
     assert.equal(hits.length, 0);
 
@@ -1007,7 +1018,7 @@ test("A-12: verify without --static-only fails closed with DynamicProvidersUncon
     ) as { max_steps: number; used_steps: number; model_tokens_used: number; static_only: boolean };
     assert.equal(budgetJson.static_only, false);
     assert.equal(budgetJson.used_steps, report.model_calls_made);
-    assert.equal(budgetJson.model_tokens_used, 30);
+    assert.equal(budgetJson.model_tokens_used, report.model_calls_made * 30);
     // Ensure a ModelAdapter type import stays used cleanly.
     const _unused: ModelAdapter | null = null;
     void _unused;

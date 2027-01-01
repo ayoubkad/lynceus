@@ -29,6 +29,7 @@ export interface RepoSessionBridgeHandle {
   resolveCveTargets(advisoryJson: string): string;
   discoverAiFlows(): string;
   evaluateStaticCoverage(inputJson: string): string;
+  lookupSymbolLocation(symbolId: string): string;
   close(): void;
 }
 
@@ -84,6 +85,9 @@ export interface PolicyEngineBridgeHandle {
   createAttempt(ledgerPath: string, attemptId: string, maxSealRetries: number): string;
   loadAttemptState(ledgerPath: string, attemptId: string): string;
   submitTransition(ledgerPath: string, envelopeJson: string, guardsJson: string): string;
+  putAndLinkArtifact(requestJson: string): string;
+  abortAttempt(ledgerPath: string, attemptId: string, reason: string): string;
+  blockPublication(ledgerPath: string, attemptId: string, reason: string): string;
   evaluateDecision(
     inputJson: string,
     ledgerPath?: string | null,

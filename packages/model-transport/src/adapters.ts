@@ -113,7 +113,12 @@ export function buildProviderHeaders(dest: DestinationConfig): Record<string, st
     "content-type": "application/json",
     accept: "application/json",
   };
-  if (dest.api_key !== undefined && dest.api_key.length > 0) {
+  if (dest.api_key !== undefined) {
+    if (dest.api_key.length === 0 || !/^[\x21-\x7e]+$/.test(dest.api_key)) {
+      throw new Error(
+        `Invalid api_key configured for destination '${dest.id}': must contain printable non-whitespace ASCII characters only`,
+      );
+    }
     switch (dest.provider) {
       case "anthropic":
         headers["x-api-key"] = dest.api_key;

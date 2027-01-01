@@ -20,7 +20,20 @@ function redactRawUrl(raw: string): string {
   let end = raw.length;
   if (q !== -1 && q < end) end = q;
   if (h !== -1 && h < end) end = h;
-  return raw.slice(0, end);
+  let truncated = raw.slice(0, end);
+  const schemeSep = truncated.indexOf("://");
+  const authStart = schemeSep !== -1 ? schemeSep + 3 : 0;
+  let authEnd = truncated.length;
+  const slashIdx = truncated.indexOf("/", authStart);
+  const backslashIdx = truncated.indexOf("\\", authStart);
+  if (slashIdx !== -1 && slashIdx < authEnd) authEnd = slashIdx;
+  if (backslashIdx !== -1 && backslashIdx < authEnd) authEnd = backslashIdx;
+  const authority = truncated.slice(authStart, authEnd);
+  const atIdx = authority.lastIndexOf("@");
+  if (atIdx !== -1) {
+    truncated = `${truncated.slice(0, authStart)}[REDACTED]@${authority.slice(atIdx + 1)}${truncated.slice(authEnd)}`;
+  }
+  return truncated.replace(/[\u0000-\u001f\u007f]/g, "");
 }
 
 function isHttpOrHttpsUrl(raw: string): boolean {
@@ -58,6 +71,9 @@ export function validateStrictHttpAuthority(
     /[\u0000-\u0020\u007f]/.test(rawUrl)
   ) {
     return { ok: false, reason: `Malformed URL '${safeUrl}'` };
+  }
+  if (rawUrl.endsWith("?") || rawUrl.endsWith("#") || rawUrl.includes("?#")) {
+    return { ok: false, reason: `Malformed URL with bare trailing query/fragment '${safeUrl}'` };
   }
   const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)/.exec(rawUrl);
   if (match === null) return { ok: false, reason: `Malformed URL '${safeUrl}'` };
@@ -130,6 +146,18 @@ export function validateStrictHttpAuthority(
     }
     if (rawHost === "0.0.0.0") {
       return { ok: false, reason: "Unspecified IPv4 host '0.0.0.0' rejected" };
+    }
+    const lowerHost = rawHost.toLowerCase();
+    if (
+      lowerHost.endsWith(".") &&
+      (lowerHost.slice(0, -1) === "localhost" ||
+        lowerHost.slice(0, -1) === "127.0.0.1" ||
+        lowerHost.slice(0, -1).endsWith(".localhost"))
+    ) {
+      return {
+        ok: false,
+        reason: `Trailing-dot loopback alias '${rawHost}' rejected`,
+      };
     }
   }
   let url: URL;

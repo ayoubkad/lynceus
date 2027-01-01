@@ -66,6 +66,28 @@ export type DestinationCheckResult =
   | { readonly ok: true; readonly url: URL; readonly isLoopback: boolean }
   | { readonly ok: false; readonly reason: string };
 
+function redactRawUrl(raw: string): string {
+  const q = raw.indexOf("?");
+  const h = raw.indexOf("#");
+  let end = raw.length;
+  if (q !== -1 && q < end) end = q;
+  if (h !== -1 && h < end) end = h;
+  let truncated = raw.slice(0, end);
+  const schemeSep = truncated.indexOf("://");
+  const authStart = schemeSep !== -1 ? schemeSep + 3 : 0;
+  let authEnd = truncated.length;
+  const slashIdx = truncated.indexOf("/", authStart);
+  const backslashIdx = truncated.indexOf("\\", authStart);
+  if (slashIdx !== -1 && slashIdx < authEnd) authEnd = slashIdx;
+  if (backslashIdx !== -1 && backslashIdx < authEnd) authEnd = backslashIdx;
+  const authority = truncated.slice(authStart, authEnd);
+  const atIdx = authority.lastIndexOf("@");
+  if (atIdx !== -1) {
+    truncated = `${truncated.slice(0, authStart)}[REDACTED]@${authority.slice(atIdx + 1)}${truncated.slice(authEnd)}`;
+  }
+  return truncated.replace(/[\u0000-\u001f\u007f]/g, "");
+}
+
 /**
  * Validates an outbound URL against scheme, raw authority hygiene, credential-in-URL,
  * non-canonical IPv4/IPv6 loopback aliases, optional `--local-only` loopback enforcement,
@@ -78,6 +100,7 @@ export function validateDestinationUrl(
     readonly approvedOrigins: ReadonlySet<string>;
   },
 ): DestinationCheckResult {
+  const safeUrl = redactRawUrl(rawUrl);
   if (
     rawUrl.length === 0 ||
     rawUrl.trim() !== rawUrl ||
@@ -86,7 +109,13 @@ export function validateDestinationUrl(
   ) {
     return {
       ok: false,
-      reason: `Malformed destination URL containing whitespace, control bytes, or backslash: '${rawUrl}'`,
+      reason: `Malformed destination URL containing whitespace, control bytes, or backslash: '${safeUrl}'`,
+    };
+  }
+  if (rawUrl.endsWith("?") || rawUrl.endsWith("#") || rawUrl.includes("?#")) {
+    return {
+      ok: false,
+      reason: `Malformed destination URL with bare trailing query/fragment: '${safeUrl}'`,
     };
   }
   // Inspect the raw authority BEFORE `new URL()` because WHATWG URL silently normalizes
@@ -94,7 +123,7 @@ export function validateDestinationUrl(
   // and expanded/IPv4-mapped IPv6 forms into `127.0.0.1` / `[::1]`!
   const authorityMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)/.exec(rawUrl);
   if (authorityMatch === null) {
-    return { ok: false, reason: `Malformed destination URL: '${rawUrl}'` };
+    return { ok: false, reason: `Malformed destination URL: '${safeUrl}'` };
   }
   const rawScheme = (authorityMatch[1] ?? "").toLowerCase();
   const rawAuthority = authorityMatch[2] ?? "";
@@ -120,54 +149,87 @@ export function validateDestinationUrl(
   if (rawAuthority.startsWith("[")) {
     const closeIdx = rawAuthority.indexOf("]");
     if (closeIdx <= 1) {
-      return { ok: false, reason: `Malformed bracketed IPv6 host in '${rawUrl}'` };
+      return { ok: false, reason: `Malformed bracketed IPv6 host in '${safeUrl}'` };
     }
     rawHost = rawAuthority.slice(0, closeIdx + 1);
     const trailing = rawAuthority.slice(closeIdx + 1);
     if (trailing.length > 0) {
       if (!trailing.startsWith(":") || !validatePort(trailing.slice(1))) {
-        return { ok: false, reason: `Invalid port in destination URL '${rawUrl}'` };
+        return { ok: false, reason: `Invalid port in destination URL '${safeUrl}'` };
       }
     }
     const inner = rawHost.slice(1, -1);
-    if (/^::ffff:/i.test(inner)) {
+    let probeHostname: string;
+    try {
+      probeHostname = new URL(`http://${rawHost}/`).hostname.toLowerCase();
+    } catch {
+      return { ok: false, reason: `Malformed IPv6 host '${rawHost}'` };
+    }
+    const normHost =
+      probeHostname.startsWith("[") && probeHostname.endsWith("]")
+        ? probeHostname.slice(1, -1)
+        : probeHostname;
+    // M6B-05: Match intake validateStrictHttpAuthority on IPv4-mapped, unspecified,
+    // non-canonical loopback, IPv4-compatible, and NAT64 IPv6 literals.
+    if (/^::ffff:/i.test(inner) || normHost.includes("::ffff:")) {
       return { ok: false, reason: `IPv4-mapped IPv6 host '${rawHost}' rejected` };
     }
-    if (inner !== "::1") {
-      // Reject non-canonical expanded/zero-padded representations of loopback (e.g. [0:0:0:0:0:0:0:1], [0::1]).
-      try {
-        const probe = new URL(`http://${rawHost}/`);
-        if (probe.hostname === "[::1]" || probe.hostname === "::1") {
-          return {
-            ok: false,
-            reason: `Non-canonical IPv6 loopback host '${rawHost}' rejected`,
-          };
-        }
-      } catch {
-        return { ok: false, reason: `Malformed IPv6 host '${rawHost}'` };
-      }
+    if (normHost === "::") {
+      return { ok: false, reason: `Unspecified IPv6 host '${rawHost}' rejected` };
+    }
+    if (inner !== "::1" && normHost === "::1") {
+      return {
+        ok: false,
+        reason: `Non-canonical IPv6 loopback host '${rawHost}' rejected`,
+      };
+    }
+    if (/^::\d+\.\d+\.\d+\.\d+$/.test(inner) || (normHost.startsWith("::") && normHost !== "::1")) {
+      return { ok: false, reason: `IPv4-compatible IPv6 host '${rawHost}' rejected` };
+    }
+    if (normHost.startsWith("64:ff9b:")) {
+      return { ok: false, reason: `NAT64 IPv6 host '${rawHost}' rejected` };
     }
   } else {
     if (rawAuthority.includes("]")) {
-      return { ok: false, reason: `Unmatched ']' in destination URL '${rawUrl}'` };
+      return { ok: false, reason: `Unmatched ']' in destination URL '${safeUrl}'` };
     }
     const colonIdx = rawAuthority.indexOf(":");
     if (colonIdx !== -1) {
       const portRaw = rawAuthority.slice(colonIdx + 1);
       if (portRaw.includes(":") || !validatePort(portRaw)) {
-        return { ok: false, reason: `Invalid port in destination URL '${rawUrl}'` };
+        return { ok: false, reason: `Invalid port in destination URL '${safeUrl}'` };
       }
       rawHost = rawAuthority.slice(0, colonIdx);
     } else {
       rawHost = rawAuthority;
     }
-    if (rawHost.length === 0 || !/^[A-Za-z0-9.-]+$/.test(rawHost)) {
-      return { ok: false, reason: `Invalid host characters in '${rawUrl}'` };
+    if (
+      rawHost.length === 0 ||
+      rawHost === "." ||
+      rawHost.includes("..") ||
+      !/^[A-Za-z0-9.-]+$/.test(rawHost)
+    ) {
+      return { ok: false, reason: `Invalid host characters in '${safeUrl}'` };
     }
     if (isNumericIpv4Like(rawHost) && !isCanonicalIpv4(rawHost)) {
       return {
         ok: false,
         reason: `Non-canonical IPv4 host '${rawHost}' rejected`,
+      };
+    }
+    if (rawHost === "0.0.0.0") {
+      return { ok: false, reason: "Unspecified IPv4 host '0.0.0.0' rejected" };
+    }
+    const lowerHost = rawHost.toLowerCase();
+    if (
+      lowerHost.endsWith(".") &&
+      (lowerHost.slice(0, -1) === "localhost" ||
+        lowerHost.slice(0, -1) === "127.0.0.1" ||
+        lowerHost.slice(0, -1).endsWith(".localhost"))
+    ) {
+      return {
+        ok: false,
+        reason: `Trailing-dot loopback alias '${rawHost}' rejected`,
       };
     }
   }
@@ -176,7 +238,7 @@ export function validateDestinationUrl(
   try {
     url = new URL(rawUrl);
   } catch {
-    return { ok: false, reason: `Malformed destination URL: '${rawUrl}'` };
+    return { ok: false, reason: `Malformed destination URL: '${safeUrl}'` };
   }
 
   if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -193,6 +255,12 @@ export function validateDestinationUrl(
   }
 
   const isLoopback = isStrictLoopbackHost(rawHost);
+  if (!isLoopback && rawScheme !== "https") {
+    return {
+      ok: false,
+      reason: `Plaintext http:// is forbidden for non-loopback destination '${url.origin}' (https:// required)`,
+    };
+  }
   if (options.localOnly && !isLoopback) {
     return {
       ok: false,
