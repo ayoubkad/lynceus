@@ -6,7 +6,46 @@ import { initOperatorEnvironment } from "./config.js";
 import { loadCoreNapiAddon } from "./native.js";
 import { runVerifyBundleCommand, runVerifyOrScanAiPipeline } from "./pipeline.js";
 
-function parseFlags(args: readonly string[]): Map<string, string | true> {
+const ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  init: new Set(["config-dir", "state-dir"]),
+  verify: new Set([
+    "repo",
+    "rev",
+    "sarif",
+    "cve",
+    "source",
+    "advisory-file",
+    "config-dir",
+    "static-only",
+    "local-only",
+    "resume-attempt",
+    "out-dir",
+    "format",
+  ]),
+  "scan-ai": new Set([
+    "repo",
+    "rev",
+    "mcp-pins",
+    "mcp-declarations",
+    "config-dir",
+    "static-only",
+    "local-only",
+    "resume-attempt",
+    "out-dir",
+    "format",
+  ]),
+  "verify-bundle": new Set([
+    "bundle",
+    "trust-policy",
+    "expected-attempt",
+    "expected-candidate",
+    "expected-rev",
+    "expected-bundle-digest",
+  ]),
+};
+
+function parseFlags(command: string, args: readonly string[]): Map<string, string | true> {
+  const allowed = ALLOWED_FLAGS[command];
   const out = new Map<string, string | true>();
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
@@ -14,6 +53,9 @@ function parseFlags(args: readonly string[]): Map<string, string | true> {
       throw new Error(`Unexpected positional argument: '${token ?? ""}'`);
     }
     const name = token.slice(2);
+    if (allowed !== undefined && !allowed.has(name)) {
+      throw new Error(`Unknown flag '--${name}' for command '${command}'`);
+    }
     const next = args[i + 1];
     if (next !== undefined && !next.startsWith("--")) {
       out.set(name, next);
@@ -38,7 +80,18 @@ function requireStringFlag(flags: Map<string, string | true>, key: string): stri
   return v;
 }
 
-function main(argv: readonly string[]): number {
+function hasFailedCandidate(
+  results: ReadonlyArray<{ readonly technical_status: string }>,
+): boolean {
+  return results.some(
+    (r) =>
+      r.technical_status === "PublicationBlocked" ||
+      r.technical_status === "Aborted" ||
+      r.technical_status === "InvalidEvidence",
+  );
+}
+
+async function main(argv: readonly string[]): Promise<number> {
   const [command, ...rest] = argv;
   if (command === undefined || command === "--help" || command === "-h") {
     process.stdout.write(
@@ -46,16 +99,20 @@ function main(argv: readonly string[]): number {
         "Lynceus v0.1 CLI",
         "Commands:",
         "  init          [--config-dir <dir>] [--state-dir <dir>]",
-        "  verify        --repo <path> --rev <rev> (--sarif <file> | --cve <id> | --source <osv|ghsa>) [--advisory-file <file>] [--config-dir <dir>] [--static-only] [--local-only] [--out-dir <dir>] [--format <json|markdown|sarif>]",
-        "  scan-ai       --repo <path> --rev <rev> [--mcp-pins <file>] [--mcp-declarations <file>] [--config-dir <dir>] [--static-only] [--local-only] [--out-dir <dir>] [--format <json|markdown>]",
-        "  verify-bundle --bundle <path> --trust-policy <file> [--expected-attempt <id>] [--expected-rev <sha>]",
+        "  verify        --repo <path> --rev <rev> (--sarif <file> | --cve <id> | --source <osv|ghsa> --advisory-file <file>) [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown|sarif>]",
+        "  scan-ai       --repo <path> --rev <rev> [--mcp-pins <file>] [--mcp-declarations <file>] [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown>]",
+        "  verify-bundle --bundle <dir> --trust-policy <file> [--expected-attempt <id>] [--expected-candidate <id>] [--expected-rev <sha>] [--expected-bundle-digest <sha256>]",
         "",
       ].join("\n"),
     );
     return 0;
   }
 
-  const flags = parseFlags(rest);
+  if (ALLOWED_FLAGS[command] === undefined) {
+    throw new Error(`Unknown command '${command}'. Valid v0.1 commands: init, verify, scan-ai, verify-bundle`);
+  }
+
+  const flags = parseFlags(command, rest);
   switch (command) {
     case "init": {
       const addon = loadCoreNapiAddon();
@@ -75,11 +132,20 @@ function main(argv: readonly string[]): number {
       const sarifPath = getStringFlag(flags, "sarif");
       const cveId = getStringFlag(flags, "cve");
       const advisoryFile = getStringFlag(flags, "advisory-file");
+      const resumeAttemptId = getStringFlag(flags, "resume-attempt");
       const sourceRaw = getStringFlag(flags, "source");
       const source =
         sourceRaw === "osv" || sourceRaw === "ghsa" ? sourceRaw : undefined;
       if (sourceRaw !== undefined && source === undefined) {
         throw new Error("--source must be 'osv' or 'ghsa'");
+      }
+      if (advisoryFile !== undefined && source === undefined) {
+        throw new Error("--advisory-file requires --source <osv|ghsa>");
+      }
+      if (source !== undefined && advisoryFile === undefined && cveId === undefined && sarifPath === undefined) {
+        throw new Error(
+          `Live remote --source '${source}' HTTP intake is planned for v0.1.1; pass --advisory-file <file> with --source ${source} (or use --sarif / --cve)`,
+        );
       }
       const formatRaw = getStringFlag(flags, "format") ?? "json";
       if (formatRaw !== "json" && formatRaw !== "markdown" && formatRaw !== "sarif") {
@@ -87,7 +153,7 @@ function main(argv: readonly string[]): number {
       }
       const configDir = getStringFlag(flags, "config-dir");
       const outDir = getStringFlag(flags, "out-dir");
-      const report = runVerifyOrScanAiPipeline("verify", {
+      const report = await runVerifyOrScanAiPipeline("verify", {
         repoPath,
         rev,
         ...(configDir !== undefined ? { configDir } : {}),
@@ -95,13 +161,14 @@ function main(argv: readonly string[]): number {
         ...(cveId !== undefined ? { cveId } : {}),
         ...(advisoryFile !== undefined ? { advisoryFile } : {}),
         ...(source !== undefined ? { source } : {}),
+        ...(resumeAttemptId !== undefined ? { resumeAttemptId } : {}),
         staticOnly: flags.get("static-only") === true,
         localOnly: flags.get("local-only") === true,
         ...(outDir !== undefined ? { outDir } : {}),
         format: formatRaw,
       });
       process.stdout.write(report.rendered_output);
-      return 0;
+      return hasFailedCandidate(report.results) ? 2 : 0;
     }
     case "scan-ai": {
       const repoPath = requireStringFlag(flags, "repo");
@@ -114,30 +181,36 @@ function main(argv: readonly string[]): number {
       const outDir = getStringFlag(flags, "out-dir");
       const mcpPinsPath = getStringFlag(flags, "mcp-pins");
       const mcpDeclarationsPath = getStringFlag(flags, "mcp-declarations");
-      const report = runVerifyOrScanAiPipeline("scan-ai", {
+      const resumeAttemptId = getStringFlag(flags, "resume-attempt");
+      const report = await runVerifyOrScanAiPipeline("scan-ai", {
         repoPath,
         rev,
         ...(configDir !== undefined ? { configDir } : {}),
         ...(outDir !== undefined ? { outDir } : {}),
         ...(mcpPinsPath !== undefined ? { mcpPinsPath } : {}),
         ...(mcpDeclarationsPath !== undefined ? { mcpDeclarationsPath } : {}),
+        ...(resumeAttemptId !== undefined ? { resumeAttemptId } : {}),
         staticOnly: flags.get("static-only") === true,
         localOnly: flags.get("local-only") === true,
         format: formatRaw,
       });
       process.stdout.write(report.rendered_output);
-      return 0;
+      return hasFailedCandidate(report.results) ? 2 : 0;
     }
     case "verify-bundle": {
       const bundleDir = requireStringFlag(flags, "bundle");
       const trustPolicyPath = requireStringFlag(flags, "trust-policy");
       const expectedAttemptId = getStringFlag(flags, "expected-attempt");
+      const expectedCandidateId = getStringFlag(flags, "expected-candidate");
       const expectedRev = getStringFlag(flags, "expected-rev");
+      const expectedBundleDigest = getStringFlag(flags, "expected-bundle-digest");
       const outcome = runVerifyBundleCommand({
         bundleDir,
         trustPolicyPath,
         ...(expectedAttemptId !== undefined ? { expectedAttemptId } : {}),
+        ...(expectedCandidateId !== undefined ? { expectedCandidateId } : {}),
         ...(expectedRev !== undefined ? { expectedRev } : {}),
+        ...(expectedBundleDigest !== undefined ? { expectedBundleDigest } : {}),
       });
       process.stdout.write(`${JSON.stringify(outcome, null, 2)}\n`);
       return outcome.valid ? 0 : 2;
@@ -147,11 +220,12 @@ function main(argv: readonly string[]): number {
   }
 }
 
-try {
-  const code = main(process.argv.slice(2));
-  process.exitCode = code;
-} catch (err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`lynceus error: ${message}\n`);
-  process.exitCode = 1;
-}
+main(process.argv.slice(2))
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`lynceus error: ${message}\n`);
+    process.exitCode = 1;
+  });

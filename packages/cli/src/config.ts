@@ -5,6 +5,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { parseJsonRejectDuplicates } from "@lynceus/agent-runtime";
+import { readRegularFileNoFollow } from "@lynceus/intake";
 import type { PolicyEngineBridgeHandle } from "./native.js";
 
 export const DEFAULT_POLICY_VERSION = "lynceus-policy/v3.1";
@@ -43,6 +45,19 @@ export const TrustPolicyFileSchema = z.strictObject({
 });
 export type TrustPolicyFile = z.infer<typeof TrustPolicyFileSchema>;
 
+function writeFileExclusiveNoFollow(filePath: string, content: string, mode: number): void {
+  const noFollowFlag = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag;
+  const fd = fs.openSync(filePath, flags, mode);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function defaultConfigDir(): string {
   return path.join(os.homedir(), ".config", "lynceus");
 }
@@ -51,10 +66,8 @@ export function defaultStateDir(): string {
   return path.join(os.homedir(), ".local", "share", "lynceus");
 }
 
-/** Ensures operator config/keys live strictly outside any target Git repository (§10.1, §11.1). */
-export function assertOutsideGitRepo(dirPath: string): void {
-  const resolved = path.resolve(dirPath);
-  let cur = resolved;
+function checkAncestorsForGitRepo(startPath: string): void {
+  let cur = startPath;
   while (true) {
     if (fs.existsSync(path.join(cur, ".git"))) {
       throw new Error(
@@ -64,6 +77,56 @@ export function assertOutsideGitRepo(dirPath: string): void {
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
+  }
+}
+
+/**
+ * Ensures operator config/keys live strictly outside any target Git repository (§10.1, §11.1),
+ * resolving the deepest existing ancestor via `fs.realpathSync` and checking symlinked ancestors
+ * including dangling symlinks pointing into a Git repository (A-09).
+ */
+export function assertOutsideGitRepo(dirPath: string, visited: Set<string> = new Set(), depth = 0): void {
+  if (depth > 16) {
+    throw new Error(`Refusing to follow excessive symlink nesting while validating '${dirPath}'`);
+  }
+  const resolved = path.resolve(dirPath);
+  if (visited.has(resolved)) return;
+  visited.add(resolved);
+  checkAncestorsForGitRepo(resolved);
+
+  let cur = resolved;
+  let deepestExistingResolved: string | null = null;
+  while (true) {
+    let lst: fs.Stats | null = null;
+    try {
+      lst = fs.lstatSync(cur);
+    } catch {
+      lst = null;
+    }
+    if (lst !== null) {
+      try {
+        const real = fs.realpathSync(cur);
+        if (deepestExistingResolved === null) {
+          deepestExistingResolved = real;
+        }
+        if (lst.isSymbolicLink() || real !== cur) {
+          checkAncestorsForGitRepo(real);
+        }
+      } catch {
+        // Dangling symlink: resolve its link target recursively so it cannot point into a Git repo.
+        if (lst.isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(cur);
+          const resolvedTarget = path.resolve(path.dirname(cur), linkTarget);
+          assertOutsideGitRepo(resolvedTarget, visited, depth + 1);
+        }
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  if (deepestExistingResolved !== null) {
+    checkAncestorsForGitRepo(deepestExistingResolved);
   }
 }
 
@@ -152,9 +215,9 @@ export function initOperatorEnvironment(
   const configPath = path.join(configDir, "config.json");
   const trustPolicyPath = path.join(configDir, "trust-policy.json");
 
-  fs.writeFileSync(pubPath, `${keyMeta.public_key_hex}\n`, { encoding: "utf8", mode: 0o644 });
-  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  fs.writeFileSync(trustPolicyPath, `${JSON.stringify(trustPolicy, null, 2)}\n`, { encoding: "utf8", mode: 0o644 });
+  writeFileExclusiveNoFollow(pubPath, `${keyMeta.public_key_hex}\n`, 0o644);
+  writeFileExclusiveNoFollow(configPath, `${JSON.stringify(config, null, 2)}\n`, 0o600);
+  writeFileExclusiveNoFollow(trustPolicyPath, `${JSON.stringify(trustPolicy, null, 2)}\n`, 0o644);
 
   // Confirm SQLite WAL ledger initializes cleanly with durability pragmas (§10.1).
   policy.verifyLedgerReady(path.join(stateDir, "ledger.sqlite"));
@@ -183,10 +246,24 @@ export function loadOperatorConfig(configDir?: string): {
   const dir = path.resolve(configDir ?? defaultConfigDir());
   const configPath = path.join(dir, "config.json");
   const trustPolicyPath = path.join(dir, "trust-policy.json");
-  const configRaw = fs.readFileSync(configPath, "utf8");
-  const trustRaw = fs.readFileSync(trustPolicyPath, "utf8");
-  const config = OperatorConfigSchema.parse(JSON.parse(configRaw) as unknown);
-  const trustPolicy = TrustPolicyFileSchema.parse(JSON.parse(trustRaw) as unknown);
+  const configRes = readRegularFileNoFollow(configPath, 1024 * 1024, "config.json");
+  if (!configRes.ok) {
+    throw new Error(configRes.error);
+  }
+  const trustRes = readRegularFileNoFollow(trustPolicyPath, 1024 * 1024, "trust-policy.json");
+  if (!trustRes.ok) {
+    throw new Error(trustRes.error);
+  }
+  const configParsed = parseJsonRejectDuplicates(configRes.text, 1024 * 1024);
+  if (!configParsed.ok) {
+    throw new Error(`Invalid config.json: ${configParsed.error}`);
+  }
+  const trustParsed = parseJsonRejectDuplicates(trustRes.text, 1024 * 1024);
+  if (!trustParsed.ok) {
+    throw new Error(`Invalid trust-policy.json: ${trustParsed.error}`);
+  }
+  const config = OperatorConfigSchema.parse(configParsed.value);
+  const trustPolicy = TrustPolicyFileSchema.parse(trustParsed.value);
   return {
     config,
     trustPolicy,

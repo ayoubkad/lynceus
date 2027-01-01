@@ -262,6 +262,95 @@ test("property: model-transport rejects non-loopback/unapproved URLs, digest mis
     { numRuns: 40 },
   );
 
+  // Unapproved loopback ports (even under --local-only) MUST be blocked.
+  await fc.assert(
+    fc.property(
+      fc.constantFrom("127.0.0.1", "localhost", "[::1]"),
+      fc.integer({ min: 1, max: 65535 }).filter((p) => p !== 11434),
+      (host, port) => {
+        const unapprovedUrl = `http://${host}:${port}/v1/chat/completions`;
+        const check = validateDestinationUrl(unapprovedUrl, { localOnly: true, approvedOrigins: approved });
+        assert.equal(check.ok, false, `Expected unapproved loopback '${unapprovedUrl}' blocked`);
+      },
+    ),
+    { numRuns: 40 },
+  );
+
+  // Digest mismatch MUST fail closed with AuthorizationDenied and zero fetches.
+  await fc.assert(
+    fc.asyncProperty(
+      fc.stringMatching(/^[0-9a-f]{64}$/),
+      fc.string({ minLength: 1, maxLength: 16 }),
+      async (wrongDigest, nonceSuffix) => {
+        let fetchCount = 0;
+        const dest: DestinationConfig = {
+          id: "local-ollama",
+          provider: "local_openai_compat",
+          endpoint_url: "http://127.0.0.1:11434/v1/chat/completions",
+          model_family: "local",
+          is_local_loopback: true,
+        };
+        const rawBody = JSON.stringify({
+          model: "qwen",
+          max_tokens: 128,
+          messages: [
+            { role: "system", content: "sys" },
+            { role: "user", content: "hello" },
+          ],
+        });
+        const exactDigest = sha256Hex(Buffer.from(rawBody, "utf8"));
+        fc.pre(wrongDigest !== exactDigest);
+        const transport = new AuthorizedModelTransport({
+          destinations: new Map([[dest.id, dest]]),
+          authConsumer: { consumeSingleUseAuth: () => true },
+          redactor: {
+            redactSecrets: (raw) => {
+              const dg = sha256Hex(Buffer.from(raw, "utf8"));
+              return {
+                redacted_text: raw,
+                raw_digest: dg,
+                redacted_digest: dg,
+                redaction_count: 0,
+                required_evidence_destroyed: false,
+                truncated: false,
+              };
+            },
+          },
+          localOnly: true,
+          clockMs: () => 100,
+          fetchImpl: async () => {
+            fetchCount += 1;
+            return new Response("{}", { status: 200 });
+          },
+        });
+        const res = await transport.invoke({
+          role: "investigator",
+          destination_id: dest.id,
+          model_id: "qwen",
+          tool_mode: "json-action",
+          system_prompt: "sys",
+          user_payload: "hello",
+          allowed_tools: [],
+          max_output_tokens: 128,
+          timeout_ms: 1000,
+          auth_envelope: {
+            operation: "ModelCall",
+            destination: dest.endpoint_url,
+            method: "POST",
+            session_id: "sess-1" as never,
+            payload_digest: wrongDigest as never,
+            nonce: `n-dg-${nonceSuffix}`,
+            expires_at_ms: 5000,
+          },
+        });
+        assert.equal(res.ok, false);
+        assert.equal(res.code, "AuthorizationDenied");
+        assert.equal(fetchCount, 0);
+      },
+    ),
+    { numRuns: 30 },
+  );
+
   // Every 3xx HTTP status code must produce RedirectBlocked with zero second call.
   await fc.assert(
     fc.asyncProperty(

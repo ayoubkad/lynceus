@@ -763,22 +763,73 @@ pub struct BaseAssessment {
     pub evidence_refs: BTreeSet<ArtifactId>,
 }
 
+/// Validated Level 1 deterministic upgrade entry with private fields (§11.2, W-C).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Tier1Upgrade {
+    package: String,
+    installed: String,
+    fixed_range: String,
+    fixed_version: Option<String>,
+    direct: bool,
+}
+
+impl Tier1Upgrade {
+    /// Validates strict npm/PyPI package identifier, SemVer 2.0.0 / PEP 440 version, and
+    /// specifier range grammars on Tier 1 display fields (no free text, whitespace, or control chars; W-C).
+    pub fn new(
+        package: impl Into<String>,
+        installed: impl Into<String>,
+        fixed_range: impl Into<String>,
+        fixed_version: Option<String>,
+        direct: bool,
+    ) -> Result<Self, PolicyError> {
+        let package = validate_package_name("package", package.into())?;
+        let installed = validate_version("installed", installed.into())?;
+        let fixed_range = validate_version_range("fixed_range", fixed_range.into())?;
+        let fixed_version = match fixed_version {
+            Some(v) => Some(validate_version("fixed_version", v)?),
+            None => None,
+        };
+        Ok(Self {
+            package,
+            installed,
+            fixed_range,
+            fixed_version,
+            direct,
+        })
+    }
+
+    /// Borrows the validated package identifier token.
+    pub fn package(&self) -> &str {
+        &self.package
+    }
+
+    /// Borrows the validated installed version token.
+    pub fn installed(&self) -> &str {
+        &self.installed
+    }
+
+    /// Borrows the validated fixed version range token.
+    pub fn fixed_range(&self) -> &str {
+        &self.fixed_range
+    }
+
+    /// Borrows the optional validated exact fixed version token.
+    pub fn fixed_version(&self) -> Option<&str> {
+        self.fixed_version.as_deref()
+    }
+
+    /// Returns whether dependency is direct (`true`) or transitive (`false`).
+    pub const fn direct(&self) -> bool {
+        self.direct
+    }
+}
+
 /// Signed remediation advice item (§11.2, W-C).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RemediationAdvice {
-    /// Level 1 deterministic upgrade with strictly formatted fields (no prose/whitespace).
-    Tier1Upgrade {
-        /// Package identifier token.
-        package: String,
-        /// Installed version token.
-        installed: String,
-        /// Fixed version range token.
-        fixed_range: String,
-        /// Optional exact fixed version token.
-        fixed_version: Option<String>,
-        /// Whether dependency is direct (`true`) or transitive (`false`).
-        direct: bool,
-    },
+    /// Level 1 deterministic upgrade with strictly formatted private fields (no prose/whitespace).
+    Tier1Upgrade(Tier1Upgrade),
     /// Level 2 verified patch backed by `ValidatedFix`.
     Tier2VerifiedPatch {
         /// Reference to the verified diff artifact.
@@ -803,26 +854,14 @@ impl RemediationAdvice {
         fixed_version: Option<String>,
         direct: bool,
     ) -> Result<Self, PolicyError> {
-        let package = validate_package_name("package", package.into())?;
-        let installed = validate_version("installed", installed.into())?;
-        let fixed_range = validate_version_range("fixed_range", fixed_range.into())?;
-        let fixed_version = match fixed_version {
-            Some(v) => Some(validate_version("fixed_version", v)?),
-            None => None,
-        };
-        Ok(Self::Tier1Upgrade {
-            package,
-            installed,
-            fixed_range,
-            fixed_version,
-            direct,
-        })
+        Tier1Upgrade::new(package, installed, fixed_range, fixed_version, direct)
+            .map(Self::Tier1Upgrade)
     }
 
     /// Returns the tier of this advice entry.
     pub const fn tier(&self) -> RemediationTier {
         match self {
-            Self::Tier1Upgrade { .. } => RemediationTier::Tier1DeterministicUpgrade,
+            Self::Tier1Upgrade(_) => RemediationTier::Tier1DeterministicUpgrade,
             Self::Tier2VerifiedPatch { .. } => RemediationTier::Tier2VerifiedPatch,
             Self::Tier3UnverifiedGuidance { .. } => RemediationTier::Tier3UnverifiedGuidance,
         }

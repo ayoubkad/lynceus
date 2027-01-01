@@ -169,31 +169,7 @@ impl HardenedContainerSpec {
                 "shell-wrapped argv (sh -c / bash -c) is forbidden in sandbox (§7.1)".into(),
             ));
         }
-        if self.repo_ro_host_path.trim().is_empty()
-            || self.repo_ro_host_path.contains(':')
-            || self.repo_ro_host_path.contains('\0')
-            || contains_container_socket(&self.repo_ro_host_path)
-        {
-            return Err(SandboxError::InvalidContainerSpec(
-                "repo_ro_host_path must be a clean snapshot path without ':' or container socket"
-                    .into(),
-            ));
-        }
-        let repo_path = Path::new(&self.repo_ro_host_path);
-        if let Ok(meta) = std::fs::symlink_metadata(repo_path) {
-            if meta.file_type().is_symlink() {
-                return Err(SandboxError::InvalidContainerSpec(
-                    "repo_ro_host_path must not be a symlink (§7.1)".into(),
-                ));
-            }
-            if let Ok(canon) = std::fs::canonicalize(repo_path)
-                && contains_container_socket(&canon.to_string_lossy())
-            {
-                return Err(SandboxError::InvalidContainerSpec(
-                    "repo_ro_host_path resolves to a container socket path (§7.1)".into(),
-                ));
-            }
-        }
+        validate_repo_ro_path(&self.repo_ro_host_path)?;
         for key in self.env.keys() {
             if is_forbidden_secret_env_key(key) {
                 return Err(SandboxError::InvalidContainerSpec(format!(
@@ -291,6 +267,220 @@ pub fn validate_pinned_image_ref(image_ref: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
+fn validate_repo_ro_path(raw: &str) -> Result<(), SandboxError> {
+    if raw.trim().is_empty()
+        || raw.contains(':')
+        || raw.contains("//")
+        || raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || contains_container_socket(raw)
+    {
+        return Err(SandboxError::InvalidContainerSpec(
+            "repo_ro_host_path must be a clean snapshot path without ':', control bytes, or container socket"
+                .into(),
+        ));
+    }
+    let repo_path = Path::new(raw);
+    if !repo_path.is_absolute() {
+        return Err(SandboxError::InvalidContainerSpec(
+            "repo_ro_host_path must be an absolute snapshot path (§7.1)".into(),
+        ));
+    }
+
+    let mut normal_segments: Vec<String> = Vec::new();
+    for comp in repo_path.components() {
+        match comp {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    SandboxError::InvalidContainerSpec(
+                        "repo_ro_host_path must be valid UTF-8 (§7.1)".into(),
+                    )
+                })?;
+                normal_segments.push(s.to_owned());
+            }
+            _ => {
+                return Err(SandboxError::InvalidContainerSpec(
+                    "repo_ro_host_path must not contain '.', '..', or prefix components (§7.1)"
+                        .into(),
+                ));
+            }
+        }
+    }
+    reject_forbidden_segments(&normal_segments)?;
+
+    // Walk every component with symlink_metadata, rejecting any symlinked parent or target.
+    let mut cur = std::path::PathBuf::from("/");
+    let mut deepest_existing: Option<std::path::PathBuf> = None;
+    for seg in &normal_segments {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if !is_macos_os_root_firmlink(&cur) {
+                        return Err(SandboxError::InvalidContainerSpec(
+                            "repo_ro_host_path must not traverse or target a symlink (§7.1)".into(),
+                        ));
+                    }
+                    deepest_existing = Some(cur.clone());
+                } else if !meta.file_type().is_dir() {
+                    return Err(SandboxError::InvalidContainerSpec(
+                        "repo_ro_host_path and every parent must be a directory (§7.1)".into(),
+                    ));
+                } else {
+                    deepest_existing = Some(cur.clone());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(SandboxError::InvalidContainerSpec(format!(
+                    "repo_ro_host_path metadata check failed: {err}"
+                )));
+            }
+        }
+    }
+
+    if let Some(existing) = deepest_existing
+        && let Ok(canon) = std::fs::canonicalize(&existing)
+    {
+        let canon_str = canon.to_string_lossy();
+        if contains_container_socket(&canon_str) {
+            return Err(SandboxError::InvalidContainerSpec(
+                "repo_ro_host_path resolves to a container socket path (§7.1)".into(),
+            ));
+        }
+        let canon_segments: Vec<String> = canon
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect();
+        // If `existing` is the full path (not just a shallow existing prefix like `/tmp`),
+        // verify canonical segments are also not root/system/dotdirs.
+        if existing == repo_path {
+            reject_forbidden_segments(&canon_segments)?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_forbidden_segments(segments: &[String]) -> Result<(), SandboxError> {
+    if segments.len() < 2 {
+        return Err(SandboxError::InvalidContainerSpec(
+            "repo_ro_host_path must be a strict non-root snapshot directory (§7.1)".into(),
+        ));
+    }
+    let first = segments[0].to_ascii_lowercase();
+    let second = segments[1].to_ascii_lowercase();
+    let third = segments.get(2).map(|s| s.to_ascii_lowercase());
+    let is_system = matches!(
+        first.as_str(),
+        "etc"
+            | "usr"
+            | "bin"
+            | "sbin"
+            | "boot"
+            | "dev"
+            | "proc"
+            | "sys"
+            | "lib"
+            | "lib64"
+            | "run"
+            | "root"
+            | "system"
+            | "library"
+    ) || (first == "private"
+        && matches!(second.as_str(), "etc" | "var" | "tmp")
+        && segments.len() == 2)
+        || (first == "private" && second == "etc")
+        || (first == "var" && matches!(second.as_str(), "run" | "log" | "db" | "root"))
+        || (first == "private"
+            && second == "var"
+            && matches!(third.as_deref(), Some("run" | "log" | "db" | "root")));
+    if is_system {
+        return Err(SandboxError::InvalidContainerSpec(
+            "repo_ro_host_path must not reference a host system directory (§7.1)".into(),
+        ));
+    }
+    for seg in segments {
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".git" | ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker"
+        ) {
+            return Err(SandboxError::InvalidContainerSpec(
+                "repo_ro_host_path must not traverse sensitive dot-directories (§7.1)".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// On macOS, `/tmp -> private/tmp` and `/var -> private/var` are OS-owned root firmlinks.
+/// Verify the exact link target and confirm the target itself is a real directory.
+fn is_macos_os_root_firmlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let expected = match path.to_str() {
+            Some("/tmp") => "private/tmp",
+            Some("/var") => "private/var",
+            _ => return false,
+        };
+        let Ok(target) = std::fs::read_link(path) else {
+            return false;
+        };
+        if target != Path::new(expected) {
+            return false;
+        }
+        let resolved = Path::new("/").join(expected);
+        std::fs::symlink_metadata(resolved)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Validates that `path` exists on disk as a real non-symlinked snapshot directory and,
+/// when `bound_snapshot_root` is provided (from an opened `RepoSession`), strictly resides
+/// at or inside that owned snapshot root (§3.2, §7.1).
+pub fn validate_existing_snapshot_dir(
+    path: &Path,
+    bound_snapshot_root: Option<&Path>,
+) -> Result<std::path::PathBuf, SandboxError> {
+    let raw = path.to_str().ok_or_else(|| {
+        SandboxError::InvalidContainerSpec("repo_ro_host_path must be valid UTF-8 (§7.1)".into())
+    })?;
+    validate_repo_ro_path(raw)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        SandboxError::InvalidContainerSpec(format!(
+            "repo_ro_host_path does not exist or cannot be inspected: {e}"
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SandboxError::InvalidContainerSpec(
+            "repo_ro_host_path must be an existing non-symlinked directory (§7.1)".into(),
+        ));
+    }
+    let canon = std::fs::canonicalize(path).map_err(|e| {
+        SandboxError::InvalidContainerSpec(format!("cannot canonicalize repo_ro_host_path: {e}"))
+    })?;
+    if let Some(root) = bound_snapshot_root {
+        let canon_root = std::fs::canonicalize(root).map_err(|e| {
+            SandboxError::InvalidContainerSpec(format!("cannot canonicalize snapshot root: {e}"))
+        })?;
+        if !canon.starts_with(&canon_root) {
+            return Err(SandboxError::InvalidContainerSpec(
+                "repo_ro_host_path is outside the owned RepoSession snapshot root (§3.2, §7.1)"
+                    .into(),
+            ));
+        }
+    }
+    Ok(canon)
+}
+
 fn contains_container_socket(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     ["docker.sock", "containerd.sock", "podman.sock", "crio.sock"]
@@ -371,23 +561,34 @@ fn is_shell_wrapper(argv: &[String]) -> bool {
                     idx += 1;
                     continue;
                 }
-                if prog == "timeout"
-                    && !tok.starts_with('-')
-                    && tok
-                        .trim_end_matches(['s', 'm', 'h', 'd'])
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b == b'.')
-                    && !tok.is_empty()
-                {
+                if prog == "env" && is_env_split_string_flag(tok) {
+                    return true;
+                }
+                if prog == "timeout" && is_timeout_duration(tok) {
                     idx += 1;
                     continue;
                 }
                 if tok.starts_with('-') && tok.len() > 1 {
-                    // Option with separate value (e.g. `-u user`, `-s SIG`, `-k 5`).
-                    if matches!(tok, "-u" | "-s" | "-k" | "-n" | "-C") {
+                    let long_takes_value = matches!(
+                        tok,
+                        "--unset"
+                            | "--chdir"
+                            | "--argv0"
+                            | "--signal"
+                            | "--kill-after"
+                            | "--adjustment"
+                            | "--input"
+                            | "--output"
+                            | "--error"
+                    );
+                    if long_takes_value {
                         idx += 2;
-                    } else {
-                        idx += 1;
+                        continue;
+                    }
+                    match classify_wrapper_short_flags(&prog, tok) {
+                        ShortFlagOutcome::ForbiddenSplitString => return true,
+                        ShortFlagOutcome::ConsumesNextArg if idx + 1 < argv.len() => idx += 2,
+                        ShortFlagOutcome::ConsumesNextArg | ShortFlagOutcome::Continue => idx += 1,
                     }
                     continue;
                 }
@@ -404,6 +605,55 @@ fn is_shell_wrapper(argv: &[String]) -> bool {
         return false;
     }
     false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortFlagOutcome {
+    Continue,
+    ConsumesNextArg,
+    ForbiddenSplitString,
+}
+
+fn classify_wrapper_short_flags(prog: &str, tok: &str) -> ShortFlagOutcome {
+    let Some(flags) = tok.strip_prefix('-') else {
+        return ShortFlagOutcome::Continue;
+    };
+    if flags.starts_with('-') || flags.is_empty() {
+        return ShortFlagOutcome::Continue;
+    }
+    let bytes = flags.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if prog == "env" && b == b'S' {
+            return ShortFlagOutcome::ForbiddenSplitString;
+        }
+        let takes_value = match prog {
+            "env" => matches!(b, b'u' | b'C' | b'a'),
+            "timeout" => matches!(b, b's' | b'k'),
+            "nice" => b == b'n',
+            "exec" => b == b'a',
+            "stdbuf" => matches!(b, b'i' | b'o' | b'e'),
+            _ => false,
+        };
+        if takes_value {
+            return if i + 1 == bytes.len() {
+                ShortFlagOutcome::ConsumesNextArg
+            } else {
+                ShortFlagOutcome::Continue
+            };
+        }
+    }
+    ShortFlagOutcome::Continue
+}
+
+fn is_timeout_duration(tok: &str) -> bool {
+    let num = tok.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(tok);
+    !num.is_empty()
+        && num.bytes().any(|b| b.is_ascii_digit())
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn is_env_split_string_flag(tok: &str) -> bool {
+    tok == "--split-string" || tok.starts_with("--split-string=")
 }
 
 fn is_forbidden_secret_env_key(key: &str) -> bool {

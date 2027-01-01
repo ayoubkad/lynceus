@@ -540,6 +540,7 @@ fn x_10_incremental_index_rename_and_config_change_matches_fresh_rebuild_and_rec
     let s1 = RepoSession::open_trusted_repo(repo.path(), "HEAD", snaps.path()).unwrap();
     let mut inc = IncrementalIndex::open(state_inc.path(), s1.repo_id().as_str()).unwrap();
     let snap1 = inc.sync_session(&s1, &summaries).unwrap();
+    assert!(!snap1.rebuilt_from_corruption);
     assert_eq!(snap1.syntax_cache_misses, 2);
     assert_eq!(snap1.syntax_cache_hits, 0);
     s1.close_and_cleanup().unwrap();
@@ -564,6 +565,7 @@ fn x_10_incremental_index_rename_and_config_change_matches_fresh_rebuild_and_rec
 
     let s2 = RepoSession::open_trusted_repo(repo.path(), "HEAD", snaps.path()).unwrap();
     let snap2_inc = inc.sync_session(&s2, &summaries).unwrap();
+    assert!(!snap2_inc.rebuilt_from_corruption);
     // Renamed file keeps identical SHA-256 -> syntax cache HIT, semantic re-resolved!
     assert_eq!(snap2_inc.syntax_cache_hits, 1);
     assert_eq!(snap2_inc.syntax_cache_misses, 1);
@@ -573,6 +575,7 @@ fn x_10_incremental_index_rename_and_config_change_matches_fresh_rebuild_and_rec
     // Fresh rebuild from scratch MUST yield bit-for-bit identical digest and facts.
     let mut fresh = IncrementalIndex::open(state_fresh.path(), s2.repo_id().as_str()).unwrap();
     let snap2_fresh = fresh.sync_session(&s2, &summaries).unwrap();
+    assert!(!snap2_fresh.rebuilt_from_corruption);
     assert_eq!(snap2_inc.index_digest, snap2_fresh.index_digest);
     assert_eq!(snap2_inc.modules, snap2_fresh.modules);
 

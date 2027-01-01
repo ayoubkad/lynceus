@@ -1850,3 +1850,573 @@ fn f_16_cas_and_load_key_reject_symlinks_non_regular_files_and_exec_mode() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// --- Wave 3A / A-02: BaseAssessmentSnapshot strict validation ---
+
+#[test]
+fn a_02_base_snapshot_rejects_rfix_validated_fix_and_mismatched_tuples() {
+    use core_policy::{BaseAssessmentSnapshot, apply_transition, decode_transition_guards};
+
+    for bad_json in [
+        r#"{"base_assessment":{"rule_id":"R-Fix","verdict":"ValidatedFix","proof_origin":"RuntimeObserved"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Fix","verdict":"DemonstratedImpact","proof_origin":"RuntimeObserved"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Impact","verdict":"ValidatedFix","proof_origin":"RuntimeObserved"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Absence","verdict":"DemonstratedImpact","proof_origin":"Static"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Impact","verdict":"DemonstratedImpact","proof_origin":"Static"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Protected","verdict":"DismissedMitigated","proof_origin":"Static"}}"#,
+        r#"{"base_assessment":{"rule_id":"R-Default","verdict":"DismissedUnreachable","proof_origin":"None"}}"#,
+    ] {
+        let res = decode_transition_guards(bad_json.as_bytes(), 64 * 1024);
+        assert!(
+            matches!(res, Err(PolicyError::InvalidSchema(_))),
+            "expected InvalidSchema for forged base_assessment {bad_json}, got {res:?}"
+        );
+    }
+
+    let ok_guards = decode_transition_guards(
+        br#"{"fix_check_eligible":true,"base_assessment":{"rule_id":"R-Impact","verdict":"DemonstratedImpact","proof_origin":"RuntimeObserved"}}"#,
+        64 * 1024,
+    )
+    .unwrap();
+    assert_eq!(
+        ok_guards.base_assessment,
+        Some(BaseAssessmentSnapshot {
+            rule_id: DecisionRuleId::RImpact,
+            verdict: FinalVerdict::DemonstratedImpact,
+            proof_origin: ProofOrigin::RuntimeObserved,
+        })
+    );
+
+    // Direct FSM call must also reject ValidatedFix / R-Fix / non-RImpact on FixStarted.
+    let mut ctx = AttemptContext::new_queued(AttemptId::parse("att-a02").unwrap(), 2);
+    ctx.state = PipelineState::Deciding;
+    ctx.seq = 3;
+    for bad_snap in [
+        BaseAssessmentSnapshot {
+            rule_id: DecisionRuleId::RFix,
+            verdict: FinalVerdict::ValidatedFix,
+            proof_origin: ProofOrigin::RuntimeObserved,
+        },
+        BaseAssessmentSnapshot {
+            rule_id: DecisionRuleId::RAbsence,
+            verdict: FinalVerdict::DismissedUnreachable,
+            proof_origin: ProofOrigin::Static,
+        },
+    ] {
+        let env = TransitionEnvelope {
+            attempt_id: ctx.attempt_id.clone(),
+            event_id: EventId::parse("e-fix").unwrap(),
+            expected_state: PipelineState::Deciding,
+            expected_seq: 3,
+            payload_digest: d('a'),
+            event: AttemptEvent::DecideNext,
+        };
+        let guards = TransitionGuards {
+            fix_check_eligible: true,
+            base_assessment: Some(bad_snap.clone()),
+            ..TransitionGuards::default()
+        };
+        let res = apply_transition(&ctx, &env, &guards);
+        assert!(
+            matches!(res, Err(PolicyError::InvalidTransition { .. })),
+            "expected InvalidTransition for FixStarted snapshot {bad_snap:?}, got {res:?}"
+        );
+    }
+}
+
+// --- Wave 4A / D5 / E-B: Verifier cross-checks ---
+
+#[test]
+fn d_05_verifier_cross_checks_coverage_provenance_paths_tier2_frozen_base_and_static_only() {
+    use core_policy::{BaseAssessmentSnapshot, CoverageIssue, decode_evidence_bundle};
+
+    let dir = temp_dir("d-05");
+    let mut cas = FsArtifactStore::open(dir.join("cas")).unwrap();
+    let signer = Ed25519SealProvider::generate(ne("op-1")).unwrap();
+    let att = AttemptId::parse("att-w1").unwrap();
+    let prefix = legal_sealing_prefix(&att);
+    let policy = policy_spec();
+    let tp = trust_policy_for(&signer, &policy);
+    let exp = expectations_for(&att);
+
+    // 1. Dangling ref in coverage_report (checks, dependencies, issues).
+    for kind in 0..3 {
+        let (mut b, _) =
+            build_valid_bundle(&mut cas, &prefix, vec![], vec![], vec![], vec![], None);
+        let mut cov = complete_coverage("budgets");
+        let missing = match kind {
+            0 => {
+                cov.checks[0].evidence_refs.push(aid("missing-cov-check"));
+                aid("missing-cov-check")
+            }
+            1 => {
+                cov.dependencies[0].evidence_ref = Some(aid("missing-cov-dep"));
+                aid("missing-cov-dep")
+            }
+            _ => {
+                cov.issues.push(CoverageIssue {
+                    id: ne("iss-1"),
+                    site_or_module: ne("mod:a"),
+                    is_failure: false,
+                    relevance: Relevance::NotRelevant,
+                    justification_ref: Some(aid("missing-cov-issue")),
+                });
+                aid("missing-cov-issue")
+            }
+        };
+        let cov_bytes = encode_coverage_report(&cov).unwrap();
+        let cov_dg = sha256_digest(&cov_bytes);
+        let cov_prov = Provenance::new(
+            [TrustLevel::UntrustedRepo],
+            Vec::<ArtifactId>::new(),
+            ne("core-intel"),
+            ne("0.1"),
+        );
+        let cov_rec = cas
+            .put_immutable(
+                aid("cov-d5"),
+                ArtifactKind::CoverageReport,
+                &cov_bytes,
+                &cov_dg,
+                cov_prov,
+            )
+            .unwrap();
+        b.coverage_report_ref = aid("cov-d5");
+        b.artifacts.retain(|a| a.id != aid("cov-1"));
+        b.artifacts.push(cov_rec);
+        let (mb, sb) = sign_bundle(&signer, &b);
+        assert_eq!(
+            verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
+            VerificationResult::InvalidEvidence(InvalidEvidenceReason::ArtifactMissing(missing)),
+            "case {kind}"
+        );
+    }
+
+    // 2. Dangling provenance.parent_refs entry.
+    {
+        let (mut b, _) =
+            build_valid_bundle(&mut cas, &prefix, vec![], vec![], vec![], vec![], None);
+        let ev_bytes = br#"{"with_parent":true}"#;
+        let ev_dg = sha256_digest(ev_bytes);
+        let bad_prov = Provenance::new(
+            [TrustLevel::UntrustedRepo],
+            [aid("ghost-parent")],
+            ne("core-intel"),
+            ne("0.1"),
+        );
+        let ev_rec = cas
+            .put_immutable(
+                aid("ev-1"),
+                ArtifactKind::StaticEvidence,
+                ev_bytes,
+                &ev_dg,
+                bad_prov,
+            )
+            .unwrap();
+        b.artifacts.retain(|a| a.id != aid("ev-1"));
+        b.artifacts.push(ev_rec);
+        let (mb, sb) = sign_bundle(&signer, &b);
+        assert_eq!(
+            verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
+            VerificationResult::InvalidEvidence(InvalidEvidenceReason::ArtifactMissing(aid(
+                "ghost-parent"
+            )))
+        );
+    }
+
+    // 3. validated_path_count mismatch on Verified mitigation (+ replay without hardcoded Incomplete).
+    {
+        let ctrl = make_run(
+            "ctrl-d5",
+            None,
+            VerdictSubject::Base,
+            d('b'),
+            None,
+            d('1'),
+            d('2'),
+            d('3'),
+            AssertionResult::Pass,
+            "ev-1",
+            Some("ev-1"),
+        );
+        let mit_prefix = vec![
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 1,
+                event_id: EventId::parse("em-1").unwrap(),
+                payload_digest: d('1'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::Analyzing,
+                },
+            },
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 2,
+                event_id: EventId::parse("em-2").unwrap(),
+                payload_digest: d('2'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::Investigating,
+                },
+            },
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 3,
+                event_id: EventId::parse("em-3").unwrap(),
+                payload_digest: d('3'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::MitigationPendingVerification,
+                },
+            },
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 4,
+                event_id: EventId::parse("em-4").unwrap(),
+                payload_digest: d('4'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::SandboxPending(core_policy::SandboxPurpose::Mitigation),
+                },
+            },
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 5,
+                event_id: EventId::parse("em-5").unwrap(),
+                payload_digest: d('5'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::Deciding,
+                },
+            },
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 6,
+                event_id: EventId::parse("em-6").unwrap(),
+                payload_digest: d('6'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::Sealing,
+                },
+            },
+        ];
+        let mit = MitigationEvidence {
+            invoked_and_anchored: true,
+            validated_path_count: 1,
+            dominance_ref: Some(aid("ev-1")),
+            all_paths_ref: Some(aid("ev-1")),
+            control_run: Some(ctrl.clone()),
+            status: MitigationStatus::Verified,
+        };
+        let (mut b, _) = build_valid_bundle(
+            &mut cas,
+            &mit_prefix,
+            vec![],
+            vec![],
+            vec![ctrl],
+            vec![],
+            Some(mit),
+        );
+        b.static_only = false;
+        // Mismatched validated_path_ids length (0 != 1) MUST be rejected.
+        b.validated_path_ids = vec![];
+        let (mb, sb) = sign_bundle(&signer, &b);
+        assert!(matches!(
+            verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
+            VerificationResult::InvalidEvidence(InvalidEvidenceReason::DecisionMismatch(_))
+        ));
+
+        // Matching validated_path_ids length (1 == 1) verifies cleanly.
+        b.validated_path_ids = vec![vec![ne("entry"), ne("guard"), ne("sink")]];
+        let (mb_ok, sb_ok) = sign_bundle(&signer, &b);
+        assert!(matches!(
+            verify_bundle_offline(&mb_ok, &sb_ok, &cas, &tp, &exp),
+            VerificationResult::ValidEvidence(_)
+        ));
+    }
+
+    // 4. Tier2VerifiedPatch: wrong ArtifactKind, wrong diff_digest, and non-ValidatedFix verdict.
+    {
+        let diff_bytes = b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let diff_dg = sha256_digest(diff_bytes);
+        let prov = Provenance::new(
+            [TrustLevel::UntrustedModel],
+            Vec::<ArtifactId>::new(),
+            ne("patch-gen"),
+            ne("1"),
+        );
+        let patch_rec = cas
+            .put_immutable(
+                aid("patch-art"),
+                ArtifactKind::PatchDiff,
+                diff_bytes,
+                &diff_dg,
+                prov,
+            )
+            .unwrap();
+
+        // 4a. Non-PatchDiff artifact kind (`ev-1` is StaticEvidence).
+        let (mut b, _) =
+            build_valid_bundle(&mut cas, &prefix, vec![], vec![], vec![], vec![], None);
+        let ev_dg = b
+            .artifacts
+            .iter()
+            .find(|a| a.id == aid("ev-1"))
+            .unwrap()
+            .digest
+            .clone();
+        b.remediation = vec![RemediationAdvice::Tier2VerifiedPatch {
+            patch_ref: aid("ev-1"),
+            diff_digest: ev_dg,
+        }];
+        let (mb, sb) = sign_bundle(&signer, &b);
+        assert!(
+            matches!(
+                verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
+                VerificationResult::InvalidEvidence(InvalidEvidenceReason::RemediationMismatch(_))
+            ),
+            "non-PatchDiff Tier2VerifiedPatch must fail with RemediationMismatch"
+        );
+
+        // 4b. Mismatched diff_digest on real PatchDiff artifact.
+        b.artifacts.push(patch_rec);
+        b.remediation = vec![RemediationAdvice::Tier2VerifiedPatch {
+            patch_ref: aid("patch-art"),
+            diff_digest: d('9'),
+        }];
+        let (mb, sb) = sign_bundle(&signer, &b);
+        assert!(
+            matches!(
+                verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
+                VerificationResult::InvalidEvidence(InvalidEvidenceReason::RemediationMismatch(_))
+            ),
+            "mismatched diff_digest Tier2VerifiedPatch must fail with RemediationMismatch"
+        );
+
+        // 4c. Matching PatchDiff digest but verdict is NOT ValidatedFix.
+        b.remediation = vec![RemediationAdvice::Tier2VerifiedPatch {
+            patch_ref: aid("patch-art"),
+            diff_digest: diff_dg,
+        }];
+        let (mb, sb) = sign_bundle(&signer, &b);
+        assert!(
+            matches!(
+                verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
+                VerificationResult::InvalidEvidence(InvalidEvidenceReason::RemediationMismatch(_))
+            ),
+            "Tier2VerifiedPatch on non-ValidatedFix must fail with RemediationMismatch"
+        );
+    }
+
+    // 5. PureDecisionEngine error mapping: FactIdentityMismatch must NOT map to RemediationMismatch.
+    {
+        let (mut b, _) =
+            build_valid_bundle(&mut cas, &prefix, vec![], vec![], vec![], vec![], None);
+        b.facts.push(fact(
+            "wrong-att",
+            "cand-w1",
+            FactClaim::StaticReachableWitness,
+            ProofOrigin::Static,
+            BTreeSet::from([aid("ev-1")]),
+        ));
+        let (mb, sb) = sign_bundle(&signer, &b);
+        assert_eq!(
+            verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
+            VerificationResult::InvalidEvidence(InvalidEvidenceReason::DecisionMismatch(
+                "attempt_id"
+            ))
+        );
+    }
+
+    // 6. FixStarted.frozen_base disagreeing with recomputed base_assessment MUST fail.
+    {
+        let fix_prefix = vec![
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 1,
+                event_id: EventId::parse("ef-1").unwrap(),
+                payload_digest: d('1'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::Analyzing,
+                },
+            },
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 2,
+                event_id: EventId::parse("ef-2").unwrap(),
+                payload_digest: d('2'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::Deciding,
+                },
+            },
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 3,
+                event_id: EventId::parse("ef-3").unwrap(),
+                payload_digest: d('3'),
+                effect: TransitionEffect::FixStarted {
+                    frozen_base: BaseAssessmentSnapshot {
+                        rule_id: DecisionRuleId::RImpact,
+                        verdict: FinalVerdict::DemonstratedImpact,
+                        proof_origin: ProofOrigin::RuntimeObserved,
+                    },
+                },
+            },
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 4,
+                event_id: EventId::parse("ef-4").unwrap(),
+                payload_digest: d('4'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::Deciding,
+                },
+            },
+            StoredTransition {
+                attempt_id: att.clone(),
+                seq: 5,
+                event_id: EventId::parse("ef-5").unwrap(),
+                payload_digest: d('5'),
+                effect: TransitionEffect::Moved {
+                    to: PipelineState::Sealing,
+                },
+            },
+        ];
+        // Base bundle has NO runtime impact (recomputed base is R-Default / NeedsHumanReview).
+        let (mut b, _) =
+            build_valid_bundle(&mut cas, &fix_prefix, vec![], vec![], vec![], vec![], None);
+        b.static_only = false;
+        let (mb, sb) = sign_bundle(&signer, &b);
+        assert!(
+            matches!(
+                verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
+                VerificationResult::InvalidEvidence(InvalidEvidenceReason::DecisionMismatch(_))
+            ),
+            "mismatched FixStarted.frozen_base must be rejected"
+        );
+
+        // 7. static_only: true bundle containing dynamic/model/fix transitions MUST fail.
+        b.static_only = true;
+        let (mb_so, sb_so) = sign_bundle(&signer, &b);
+        assert!(
+            matches!(
+                verify_bundle_offline(&mb_so, &sb_so, &cas, &tp, &exp),
+                VerificationResult::InvalidEvidence(
+                    InvalidEvidenceReason::TransitionPrefixInvalid(_)
+                )
+            ),
+            "static_only bundle with FixStarted transition must be rejected"
+        );
+        // Ensure canonical roundtrip sanity on decoded bundle.
+        assert!(
+            decode_evidence_bundle(&mb_so, 2 * 1024 * 1024)
+                .unwrap()
+                .static_only
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_budgets_settle_tokens_is_atomic_on_overspend() {
+    use core_policy::Budgets;
+
+    let mut budgets = Budgets::new(2, 10, 1_000, 1);
+    let mut r = budgets.reserve_tokens(5, 10).unwrap();
+    assert_eq!(
+        budgets.settle_tokens(&mut r, Some(11)),
+        Err(PolicyError::BudgetExhausted(
+            "attested tokens exceeded max_tokens"
+        ))
+    );
+    // Zero state mutation on overspend: reservation remains held and unsettled.
+    assert_eq!(budgets.accounted_tokens(), 5);
+    assert_eq!(budgets.settle_tokens(&mut r, Some(4)), Ok(()));
+    assert_eq!(budgets.accounted_tokens(), 4);
+}
+
+#[test]
+fn p1_tier1_upgrade_struct_exposes_validated_getters() {
+    use core_policy::Tier1Upgrade;
+
+    let u =
+        Tier1Upgrade::new("@scope/pkg", "1.2.3", ">=1.2.4", Some("1.2.4".into()), true).unwrap();
+    assert_eq!(u.package(), "@scope/pkg");
+    assert_eq!(u.installed(), "1.2.3");
+    assert_eq!(u.fixed_range(), ">=1.2.4");
+    assert_eq!(u.fixed_version(), Some("1.2.4"));
+    assert!(u.direct());
+    assert!(matches!(
+        RemediationAdvice::Tier1Upgrade(u),
+        RemediationAdvice::Tier1Upgrade(_)
+    ));
+    assert!(Tier1Upgrade::new("Bad Pkg", "1.2.3", ">=1.2.4", None, true).is_err());
+}
+
+#[test]
+fn p1_policy_gate_grant_constructor_and_getters() {
+    use core_policy::{CapabilityGrant, Operation, Role, SessionId};
+
+    let sess = SessionId::parse("sess-p1").unwrap();
+    let att = AttemptId::parse("att-p1").unwrap();
+    let rev = sha('a');
+
+    assert_eq!(
+        CapabilityGrant::issue(
+            sess.clone(),
+            Role::Quarantined,
+            att.clone(),
+            rev.clone(),
+            Operation::ReadSymbolSlice,
+            1024,
+            1000,
+        ),
+        Err(PolicyError::CapabilityDenied(
+            "quarantined role has zero tool access"
+        ))
+    );
+    assert_eq!(
+        CapabilityGrant::issue(
+            sess.clone(),
+            Role::Investigator,
+            att.clone(),
+            rev.clone(),
+            Operation::ReadSymbolSlice,
+            0,
+            1000,
+        ),
+        Err(PolicyError::CapabilityDenied(
+            "max_read_limit must be positive"
+        ))
+    );
+    assert_eq!(
+        CapabilityGrant::issue(
+            sess.clone(),
+            Role::Investigator,
+            att.clone(),
+            rev.clone(),
+            Operation::ReadSymbolSlice,
+            1024,
+            0,
+        ),
+        Err(PolicyError::CapabilityDenied(
+            "expires_at_ms must be positive"
+        ))
+    );
+
+    let mut grant = CapabilityGrant::issue(
+        sess.clone(),
+        Role::Investigator,
+        att.clone(),
+        rev.clone(),
+        Operation::ReadSymbolSlice,
+        1024,
+        1000,
+    )
+    .unwrap();
+    assert_eq!(grant.session_id(), &sess);
+    assert_eq!(grant.role(), Role::Investigator);
+    assert_eq!(grant.attempt_id(), &att);
+    assert_eq!(grant.revision(), &rev);
+    assert_eq!(grant.operation(), Operation::ReadSymbolSlice);
+    assert_eq!(grant.max_read_limit(), 1024);
+    assert_eq!(grant.expires_at_ms(), 1000);
+    assert!(!grant.is_revoked());
+    grant.revoke();
+    assert!(grant.is_revoked());
+}

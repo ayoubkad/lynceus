@@ -800,16 +800,30 @@ fn v_i_fact_arrival_order_does_not_change_decision() {
 #[test]
 fn f_c_and_x_02_quarantined_denied_and_provenance_union_preserved() {
     let gate = DefaultPolicyGate;
-    let grant = CapabilityGrant {
-        session_id: SessionId::parse("sess-1").unwrap(),
-        role: Role::Quarantined,
-        attempt_id: AttemptId::parse("att-1").unwrap(),
-        revision: sha('a'),
-        operation: Operation::ReadSymbolSlice,
-        max_read_limit: 1024,
-        expires_at_ms: 10_000,
-        revoked: false,
-    };
+    assert_eq!(
+        CapabilityGrant::issue(
+            SessionId::parse("sess-1").unwrap(),
+            Role::Quarantined,
+            AttemptId::parse("att-1").unwrap(),
+            sha('a'),
+            Operation::ReadSymbolSlice,
+            1024,
+            10_000,
+        ),
+        Err(PolicyError::CapabilityDenied(
+            "quarantined role has zero tool access"
+        ))
+    );
+    let grant = CapabilityGrant::issue(
+        SessionId::parse("sess-1").unwrap(),
+        Role::Investigator,
+        AttemptId::parse("att-1").unwrap(),
+        sha('a'),
+        Operation::ReadSymbolSlice,
+        1024,
+        10_000,
+    )
+    .unwrap();
     let req = CapabilityRequest {
         session_id: SessionId::parse("sess-1").unwrap(),
         role: Role::Quarantined,
@@ -934,13 +948,16 @@ fn w_c_remediation_rejects_free_prose_and_safe_int_bounds() {
             Some("4.17.21".into()),
             true
         ),
-        Ok(RemediationAdvice::Tier1Upgrade {
-            package: "lodash".to_owned(),
-            installed: "4.17.20".to_owned(),
-            fixed_range: ">=4.17.21".to_owned(),
-            fixed_version: Some("4.17.21".to_owned()),
-            direct: true,
-        })
+        Ok(RemediationAdvice::Tier1Upgrade(
+            core_policy::Tier1Upgrade::new(
+                "lodash",
+                "4.17.20",
+                ">=4.17.21",
+                Some("4.17.21".into()),
+                true,
+            )
+            .unwrap()
+        ))
     );
     assert_eq!(
         SafeJsonInt::parse(9_007_199_254_740_991).map(SafeJsonInt::get),

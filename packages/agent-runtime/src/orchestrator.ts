@@ -11,6 +11,7 @@ import type {
   ToolExecutionContext,
   ToolExecutionResult,
 } from "./ports.js";
+import { parseJsonRejectDuplicates } from "./json.js";
 import {
   InvestigatorOutputSchema,
   JsonActionEnvelopeSchema,
@@ -34,6 +35,7 @@ import type {
 
 /** Hard cap from §5.2 & X-03: at most 2 repairs after the initial response (3 attempts total). */
 export const MAX_REPAIRS_AFTER_INITIAL = 2;
+const MAX_U32_TOKENS = 4_294_967_295;
 
 export interface RoleRunInput {
   readonly route: RoleRouteSpec;
@@ -116,11 +118,15 @@ function mergeProvenance(inputs: readonly TrustLevel[]): readonly TrustLevel[] {
   return [...set].sort();
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function extractToolCalls(
   role: AgentRole,
   response: ModelResponseEnvelope,
 ):
-  | { readonly ok: true; readonly calls: readonly ToolCallRequest[] }
+  | { readonly ok: true; readonly calls: readonly ToolCallRequest[]; readonly fromJsonAction: boolean }
   | { readonly ok: false; readonly reason: string } {
   // Check native `tool_calls` first; enforce identical strict Zod schema for both modes (§5.2, X-03).
   if (response.tool_calls.length > 0) {
@@ -153,34 +159,37 @@ function extractToolCalls(
       }
       calls.push(parsedArgs.data);
     }
-    return { ok: true, calls };
+    return { ok: true, calls, fromJsonAction: false };
   }
 
-  // Check JSON-Action fallback mode inside `raw_text` using the EXACT SAME ToolCallRequestSchema.
-  if (response.raw_text !== null && response.raw_text.includes('"json-action"')) {
-    if (role === "quarantined") {
-      return {
-        ok: false,
-        reason: "Quarantined role attempted JSON-Action tool call (strictly forbidden, §5.1)",
-      };
+  // Parse `raw_text` strictly before detecting JSON-Action fallback mode (never substring-match).
+  if (response.raw_text !== null) {
+    const rawParsed = parseJsonRejectDuplicates(response.raw_text);
+    if (rawParsed.ok && isRecord(rawParsed.value) && rawParsed.value["mode"] === "json-action") {
+      if (role === "quarantined") {
+        return {
+          ok: false,
+          reason: "Quarantined role attempted JSON-Action tool call (strictly forbidden, §5.1)",
+        };
+      }
+      const parsed = safeParseStrictJson(JsonActionEnvelopeSchema, response.raw_text);
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          reason: `Invalid JSON-Action envelope: ${parsed.error}`,
+        };
+      }
+      if (containsForbiddenVerdictAttempt(parsed.data)) {
+        return {
+          ok: false,
+          reason: "Model JSON-Action illegally attempted to emit a verdict or NeedsHumanReview",
+        };
+      }
+      return { ok: true, calls: [parsed.data.action], fromJsonAction: true };
     }
-    const parsed = safeParseStrictJson(JsonActionEnvelopeSchema, response.raw_text);
-    if (!parsed.ok) {
-      return {
-        ok: false,
-        reason: `Invalid JSON-Action envelope: ${parsed.error}`,
-      };
-    }
-    if (containsForbiddenVerdictAttempt(parsed.data)) {
-      return {
-        ok: false,
-        reason: "Model JSON-Action illegally attempted to emit a verdict or NeedsHumanReview",
-      };
-    }
-    return { ok: true, calls: [parsed.data.action] };
   }
 
-  return { ok: true, calls: [] };
+  return { ok: true, calls: [], fromJsonAction: false };
 }
 
 /**
@@ -282,7 +291,13 @@ export async function runRoleWithBoundedRepair(
     if (!result.ok) {
       // Unknown usage retains conservative reservation (§5.3, X-04).
       await deps.budget.settleTokens(reservation.ticket_id, null);
-      if (result.code === "AuthorizationDenied" || result.code === "LocalOnlyBlocked" || result.code === "RedirectBlocked") {
+      if (
+        result.code === "AuthorizationDenied" ||
+        result.code === "LocalOnlyBlocked" ||
+        result.code === "ProxyBlocked" ||
+        result.code === "RedirectBlocked" ||
+        result.code === "RedactionBlocked"
+      ) {
         return {
           ok: false,
           code: "TransportError",
@@ -299,7 +314,14 @@ export async function runRoleWithBoundedRepair(
     }
 
     const usage = result.response.usage;
-    const totalUsage = usage === null ? null : usage.input_tokens + usage.output_tokens;
+    const combinedUsage = usage === null ? null : usage.input_tokens + usage.output_tokens;
+    const totalUsage =
+      combinedUsage !== null &&
+      Number.isInteger(combinedUsage) &&
+      combinedUsage >= 0 &&
+      combinedUsage <= MAX_U32_TOKENS
+        ? combinedUsage
+        : null;
     await deps.budget.settleTokens(reservation.ticket_id, totalUsage);
 
     const extracted = extractToolCalls(input.route.role, result.response);
@@ -334,12 +356,23 @@ export async function runRoleWithBoundedRepair(
           preserve_independent_witnesses: true,
         };
       }
-      let deniedReason: string | null = null;
+      // Atomic batch validation: validate EVERY tool call in the batch before executing ANY.
       for (const call of extracted.calls) {
         if (!allowedTools.includes(call.tool)) {
-          deniedReason = `Tool '${call.tool}' not permitted for role '${input.route.role}'`;
-          break;
+          return {
+            ok: false,
+            code: "CapabilityDenied",
+            obligation_stopped: input.obligation_name,
+            reason: `Tool '${call.tool}' not permitted for role '${input.route.role}'`,
+            attempts_used: attemptsUsed,
+            repairs_used: Math.max(0, attemptsUsed - 1),
+            delegate_to_rust_decision: true,
+            preserve_independent_witnesses: true,
+          };
         }
+      }
+      let deniedReason: string | null = null;
+      for (const call of extracted.calls) {
         const toolCtx: ToolExecutionContext = {
           grant_id: input.grant_id,
           role: input.route.role,
@@ -367,8 +400,8 @@ export async function runRoleWithBoundedRepair(
           preserve_independent_witnesses: true,
         };
       }
-      // If response was purely a JSON-Action envelope, request final structured role output next repair step if needed.
-      if (result.response.raw_text !== null && result.response.raw_text.includes('"json-action"')) {
+      // If response was purely a parsed JSON-Action envelope, request final structured role output next repair step.
+      if (extracted.fromJsonAction) {
         repairFeedback = "Tool call authorized and executed. Return final strict role JSON object.";
         continue;
       }

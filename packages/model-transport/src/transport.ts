@@ -31,22 +31,33 @@ import {
   type PayloadRedactor,
 } from "./auth.js";
 
+const DEFAULT_MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_TIMEOUT_MS = 30_000;
+const FORBIDDEN_PROXY_ENV_KEYS_LOWER = new Set([
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "node_use_env_proxy",
+]);
 
 export interface AuthorizedModelTransportOptions {
   readonly destinations: ReadonlyMap<string, DestinationConfig>;
   readonly authConsumer: NetworkAuthConsumer;
   readonly redactor: PayloadRedactor;
   readonly localOnly: boolean;
+  readonly maxRequestBytes?: number;
   readonly maxResponseBytes?: number;
   readonly clockMs: () => number;
   /** Optional injectable fetch strictly for testing; defaults to Node built-in `fetch`. */
   readonly fetchImpl?: typeof globalThis.fetch;
+  /** Optional environment map override for testing; defaults to `process.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 export class AuthorizedModelTransport implements ModelAdapter {
   private readonly approvedOrigins: ReadonlySet<string>;
+  private readonly maxRequestBytes: number;
   private readonly maxResponseBytes: number;
   private readonly fetchImpl: typeof globalThis.fetch;
 
@@ -60,6 +71,7 @@ export class AuthorizedModelTransport implements ModelAdapter {
       }
     }
     this.approvedOrigins = origins;
+    this.maxRequestBytes = opts.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
     this.maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   }
@@ -100,7 +112,21 @@ export class AuthorizedModelTransport implements ModelAdapter {
       };
     }
 
-    // 3. Enforce `--local-only` and allowlist BEFORE any socket or credential access (F-D).
+    // 3. Enforce `--local-only`, implicit-proxy block, and allowlist BEFORE any socket or credential access (F-D, A-05).
+    const activeEnv = this.opts.env ?? process.env;
+    for (const [proxyKey, val] of Object.entries(activeEnv)) {
+      if (
+        FORBIDDEN_PROXY_ENV_KEYS_LOWER.has(proxyKey.toLowerCase()) &&
+        val !== undefined &&
+        val.length > 0
+      ) {
+        return {
+          ok: false,
+          code: "ProxyBlocked",
+          reason: `Implicit proxy environment variable '${proxyKey}' is forbidden during model dispatch (A-05)`,
+        };
+      }
+    }
     const urlCheck = validateDestinationUrl(dest.endpoint_url, {
       localOnly: this.opts.localOnly,
       approvedOrigins: this.approvedOrigins,
@@ -131,7 +157,22 @@ export class AuthorizedModelTransport implements ModelAdapter {
         reason: "Secret redaction altered required structured payload fields",
       };
     }
+    if (!Number.isFinite(request.timeout_ms) || request.timeout_ms <= 0) {
+      return {
+        ok: false,
+        code: "TransportError",
+        reason: `Invalid timeout_ms '${String(request.timeout_ms)}': must be a finite positive number`,
+      };
+    }
+
     const redactedBytes = Buffer.from(redacted.redacted_text, "utf8");
+    if (redactedBytes.byteLength > this.maxRequestBytes) {
+      return {
+        ok: false,
+        code: "TransportError",
+        reason: `Outbound request payload (${redactedBytes.byteLength} bytes) exceeds maxRequestBytes (${this.maxRequestBytes})`,
+      };
+    }
     const actualDigest = sha256Hex(redactedBytes);
     if (actualDigest !== redacted.redacted_digest) {
       return {
@@ -227,9 +268,18 @@ export class AuthorizedModelTransport implements ModelAdapter {
 
     const bounded = await readBoundedResponseBytes(response, this.maxResponseBytes);
     if (!bounded.ok) {
-      return { ok: false, code: "ResponseTooLarge", reason: bounded.reason };
+      return { ok: false, code: bounded.code, reason: bounded.reason };
     }
-    const responseText = new TextDecoder("utf-8", { fatal: true }).decode(bounded.bytes);
+    let responseText: string;
+    try {
+      responseText = new TextDecoder("utf-8", { fatal: true }).decode(bounded.bytes);
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        code: "InvalidProviderResponse",
+        reason: `Provider response body is not valid UTF-8: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
     const parsed = parseProviderResponse(dest, request.model_id, responseText, this.maxResponseBytes);
     if (!parsed.ok) {
       return { ok: false, code: "InvalidProviderResponse", reason: parsed.reason };

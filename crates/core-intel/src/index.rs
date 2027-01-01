@@ -610,7 +610,6 @@ fn open_and_verify_db(path: &Path) -> Result<Connection, IntelError> {
     } else {
         conn.execute_batch(
             "CREATE TABLE index_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-             INSERT INTO index_meta (key, value) VALUES ('schema_version', 1);
              CREATE TABLE syntax_cache (
                  syntax_key TEXT PRIMARY KEY,
                  file_sha256 TEXT NOT NULL,
@@ -631,6 +630,11 @@ fn open_and_verify_db(path: &Path) -> Result<Connection, IntelError> {
              );",
         )
         .map_err(|e| IntelError::IndexError(format!("create index schema: {e}")))?;
+        conn.execute(
+            "INSERT INTO index_meta (key, value) VALUES ('schema_version', ?1)",
+            params![INDEX_SCHEMA_VERSION],
+        )
+        .map_err(|e| IntelError::IndexError(format!("insert schema_version: {e}")))?;
     }
 
     Ok(conn)
@@ -1202,12 +1206,49 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
     Ok(inv)
 }
 
+fn find_toml_array_end(
+    fragment: &str,
+    mut in_quote: Option<u8>,
+    mut bracket_depth: usize,
+) -> (Option<usize>, Option<u8>, usize) {
+    let bytes = fragment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'[' => bracket_depth += 1,
+                b']' => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    if bracket_depth == 0 {
+                        return (Some(i), in_quote, bracket_depth);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (None, in_quote, bracket_depth)
+}
+
 fn parse_pyproject_dependencies(bytes: &[u8]) -> Result<Vec<String>, IntelError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| IntelError::IndexError("pyproject.toml is not valid UTF-8".into()))?;
     let mut deps = Vec::new();
     let mut section = String::new();
     let mut in_dep_array = false;
+    let mut array_in_quote: Option<u8> = None;
+    let mut array_bracket_depth = 0usize;
     let mut array_buf = String::new();
 
     for raw_line in text.lines() {
@@ -1218,9 +1259,16 @@ fn parse_pyproject_dependencies(bytes: &[u8]) -> Result<Vec<String>, IntelError>
         if in_dep_array {
             array_buf.push(' ');
             array_buf.push_str(line);
-            if line.contains(']') {
+            let (end_idx, next_quote, next_depth) =
+                find_toml_array_end(line, array_in_quote, array_bracket_depth);
+            array_in_quote = next_quote;
+            array_bracket_depth = next_depth;
+            if let Some(end) = end_idx {
+                let prefix_len = array_buf.len() - line.len() + end + 1;
+                extract_toml_quoted_items(&array_buf[..prefix_len], &mut deps)?;
                 in_dep_array = false;
-                extract_toml_quoted_items(&array_buf, &mut deps)?;
+                array_in_quote = None;
+                array_bracket_depth = 0;
                 array_buf.clear();
             }
             continue;
@@ -1245,10 +1293,13 @@ fn parse_pyproject_dependencies(bytes: &[u8]) -> Result<Vec<String>, IntelError>
             let val = v.trim();
             if (in_project && key == "dependencies") || in_opt_deps || in_dep_groups {
                 if val.starts_with('[') {
-                    if val.contains(']') {
-                        extract_toml_quoted_items(val, &mut deps)?;
+                    let (end_idx, next_quote, next_depth) = find_toml_array_end(val, None, 0);
+                    if let Some(end) = end_idx {
+                        extract_toml_quoted_items(&val[..=end], &mut deps)?;
                     } else {
                         in_dep_array = true;
+                        array_in_quote = next_quote;
+                        array_bracket_depth = next_depth;
                         array_buf.push_str(val);
                     }
                 }

@@ -669,3 +669,95 @@ fn f_18g_mcp_pin_store_rejects_symlink_and_world_writable_file() {
         "expected symlink pin store rejected"
     );
 }
+
+// --- Wave 4A / A4 / X-10: Clean reopen & pyproject.toml quoted extras ---
+
+#[test]
+fn a_04_incremental_index_clean_reopen_reuses_cache_without_rebuild() {
+    let repo = TempDir::new("a04-reopen-repo");
+    let snaps = TempDir::new("a04-reopen-snaps");
+    let state = TempDir::new("a04-reopen-state");
+    init_repo(repo.path());
+    write_file(repo.path(), "a.py", "def fa():\n    return 1\n");
+    write_file(
+        repo.path(),
+        "b.py",
+        "from a import fa\ndef fb():\n    return fa()\n",
+    );
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-m", "a04"]);
+
+    let summaries = sha256_digest(b"summaries-a04");
+    let session = RepoSession::open_trusted_repo(repo.path(), "HEAD", snaps.path()).unwrap();
+    let mut idx1 = IncrementalIndex::open(state.path(), session.repo_id().as_str()).unwrap();
+    let snap1 = idx1.sync_session(&session, &summaries).unwrap();
+    assert!(!snap1.rebuilt_from_corruption);
+    assert_eq!(snap1.syntax_cache_misses, 2);
+    assert_eq!(snap1.syntax_cache_hits, 0);
+    drop(idx1);
+
+    let mut idx2 = IncrementalIndex::open(state.path(), session.repo_id().as_str()).unwrap();
+    let snap2 = idx2.sync_session(&session, &summaries).unwrap();
+    assert!(
+        !snap2.rebuilt_from_corruption,
+        "clean reopen of schema-v2 index must NOT wipe and rebuild"
+    );
+    assert_eq!(snap2.syntax_cache_hits, 2);
+    assert_eq!(snap2.syntax_cache_misses, 0);
+    assert_eq!(snap2.semantic_cache_hits, 2);
+    assert_eq!(snap2.semantic_cache_misses, 0);
+    assert_eq!(snap2.index_digest, snap1.index_digest);
+    session.close_and_cleanup().unwrap();
+}
+
+#[test]
+fn a_04_pyproject_multiline_dependencies_with_quoted_extras_not_truncated() {
+    let repo = TempDir::new("a04-pyproj-repo");
+    let snaps = TempDir::new("a04-pyproj-snaps");
+    let state = TempDir::new("a04-pyproj-state");
+    init_repo(repo.path());
+    write_file(repo.path(), "app.py", "def run():\n    return 1\n");
+    write_file(
+        repo.path(),
+        "pyproject.toml",
+        concat!(
+            "[project]\n",
+            "name = \"demo\"\n",
+            "dependencies = [\n",
+            "    \"requests[security]>=2.31\", # comment with ]\n",
+            "    'httpx[http2]>=0.27',\n",
+            "    \"uvicorn[standard]>=0.30\",\n",
+            "    \"click>=8.1\",\n",
+            "]\n",
+            "\n",
+            "[project.optional-dependencies]\n",
+            "dev = [\"pytest[cov]>=8.0\",\n",
+            "    \"ruff>=0.6\",\n",
+            "]\n",
+        ),
+    );
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-m", "a04-pyproj"]);
+
+    let session = RepoSession::open_trusted_repo(repo.path(), "HEAD", snaps.path()).unwrap();
+    let mut idx = IncrementalIndex::open(state.path(), session.repo_id().as_str()).unwrap();
+    let snap = idx.sync_session(&session, &sha256_digest(b"s")).unwrap();
+    for expected in [
+        "requests[security]>=2.31",
+        "httpx[http2]>=0.27",
+        "uvicorn[standard]>=0.30",
+        "click>=8.1",
+        "pytest[cov]>=8.0",
+        "ruff>=0.6",
+    ] {
+        assert!(
+            snap.inventory
+                .declared_dependencies
+                .iter()
+                .any(|d| d == expected),
+            "missing dependency '{expected}' in {:?}",
+            snap.inventory.declared_dependencies
+        );
+    }
+    session.close_and_cleanup().unwrap();
+}

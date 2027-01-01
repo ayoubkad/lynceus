@@ -21,6 +21,40 @@ pub struct VerifiedCanary {
     pub report: CanaryProbeReport,
 }
 
+/// Optional durable persistence hook invoked before container start and after teardown (X-09).
+pub trait ContainerLifecycleHook {
+    /// Persists an active container ID durably BEFORE `start_container` is invoked.
+    /// Returning `Err` aborts startup and forces removal of the unstarted container.
+    fn on_container_created(
+        &mut self,
+        attempt_id: &AttemptId,
+        container_id: &str,
+        purpose: &str,
+    ) -> Result<(), SandboxError>;
+
+    /// Marks a container ID as confirmed removed after teardown succeeds.
+    fn on_container_removed(&mut self, container_id: &str) -> Result<(), SandboxError>;
+}
+
+/// No-op lifecycle hook for in-memory tests and callers without a durable ledger.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopLifecycleHook;
+
+impl ContainerLifecycleHook for NoopLifecycleHook {
+    fn on_container_created(
+        &mut self,
+        _attempt_id: &AttemptId,
+        _container_id: &str,
+        _purpose: &str,
+    ) -> Result<(), SandboxError> {
+        Ok(())
+    }
+
+    fn on_container_removed(&mut self, _container_id: &str) -> Result<(), SandboxError> {
+        Ok(())
+    }
+}
+
 /// Runs the hardened startup isolation canary and validates all 5 normative guarantees (§7.1):
 ///
 /// 1. Non-root effective UID/GID (`uid != 0 && gid != 0`).
@@ -38,6 +72,29 @@ pub fn run_isolation_canary(
     canary_attempt_id: &AttemptId,
     canary_spec: &HardenedContainerSpec,
     canary_name: &str,
+) -> Result<VerifiedCanary, SandboxError> {
+    let mut noop = NoopLifecycleHook;
+    run_isolation_canary_with_hook(
+        engine,
+        registry,
+        breaker,
+        canary_attempt_id,
+        canary_spec,
+        canary_name,
+        &mut noop,
+    )
+}
+
+/// Variant of [`run_isolation_canary`] that invokes `hook` before container start and after
+/// confirmed teardown so active container IDs survive crashes/restarts (X-09).
+pub fn run_isolation_canary_with_hook(
+    engine: &dyn ContainerEngine,
+    registry: &mut ResourceRegistry,
+    breaker: &mut CircuitBreaker,
+    canary_attempt_id: &AttemptId,
+    canary_spec: &HardenedContainerSpec,
+    canary_name: &str,
+    hook: &mut dyn ContainerLifecycleHook,
 ) -> Result<VerifiedCanary, SandboxError> {
     if let Err(err) = canary_spec.validate() {
         breaker.disable_session_permanently(err.to_string());
@@ -67,12 +124,23 @@ pub fn run_isolation_canary(
     };
     registry.register(canary_attempt_id, container_id.clone());
 
+    if let Err(err) = hook.on_container_created(canary_attempt_id, &container_id, "canary") {
+        let _ = registry.teardown_container(engine, canary_attempt_id, &container_id);
+        breaker.disable_session_permanently(format!("canary persist failed: {err}"));
+        return Err(SandboxError::IsolationCheckFailed(err.to_string()));
+    }
+
     let probe_res = engine
         .start_container(&container_id)
         .and_then(|()| engine.execute_canary_probe(&container_id, canary_spec.quotas.timeout_ms));
 
     // Always execute guaranteed teardown before evaluating probe results.
     let teardown_res = registry.teardown_container(engine, canary_attempt_id, &container_id);
+    let removed_hook_res = if teardown_res.is_ok() {
+        hook.on_container_removed(&container_id)
+    } else {
+        Ok(())
+    };
 
     let report = match probe_res {
         Ok(r) => r,
@@ -84,6 +152,11 @@ pub fn run_isolation_canary(
 
     if let Err(err) = teardown_res {
         breaker.disable_session_permanently(format!("canary teardown unconfirmed: {err}"));
+        return Err(SandboxError::IsolationCheckFailed(err.to_string()));
+    }
+
+    if let Err(err) = removed_hook_res {
+        breaker.disable_session_permanently(format!("canary removal persist failed: {err}"));
         return Err(SandboxError::IsolationCheckFailed(err.to_string()));
     }
 

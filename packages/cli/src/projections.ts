@@ -31,6 +31,7 @@ export interface ExportedCandidateResult {
   readonly remediation: readonly Record<string, unknown>[];
   readonly bundle_digest: string | null;
   readonly bundle_dir: string | null;
+  readonly summary_text?: string;
   readonly error_reason?: string;
 }
 
@@ -96,6 +97,9 @@ export function renderSanitizedMarkdown(
     lines.push(`- **Technical status:** ${clean(r.technical_status)}`);
     lines.push(`- **Verdict:** ${clean(r.verdict ?? "none")} (advisory=${String(r.advisory ?? false)})`);
     lines.push(`- **Rule:** ${clean(r.decision_rule_id ?? "none")}`);
+    if (r.summary_text !== undefined && r.summary_text.length > 0) {
+      lines.push(`- **Summary:** ${clean(r.summary_text)}`);
+    }
     lines.push(`- **Coverage:** ${clean(r.coverage_status ?? "unknown")}`);
     lines.push(`- **Review required:** ${String(r.review_required)}`);
     lines.push(`- **Caveats:** ${r.caveats.length}`);
@@ -111,11 +115,16 @@ export function renderSanitizedMarkdown(
   return `${lines.join("\n")}\n`;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 /**
- * Produces an advisory-only SARIF 2.1.0 projection (§8.2, C-E, D2):
- * - Preserves original runs, results, rule IDs, messages, locations, and severity VERBATIM.
- * - Attaches Lynceus metadata strictly under `result.properties.lynceus`.
- * - NEVER emits `suppressions[]` or modifies user decisions.
+ * Produces an advisory-only SARIF 2.1.0 projection (§8.2, C-E, D2, A-08):
+ * - Preserves all original run metadata, results, rule IDs, messages, locations,
+ *   pre-existing `properties`, pre-existing `suppressions[]`, and severity VERBATIM.
+ * - Merges Lynceus metadata strictly under `result.properties.lynceus`.
+ * - NEVER emits any new `suppressions[]` or modifies user decisions.
  */
 export function renderAdvisorySarif(
   sourceSarif: NormalizedSarifDocument,
@@ -125,16 +134,12 @@ export function renderAdvisorySarif(
     const newResults = run.results.map((result, resultIndex) => {
       const key = `${runIndex}:${resultIndex}`;
       const matched = resultsByKey.get(key);
-      // Clone strictly preserving original fields verbatim; NEVER emit `suppressions[]`.
-      const cloned: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(result)) {
-        if (k === "suppressions") {
-          continue;
-        }
-        cloned[k] = v;
-      }
+      // Preserve every pre-existing field verbatim (including user-supplied suppressions[] and properties).
+      const cloned: Record<string, unknown> = { ...result };
       if (matched !== undefined && matched.technical_status === "Finalized") {
+        const existingProps = isPlainRecord(result["properties"]) ? result["properties"] : {};
         cloned["properties"] = {
+          ...existingProps,
           lynceus: {
             attempt_id: matched.attempt_id,
             candidate_id: matched.candidate_id,
@@ -152,12 +157,13 @@ export function renderAdvisorySarif(
       return cloned;
     });
     return {
-      tool: run.tool,
+      ...run,
       results: newResults,
     };
   });
 
   return {
+    ...sourceSarif.raw_log,
     version: "2.1.0",
     $schema:
       sourceSarif.raw_log.$schema ??

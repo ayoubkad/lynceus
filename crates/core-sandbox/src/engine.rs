@@ -124,24 +124,51 @@ pub struct BollardContainerEngine {
 }
 
 /// Validates an optional `DOCKER_HOST` environment value strictly accepting local
-/// `unix://` absolute socket URLs only (rejects `tcp://`, `http://`, `https://`, `ssh://`).
+/// `unix://` absolute socket URLs only (rejects `tcp://`, `http://`, `https://`, `ssh://`,
+/// query/fragment components, ASCII control characters, null bytes, and `..` traversal).
 pub fn parse_local_docker_host(raw: Option<&str>) -> Result<String, SandboxError> {
     match raw {
-        Some(value) if !value.trim().is_empty() => {
+        Some(value) if !value.is_empty() => {
+            if contains_ctl_or_nul(value) {
+                return Err(SandboxError::DaemonError(format!(
+                    "invalid DOCKER_HOST containing control or NUL byte: '{value:?}'"
+                )));
+            }
+            if value.trim().is_empty() {
+                return Ok("/var/run/docker.sock".to_owned());
+            }
             let Some(path) = value.strip_prefix("unix://") else {
                 return Err(SandboxError::DaemonError(format!(
                     "non-local DOCKER_HOST '{value}' rejected; only unix:// local socket allowed"
                 )));
             };
-            if path.is_empty() || !path.starts_with('/') {
-                return Err(SandboxError::DaemonError(format!(
-                    "invalid unix DOCKER_HOST socket path '{value}'"
-                )));
-            }
+            validate_unix_socket_path(path, value)?;
             Ok(path.to_owned())
         }
         _ => Ok("/var/run/docker.sock".to_owned()),
     }
+}
+
+fn contains_ctl_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+}
+
+fn validate_unix_socket_path(path: &str, original: &str) -> Result<(), SandboxError> {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.contains("://")
+        || path.contains('?')
+        || path.contains('#')
+        || contains_ctl_or_nul(path)
+        || std::path::Path::new(path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(SandboxError::DaemonError(format!(
+            "invalid unix DOCKER_HOST socket path '{original:?}'"
+        )));
+    }
+    Ok(())
 }
 
 impl BollardContainerEngine {
@@ -171,11 +198,7 @@ impl BollardContainerEngine {
     /// Connects explicitly to a Unix domain socket path (no TCP/TLS remote daemon).
     #[cfg(unix)]
     pub fn connect_unix(socket_path: &str) -> Result<Self, SandboxError> {
-        if socket_path.is_empty() || !socket_path.starts_with('/') || socket_path.contains("://") {
-            return Err(SandboxError::DaemonError(format!(
-                "invalid local unix socket path '{socket_path}'"
-            )));
-        }
+        validate_unix_socket_path(socket_path, socket_path)?;
         let docker = Docker::connect_with_unix(socket_path, 30, bollard::API_DEFAULT_VERSION)
             .map_err(|e| SandboxError::DaemonError(format!("connect docker unix socket: {e}")))?;
         let runtime = RuntimeBuilder::new_current_thread()

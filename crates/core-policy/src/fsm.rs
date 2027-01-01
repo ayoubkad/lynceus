@@ -403,6 +403,18 @@ pub fn apply_transition(
                         reason: "base_assessment snapshot required before starting fix comparison",
                     });
                 };
+                if snapshot.rule_id != DecisionRuleId::RImpact
+                    || snapshot.verdict != FinalVerdict::DemonstratedImpact
+                    || !matches!(
+                        snapshot.proof_origin,
+                        ProofOrigin::RuntimeObserved | ProofOrigin::Both
+                    )
+                {
+                    return Err(PolicyError::InvalidTransition {
+                        from: current.state,
+                        reason: "fix comparison requires R-Impact DemonstratedImpact base assessment",
+                    });
+                }
                 next.state = PipelineState::SandboxPending(SandboxPurpose::Fix);
                 next.fix_started = true;
                 next.frozen_base_assessment = Some(snapshot.clone());

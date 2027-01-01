@@ -958,16 +958,16 @@ fn policy_gate_checks_every_binding_boundary_and_budget_accounting() {
     assert!(local_auth.is_consumed());
 
     // CapabilityGrant: exact role/quarantined/revoked/expiry/field/read_limit checks.
-    let valid_grant = CapabilityGrant {
-        session_id: SessionId::parse("s-1").unwrap(),
-        role: Role::Investigator,
-        attempt_id: AttemptId::parse("a-1").unwrap(),
-        revision: sha('a'),
-        operation: Operation::ReadSymbolSlice,
-        max_read_limit: 512,
-        expires_at_ms: 100,
-        revoked: false,
-    };
+    let valid_grant = CapabilityGrant::issue(
+        SessionId::parse("s-1").unwrap(),
+        Role::Investigator,
+        AttemptId::parse("a-1").unwrap(),
+        sha('a'),
+        Operation::ReadSymbolSlice,
+        512,
+        100,
+    )
+    .unwrap();
     let valid_req = CapabilityRequest {
         session_id: SessionId::parse("s-1").unwrap(),
         role: Role::Investigator,
@@ -979,11 +979,17 @@ fn policy_gate_checks_every_binding_boundary_and_budget_accounting() {
     };
     assert_eq!(gate.authorize_capability(&valid_grant, &valid_req), Ok(()));
 
-    // Quarantined in EITHER grant OR request denied.
-    let mut g_q = valid_grant.clone();
-    g_q.role = Role::Quarantined;
+    // Quarantined denied at BOTH grant issuance AND request authorization.
     assert_eq!(
-        gate.authorize_capability(&g_q, &valid_req),
+        CapabilityGrant::issue(
+            SessionId::parse("s-1").unwrap(),
+            Role::Quarantined,
+            AttemptId::parse("a-1").unwrap(),
+            sha('a'),
+            Operation::ReadSymbolSlice,
+            512,
+            100,
+        ),
         Err(PolicyError::CapabilityDenied(
             "quarantined role has zero tool access"
         ))
@@ -999,7 +1005,7 @@ fn policy_gate_checks_every_binding_boundary_and_budget_accounting() {
 
     // Revoked, expiry exact boundary, each field mismatch, and read limit +1.
     let mut g_rev = valid_grant.clone();
-    g_rev.revoked = true;
+    g_rev.revoke();
     assert_eq!(
         gate.authorize_capability(&g_rev, &valid_req),
         Err(PolicyError::CapabilityDenied("capability revoked"))
@@ -1134,7 +1140,9 @@ fn output_sanitize_boundaries_for_markdown_links_urls_html_logs_and_utf8_truncat
         &["docs.example.org"],
         256,
     );
-    assert_eq!(nl_url.text, "[x](https://docs.example.org/\nfoo)");
+    // Wave 4A: multiline Markdown links are parsed and URLs with embedded newlines are stripped.
+    assert_eq!(nl_url.text, "x");
+    assert!(nl_url.modified);
 
     for bad_url in [
         "[x](https://docs.example.org/\"a)",
@@ -1402,7 +1410,10 @@ fn redaction_exact_rules_boundaries_placeholders_and_spans() {
         0
     );
     let over_512 = "z9Q2mK7xP4wL8vR1nB6tY3jH".repeat(22); // 528 > 512
-    assert_eq!(r.redact(over_512.as_bytes(), false, &[]).redaction_count, 0);
+    // Wave 4A: oversized tokens are scanned in overlapping 512B windows so padding cannot evade redaction.
+    let over_512_res = r.redact(over_512.as_bytes(), false, &[]);
+    assert_eq!(over_512_res.redaction_count, 1);
+    assert_eq!(over_512_res.redacted_bytes, b"[REDACTED]");
 
     // Truncation exact fit vs mid-UTF-8 vs required span boundary.
     let small = SecretRedactor::new(4.5, 24, 5);

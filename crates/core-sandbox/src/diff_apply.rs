@@ -4,13 +4,237 @@
 //! Applies authorized patches solely to an in-memory ephemeral copy — never mutating `/repo-ro`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Component;
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 use core_policy::{
     JcsValue, SafeJsonInt, SecretRedactor, Sha256Digest, sha256_digest, to_jcs_bytes,
 };
 
 use crate::error::SandboxError;
+use crate::spec::validate_existing_snapshot_dir;
+
+const MAX_SNAPSHOT_FILES: usize = 10_000;
+const MAX_SINGLE_SNAPSHOT_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Owned ephemeral patched copy directory removed unconditionally on drop (§7.3).
+pub struct EphemeralPatchedDir {
+    path: PathBuf,
+}
+
+impl EphemeralPatchedDir {
+    /// Returns the canonical path of the ephemeral patched directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralPatchedDir {
+    fn drop(&mut self) {
+        remove_readonly_patched_tree(&self.path);
+    }
+}
+
+/// Snapshot regular file contents paired with repository-relative executable paths.
+pub type SnapshotContents = (BTreeMap<String, Vec<u8>>, BTreeSet<String>);
+
+/// Reads all regular files from an immutable snapshot directory without following symlinks,
+/// returning `(files_by_rel_path, executable_rel_paths)`.
+pub fn read_snapshot_files(
+    snapshot_dir: &Path,
+    bound_snapshot_root: Option<&Path>,
+) -> Result<SnapshotContents, SandboxError> {
+    let canon_root = validate_existing_snapshot_dir(snapshot_dir, bound_snapshot_root)?;
+    let mut files = BTreeMap::new();
+    let mut executables = BTreeSet::new();
+    let mut total_bytes = 0usize;
+    collect_snapshot_dir_recursive(
+        &canon_root,
+        &canon_root,
+        &mut files,
+        &mut executables,
+        &mut total_bytes,
+    )?;
+    Ok((files, executables))
+}
+
+fn collect_snapshot_dir_recursive(
+    root: &Path,
+    dir: &Path,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    executables: &mut BTreeSet<String>,
+    total_bytes: &mut usize,
+) -> Result<(), SandboxError> {
+    let read_dir = fs::read_dir(dir)
+        .map_err(|e| SandboxError::PatchRejected(format!("cannot read snapshot dir: {e}")))?;
+    let mut entries: Vec<_> = read_dir
+        .collect::<Result<_, _>>()
+        .map_err(|e| SandboxError::PatchRejected(format!("snapshot dir entry error: {e}")))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        {
+            return Err(SandboxError::PatchRejected(
+                "snapshot directory must not contain .git/".into(),
+            ));
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| SandboxError::PatchRejected(format!("snapshot stat failed: {e}")))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            // Never follow symlinks inside snapshot directories.
+            continue;
+        }
+        if ft.is_dir() {
+            collect_snapshot_dir_recursive(root, &path, files, executables, total_bytes)?;
+            continue;
+        }
+        if !ft.is_file() {
+            return Err(SandboxError::PatchRejected(
+                "snapshot contains non-regular file entry".into(),
+            ));
+        }
+        if files.len() >= MAX_SNAPSHOT_FILES {
+            return Err(SandboxError::PatchRejected(
+                "snapshot file count exceeds limit".into(),
+            ));
+        }
+        let len = usize::try_from(meta.len())
+            .map_err(|_| SandboxError::PatchRejected("snapshot file length overflow".into()))?;
+        if len > MAX_SINGLE_SNAPSHOT_FILE_BYTES {
+            return Err(SandboxError::PatchRejected(
+                "snapshot file exceeds single-file size limit".into(),
+            ));
+        }
+        *total_bytes = total_bytes
+            .checked_add(len)
+            .ok_or_else(|| SandboxError::PatchRejected("snapshot size overflow".into()))?;
+        if *total_bytes > MAX_TOTAL_SNAPSHOT_BYTES {
+            return Err(SandboxError::PatchRejected(
+                "snapshot total size exceeds limit".into(),
+            ));
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| SandboxError::PatchRejected("snapshot prefix error".into()))?
+            .to_str()
+            .ok_or_else(|| {
+                SandboxError::PatchRejected("snapshot entry path must be valid UTF-8".into())
+            })?
+            .replace('\\', "/");
+        validate_rel_path(&rel)?;
+        let bytes = fs::read(&path)
+            .map_err(|e| SandboxError::PatchRejected(format!("cannot read snapshot file: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 {
+                executables.insert(rel.clone());
+            }
+        }
+        files.insert(rel, bytes);
+    }
+    Ok(())
+}
+
+/// Materializes an [`AppliedPatchCopy`] into a dedicated CSPRNG-named ephemeral read-only
+/// directory under the canonicalized system temp dir. Automatically removed on drop (§7.3).
+pub fn materialize_ephemeral_patched_dir(
+    applied: &AppliedPatchCopy,
+    executable_paths: &BTreeSet<String>,
+) -> Result<EphemeralPatchedDir, SandboxError> {
+    let mut rand_bytes = [0u8; 16];
+    getrandom::fill(&mut rand_bytes).map_err(|e| {
+        SandboxError::PatchRejected(format!("csprng failed for patched temp dir: {e}"))
+    })?;
+    let mut suffix = String::with_capacity(32);
+    for b in rand_bytes {
+        suffix.push(hex_nibble(b >> 4));
+        suffix.push(hex_nibble(b & 0x0f));
+    }
+    let tmp_root = fs::canonicalize(std::env::temp_dir())
+        .map_err(|e| SandboxError::PatchRejected(format!("cannot canonicalize temp dir: {e}")))?;
+    let dir_path = tmp_root.join(format!("lynceus-patched-{suffix}"));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir_path).map_err(|e| {
+        SandboxError::PatchRejected(format!("cannot create ephemeral patched dir: {e}"))
+    })?;
+    let guard = EphemeralPatchedDir { path: dir_path };
+
+    for (rel, bytes) in &applied.patched_files {
+        validate_rel_path(rel)?;
+        if rel.split('/').any(|s| s.eq_ignore_ascii_case(".git")) {
+            return Err(SandboxError::PatchRejected(
+                "patched file must not touch .git/".into(),
+            ));
+        }
+        let target = guard.path.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                SandboxError::PatchRejected(format!("cannot create patched parent dir: {e}"))
+            })?;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mode = if executable_paths.contains(rel) {
+                0o555
+            } else {
+                0o444
+            };
+            opts.mode(mode);
+        }
+        let mut file = opts
+            .open(&target)
+            .map_err(|e| SandboxError::PatchRejected(format!("cannot write patched file: {e}")))?;
+        file.write_all(bytes)
+            .map_err(|e| SandboxError::PatchRejected(format!("cannot flush patched file: {e}")))?;
+    }
+
+    Ok(guard)
+}
+
+fn hex_nibble(v: u8) -> char {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    HEX[usize::from(v & 0x0f)] as char
+}
+
+fn remove_readonly_patched_tree(root: &Path) {
+    #[cfg(unix)]
+    make_dirs_writable_no_follow(root);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+fn make_dirs_writable_no_follow(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            make_dirs_writable_no_follow(&entry.path());
+        }
+    }
+}
 
 /// Authorized unified patch diff scoped to explicit allowed repository-relative paths.
 #[derive(Debug, Clone, PartialEq, Eq)]

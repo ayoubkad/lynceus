@@ -414,6 +414,24 @@ impl SqliteLedgerStore {
         load_seal_intent_conn(&self.conn, attempt_id)
     }
 
+    /// Looks up the SHA-256 digest of an artifact linked to `attempt_id`, if present.
+    pub fn lookup_artifact_digest(
+        &self,
+        attempt_id: &AttemptId,
+        artifact_id: &ArtifactId,
+    ) -> Result<Option<Sha256Digest>, PolicyError> {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT digest FROM attempt_artifacts WHERE attempt_id = ?1 AND artifact_id = ?2",
+                params![attempt_id.as_str(), artifact_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| PolicyError::AdapterFailure(e.to_string()))?;
+        row.map(Sha256Digest::parse).transpose()
+    }
+
     /// Persists an active sandbox container ID linked to `attempt_id` so orphan
     /// reconciliation works across process restarts (X-09).
     pub fn register_sandbox_container(
@@ -968,6 +986,16 @@ impl LedgerStore for SqliteLedgerStore {
                 actual: record.attempt_id,
             });
         }
+        if record.manifest_digest != record.seal.bundle_digest {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "seal_final_verdict manifest_digest does not match seal.bundle_digest",
+            ));
+        }
+        if final_envelope.payload_digest != record.manifest_digest {
+            return Err(PolicyError::ArtifactIntegrityConflict(
+                "seal_final_verdict envelope payload_digest does not match manifest_digest",
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1111,6 +1139,62 @@ pub fn publish_bundle_atomic(
     seal_event_id: EventId,
     block_event_id: EventId,
 ) -> Result<(SealedVerdictRecord, Vec<u8>, Vec<u8>), PolicyError> {
+    publish_bundle_atomic_inner(
+        ledger,
+        cas,
+        signer,
+        bundle_without_transitions,
+        sealed_at_rfc3339,
+        seal_event_id,
+        block_event_id,
+        None,
+    )
+}
+
+/// Variant of [`publish_bundle_atomic`] that runs full offline bundle verification
+/// (`verify_bundle_offline`) against the materialized CAS artifacts, manifest, seal,
+/// and transition prefix BEFORE committing `Finalized` in SQLite (§9.3, §10.3).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors publish_bundle_atomic plus explicit pre-commit verification policy"
+)]
+pub fn publish_bundle_atomic_verified(
+    ledger: &mut SqliteLedgerStore,
+    cas: &mut dyn ArtifactStore,
+    signer: &dyn SealProvider,
+    bundle_without_transitions: &EvidenceBundle,
+    sealed_at_rfc3339: NonEmptyString,
+    seal_event_id: EventId,
+    block_event_id: EventId,
+    trust_policy: &TrustPolicy,
+    expectations: &VerificationExpectations,
+) -> Result<(SealedVerdictRecord, Vec<u8>, Vec<u8>), PolicyError> {
+    publish_bundle_atomic_inner(
+        ledger,
+        cas,
+        signer,
+        bundle_without_transitions,
+        sealed_at_rfc3339,
+        seal_event_id,
+        block_event_id,
+        Some((trust_policy, expectations)),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared atomic publication implementation"
+)]
+fn publish_bundle_atomic_inner(
+    ledger: &mut SqliteLedgerStore,
+    cas: &mut dyn ArtifactStore,
+    signer: &dyn SealProvider,
+    bundle_without_transitions: &EvidenceBundle,
+    sealed_at_rfc3339: NonEmptyString,
+    seal_event_id: EventId,
+    block_event_id: EventId,
+    verify_cfg: Option<(&TrustPolicy, &VerificationExpectations)>,
+) -> Result<(SealedVerdictRecord, Vec<u8>, Vec<u8>), PolicyError> {
     let attempt_id = &bundle_without_transitions.attempt_id;
     let ctx = ledger
         .load_attempt(attempt_id)?
@@ -1152,12 +1236,12 @@ pub fn publish_bundle_atomic(
     };
     ledger.record_artifact_link(attempt_id, &prefix_rec)?;
 
-    // Assemble final manifest containing the verified `transitions_ref` artifact.
+    // Assemble final manifest containing the verified `transitions_ref` artifact
+    // (replacing any stale or duplicate pre-existing entry with the same ID).
     let mut bundle = bundle_without_transitions.clone();
     bundle.frozen_seq = frozen_seq;
-    if !bundle.artifacts.iter().any(|a| a.id == prefix_rec.id) {
-        bundle.artifacts.push(prefix_rec);
-    }
+    bundle.artifacts.retain(|a| a.id != prefix_rec.id);
+    bundle.artifacts.push(prefix_rec);
 
     let manifest_bytes = encode_evidence_bundle(&bundle)?;
     let bundle_digest = sha256_digest(&manifest_bytes);
@@ -1225,6 +1309,22 @@ pub fn publish_bundle_atomic(
     {
         block_publication(ledger, &ctx, block_event_id, &bundle_digest)?;
         return Err(err);
+    }
+
+    // 4b. Pre-commit offline verification before committing Finalized in SQLite.
+    if let Some((trust_policy, expectations)) = verify_cfg
+        && let VerificationResult::InvalidEvidence(reason) = verify_bundle_offline(
+            &manifest_bytes,
+            &seal_bytes,
+            cas,
+            trust_policy,
+            expectations,
+        )
+    {
+        block_publication(ledger, &ctx, block_event_id, &bundle_digest)?;
+        return Err(PolicyError::InvalidSchema(format!(
+            "pre-commit offline bundle verification failed: {reason:?}"
+        )));
     }
 
     // 5. Commit sealed verdict + Finalized transition + attempt projection atomically.

@@ -513,7 +513,8 @@ fn collect_refs(admissible: &[&Fact], claim: FactClaim) -> BTreeSet<ArtifactId> 
     out
 }
 
-pub(crate) const fn is_claim_origin_compatible(claim: FactClaim, origin: ProofOrigin) -> bool {
+/// Returns `true` when `origin` is admissible to substantiate `claim` (§8.1).
+pub const fn is_claim_origin_compatible(claim: FactClaim, origin: ProofOrigin) -> bool {
     match claim {
         FactClaim::StaticReachableWitness | FactClaim::StaticAbsenceProof => {
             matches!(origin, ProofOrigin::Static)

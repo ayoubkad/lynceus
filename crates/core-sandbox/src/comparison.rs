@@ -11,12 +11,14 @@ use core_policy::{
 use crate::circuit_breaker::CircuitBreaker;
 use crate::engine::{ContainerEngine, RawContainerExecution};
 use crate::error::SandboxError;
-use crate::isolation::{VerifiedCanary, run_isolation_canary};
+use crate::isolation::{
+    ContainerLifecycleHook, NoopLifecycleHook, VerifiedCanary, run_isolation_canary,
+};
 use crate::oracle::{
     EvaluationContext, OracleEvaluation, OracleSpec, TrustedObservation, evaluate_observation,
 };
 use crate::registry::ResourceRegistry;
-use crate::spec::HardenedContainerSpec;
+use crate::spec::{HardenedContainerSpec, LABEL_PURPOSE};
 
 /// Maximum syntax/import test repairs permitted after the initial attempt (§7.3, X-06).
 pub const MAX_REPAIRS_AFTER_INITIAL: u32 = 2;
@@ -367,6 +369,13 @@ impl<E: ContainerEngine> SandboxRunner<E> {
         }
     }
 
+    /// Installs a previously verified session canary that will still be checked against
+    /// the active `profile_digest` and `daemon_id` prior to every execution (§7.1, X-09).
+    pub fn with_verified_canary(mut self, canary: Option<VerifiedCanary>) -> Self {
+        self.canary = canary;
+        self
+    }
+
     /// Borrows the in-memory Circuit Breaker (for status inspection).
     pub const fn circuit_breaker(&self) -> &CircuitBreaker {
         &self.breaker
@@ -436,6 +445,33 @@ impl<E: ContainerEngine> SandboxRunner<E> {
         oracle: &OracleSpec,
         observation: Option<&TrustedObservation>,
     ) -> Result<OracleEvaluation, SandboxError> {
+        let mut noop = NoopLifecycleHook;
+        self.execute_verified_run_with_hook(
+            now_ms,
+            attempt_id,
+            container_name,
+            spec,
+            eval_ctx,
+            oracle,
+            observation,
+            &mut noop,
+        )
+    }
+
+    /// Variant of [`Self::execute_verified_run`] invoking `hook` before container start
+    /// and after confirmed teardown so active container IDs are persisted durably (X-09).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_verified_run_with_hook(
+        &mut self,
+        now_ms: u64,
+        attempt_id: &AttemptId,
+        container_name: &str,
+        spec: &HardenedContainerSpec,
+        eval_ctx: &EvaluationContext<'_>,
+        oracle: &OracleSpec,
+        observation: Option<&TrustedObservation>,
+        hook: &mut dyn ContainerLifecycleHook,
+    ) -> Result<OracleEvaluation, SandboxError> {
         spec.validate()?;
 
         // Check Circuit Breaker & permanent isolation-failure override BEFORE daemon calls.
@@ -453,6 +489,7 @@ impl<E: ContainerEngine> SandboxRunner<E> {
         match &self.canary {
             Some(c) if c.profile_digest == profile_digest => {}
             _ => {
+                self.canary = None;
                 let err = SandboxError::IsolationCheckFailed(
                     "startup isolation canary not verified for current image/profile/daemon (§7.1, X-09)"
                         .into(),
@@ -462,7 +499,7 @@ impl<E: ContainerEngine> SandboxRunner<E> {
             }
         }
 
-        let exec_res = self.run_ephemeral_container(attempt_id, container_name, spec);
+        let exec_res = self.run_ephemeral_container(attempt_id, container_name, spec, hook);
         let raw_exec: RawContainerExecution = match exec_res {
             Ok(r) => {
                 self.breaker.record_success();
@@ -483,9 +520,24 @@ impl<E: ContainerEngine> SandboxRunner<E> {
         attempt_id: &AttemptId,
         container_name: &str,
         spec: &HardenedContainerSpec,
+        hook: &mut dyn ContainerLifecycleHook,
     ) -> Result<RawContainerExecution, SandboxError> {
         let id = self.engine.create_container(container_name, spec)?;
         self.registry.register(attempt_id, id.clone());
+        let purpose = spec
+            .labels
+            .get(LABEL_PURPOSE)
+            .map(String::as_str)
+            .unwrap_or("sandbox");
+        if let Err(err) = hook.on_container_created(attempt_id, &id, purpose) {
+            let td = self
+                .registry
+                .teardown_container(&self.engine, attempt_id, &id);
+            return match td {
+                Ok(()) => Err(err),
+                Err(td_err) => Err(td_err),
+            };
+        }
         let outcome = self.engine.start_container(&id).and_then(|()| {
             self.engine
                 .wait_and_collect(&id, spec.quotas.timeout_ms, spec.quotas.max_output_bytes)
@@ -493,11 +545,21 @@ impl<E: ContainerEngine> SandboxRunner<E> {
         let teardown = self
             .registry
             .teardown_container(&self.engine, attempt_id, &id);
-        match (outcome, teardown) {
-            (Ok(raw), Ok(())) => Ok(raw),
-            (Ok(_), Err(td_err)) => Err(td_err),
-            (Err(exec_err), Ok(())) => Err(exec_err),
-            (Err(exec_err), Err(td_err)) => match td_err {
+        let removed_hook = if teardown.is_ok() {
+            hook.on_container_removed(&id)
+        } else {
+            Ok(())
+        };
+        match (outcome, teardown, removed_hook) {
+            (Ok(raw), Ok(()), Ok(())) => Ok(raw),
+            (Ok(_), Ok(()), Err(hook_err)) => Err(hook_err),
+            (Ok(_), Err(td_err), _) => Err(td_err),
+            (Err(exec_err), Ok(()), Ok(())) => Err(exec_err),
+            (Err(exec_err), Ok(()), Err(hook_err)) => Err(SandboxError::CleanupUnconfirmed {
+                container_ids: vec![id],
+                detail: format!("{hook_err}; execution also failed: {exec_err}"),
+            }),
+            (Err(exec_err), Err(td_err), _) => match td_err {
                 SandboxError::CleanupUnconfirmed {
                     container_ids,
                     detail,

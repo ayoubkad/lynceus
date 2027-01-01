@@ -1624,11 +1624,64 @@ pub(crate) fn base_snapshot_from_jcs(
     let rule_s = req_str(o, "base_assessment_snapshot", "rule_id")?;
     let rule_id = DecisionRuleId::from_policy_label(rule_s)
         .ok_or_else(|| PolicyError::InvalidSchema(format!("unknown rule_id: {rule_s}")))?;
+    let verdict = parse_verdict(req_str(o, "base_assessment_snapshot", "verdict")?)?;
+    let proof_origin = parse_origin(req_str(o, "base_assessment_snapshot", "proof_origin")?)?;
+    validate_base_snapshot_tuple(rule_id, verdict, proof_origin)?;
     Ok(BaseAssessmentSnapshot {
         rule_id,
-        verdict: parse_verdict(req_str(o, "base_assessment_snapshot", "verdict")?)?,
-        proof_origin: parse_origin(req_str(o, "base_assessment_snapshot", "proof_origin")?)?,
+        verdict,
+        proof_origin,
     })
+}
+
+fn validate_base_snapshot_tuple(
+    rule_id: DecisionRuleId,
+    verdict: FinalVerdict,
+    proof_origin: ProofOrigin,
+) -> Result<(), PolicyError> {
+    if rule_id == DecisionRuleId::RFix || verdict == FinalVerdict::ValidatedFix {
+        return Err(PolicyError::InvalidSchema(
+            "BaseAssessmentSnapshot cannot be R-Fix or ValidatedFix".into(),
+        ));
+    }
+    let valid = matches!(
+        (rule_id, verdict, proof_origin),
+        (
+            DecisionRuleId::RConflict,
+            FinalVerdict::NeedsHumanReview,
+            ProofOrigin::None
+        ) | (
+            DecisionRuleId::RImpact,
+            FinalVerdict::DemonstratedImpact,
+            ProofOrigin::RuntimeObserved | ProofOrigin::Both
+        ) | (
+            DecisionRuleId::RMitigation,
+            FinalVerdict::NeedsHumanReview,
+            ProofOrigin::None
+        ) | (
+            DecisionRuleId::RProtected,
+            FinalVerdict::DismissedMitigated,
+            ProofOrigin::Both
+        ) | (
+            DecisionRuleId::RAbsence,
+            FinalVerdict::DismissedUnreachable,
+            ProofOrigin::Static
+        ) | (
+            DecisionRuleId::RReachable,
+            FinalVerdict::ConfirmedReachable,
+            ProofOrigin::Static | ProofOrigin::RuntimeObserved | ProofOrigin::Both
+        ) | (
+            DecisionRuleId::RDefault,
+            FinalVerdict::NeedsHumanReview,
+            ProofOrigin::None
+        )
+    );
+    if !valid {
+        return Err(PolicyError::InvalidSchema(
+            "BaseAssessmentSnapshot rule_id/verdict/proof_origin mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn transition_effect_to_jcs(effect: &TransitionEffect) -> JcsValue {
@@ -2334,21 +2387,18 @@ pub fn encode_evidence_bundle(bundle: &EvidenceBundle) -> Result<Vec<u8>, Policy
         let mut rm = BTreeMap::new();
         rm.insert("tier".into(), int_val(item.tier() as u64)?);
         match item {
-            RemediationAdvice::Tier1Upgrade {
-                package,
-                installed,
-                fixed_range,
-                fixed_version,
-                direct,
-            } => {
-                rm.insert("package".into(), JcsValue::String(package));
-                rm.insert("installed".into(), JcsValue::String(installed));
-                rm.insert("fixed_range".into(), JcsValue::String(fixed_range));
+            RemediationAdvice::Tier1Upgrade(u) => {
+                rm.insert("package".into(), JcsValue::String(u.package().to_owned()));
                 rm.insert(
-                    "fixed_version".into(),
-                    opt_str_val(fixed_version.as_deref()),
+                    "installed".into(),
+                    JcsValue::String(u.installed().to_owned()),
                 );
-                rm.insert("direct".into(), JcsValue::Bool(direct));
+                rm.insert(
+                    "fixed_range".into(),
+                    JcsValue::String(u.fixed_range().to_owned()),
+                );
+                rm.insert("fixed_version".into(), opt_str_val(u.fixed_version()));
+                rm.insert("direct".into(), JcsValue::Bool(u.direct()));
             }
             RemediationAdvice::Tier2VerifiedPatch {
                 patch_ref,
@@ -3727,21 +3777,18 @@ fn remediation_to_jcs(item: &RemediationAdvice) -> Result<JcsValue, PolicyError>
     let mut rm = BTreeMap::new();
     rm.insert("tier".into(), int_val(item.tier() as u64)?);
     match item {
-        RemediationAdvice::Tier1Upgrade {
-            package,
-            installed,
-            fixed_range,
-            fixed_version,
-            direct,
-        } => {
-            rm.insert("package".into(), JcsValue::String(package.clone()));
-            rm.insert("installed".into(), JcsValue::String(installed.clone()));
-            rm.insert("fixed_range".into(), JcsValue::String(fixed_range.clone()));
+        RemediationAdvice::Tier1Upgrade(u) => {
+            rm.insert("package".into(), JcsValue::String(u.package().to_owned()));
             rm.insert(
-                "fixed_version".into(),
-                opt_str_val(fixed_version.as_deref()),
+                "installed".into(),
+                JcsValue::String(u.installed().to_owned()),
             );
-            rm.insert("direct".into(), JcsValue::Bool(*direct));
+            rm.insert(
+                "fixed_range".into(),
+                JcsValue::String(u.fixed_range().to_owned()),
+            );
+            rm.insert("fixed_version".into(), opt_str_val(u.fixed_version()));
+            rm.insert("direct".into(), JcsValue::Bool(u.direct()));
         }
         RemediationAdvice::Tier2VerifiedPatch {
             patch_ref,

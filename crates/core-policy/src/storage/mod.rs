@@ -6,4 +6,5 @@ pub mod sqlite_ledger;
 pub use cas::FsArtifactStore;
 pub use sqlite_ledger::{
     RecoveryAction, SealIntentRecord, SqliteLedgerStore, publish_bundle_atomic,
+    publish_bundle_atomic_verified,
 };
