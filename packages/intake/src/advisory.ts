@@ -12,6 +12,16 @@ import { parseStrictIntakeJson, readRegularFileNoFollow } from "./sarif.js";
 
 const DEFAULT_MAX_ADVISORY_BYTES = 4 * 1024 * 1024;
 const IMMUTABLE_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const FIX_REF_SHA_SEG_RE = /^([0-9a-f]{40}|[0-9a-f]{64})(?:\.(?:patch|diff))?$/;
+
+function redactRawUrl(raw: string): string {
+  const q = raw.indexOf("?");
+  const h = raw.indexOf("#");
+  let end = raw.length;
+  if (q !== -1 && q < end) end = q;
+  if (h !== -1 && h < end) end = h;
+  return raw.slice(0, end);
+}
 
 function isHttpOrHttpsUrl(raw: string): boolean {
   const check = validateStrictHttpAuthority(raw);
@@ -37,19 +47,20 @@ function isNumericIpv4Like(host: string): boolean {
   return trimmed.split(".").every((l) => /^(?:\d+|0x[0-9a-f]+)$/i.test(l));
 }
 
-function validateStrictHttpAuthority(
+export function validateStrictHttpAuthority(
   rawUrl: string,
 ): { readonly ok: true; readonly url: URL; readonly isLoopback: boolean } | { readonly ok: false; readonly reason: string } {
+  const safeUrl = redactRawUrl(rawUrl);
   if (
     rawUrl.length === 0 ||
     rawUrl.trim() !== rawUrl ||
     rawUrl.includes("\\") ||
     /[\u0000-\u0020\u007f]/.test(rawUrl)
   ) {
-    return { ok: false, reason: `Malformed URL '${rawUrl}'` };
+    return { ok: false, reason: `Malformed URL '${safeUrl}'` };
   }
   const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)/.exec(rawUrl);
-  if (match === null) return { ok: false, reason: `Malformed URL '${rawUrl}'` };
+  if (match === null) return { ok: false, reason: `Malformed URL '${safeUrl}'` };
   const scheme = (match[1] ?? "").toLowerCase();
   const authority = match[2] ?? "";
   if (scheme !== "http" && scheme !== "https") {
@@ -66,115 +77,167 @@ function validateStrictHttpAuthority(
   let rawHost: string;
   if (authority.startsWith("[")) {
     const closeIdx = authority.indexOf("]");
-    if (closeIdx <= 1) return { ok: false, reason: `Malformed IPv6 host in '${rawUrl}'` };
+    if (closeIdx <= 1) return { ok: false, reason: `Malformed IPv6 host in '${safeUrl}'` };
     rawHost = authority.slice(0, closeIdx + 1);
     const trailing = authority.slice(closeIdx + 1);
     if (trailing.length > 0 && (!trailing.startsWith(":") || !validateStrictPort(trailing.slice(1)))) {
-      return { ok: false, reason: `Invalid port in '${rawUrl}'` };
+      return { ok: false, reason: `Invalid port in '${safeUrl}'` };
     }
     const inner = rawHost.slice(1, -1);
-    if (/^::ffff:/i.test(inner)) {
+    let probeHostname: string;
+    try {
+      probeHostname = new URL(`http://${rawHost}/`).hostname.toLowerCase();
+    } catch {
+      return { ok: false, reason: `Malformed IPv6 host '${rawHost}'` };
+    }
+    const normHost =
+      probeHostname.startsWith("[") && probeHostname.endsWith("]")
+        ? probeHostname.slice(1, -1)
+        : probeHostname;
+    // M6A-09 / P2-11a: reject IPv4-mapped, IPv4-compatible, NAT64 well-known, unspecified [::], and non-canonical [::1].
+    if (/^::ffff:/i.test(inner) || normHost.includes("::ffff:")) {
       return { ok: false, reason: `IPv4-mapped IPv6 host '${rawHost}' rejected` };
     }
-    if (inner !== "::1") {
-      try {
-        const probe = new URL(`http://${rawHost}/`);
-        if (probe.hostname === "[::1]" || probe.hostname === "::1") {
-          return { ok: false, reason: `Non-canonical IPv6 loopback host '${rawHost}' rejected` };
-        }
-      } catch {
-        return { ok: false, reason: `Malformed IPv6 host '${rawHost}'` };
-      }
+    if (normHost === "::") {
+      return { ok: false, reason: `Unspecified IPv6 host '${rawHost}' rejected` };
+    }
+    if (inner !== "::1" && normHost === "::1") {
+      return { ok: false, reason: `Non-canonical IPv6 loopback host '${rawHost}' rejected` };
+    }
+    if (/^::\d+\.\d+\.\d+\.\d+$/.test(inner) || (normHost.startsWith("::") && normHost !== "::1")) {
+      return { ok: false, reason: `IPv4-compatible IPv6 host '${rawHost}' rejected` };
+    }
+    if (normHost.startsWith("64:ff9b:")) {
+      return { ok: false, reason: `NAT64 IPv6 host '${rawHost}' rejected` };
     }
   } else {
-    if (authority.includes("]")) return { ok: false, reason: `Unmatched ']' in '${rawUrl}'` };
+    if (authority.includes("]")) return { ok: false, reason: `Unmatched ']' in '${safeUrl}'` };
     const colonIdx = authority.indexOf(":");
     if (colonIdx !== -1) {
       const portRaw = authority.slice(colonIdx + 1);
       if (portRaw.includes(":") || !validateStrictPort(portRaw)) {
-        return { ok: false, reason: `Invalid port in '${rawUrl}'` };
+        return { ok: false, reason: `Invalid port in '${safeUrl}'` };
       }
       rawHost = authority.slice(0, colonIdx);
     } else {
       rawHost = authority;
     }
-    if (rawHost.length === 0 || !/^[A-Za-z0-9.-]+$/.test(rawHost)) {
-      return { ok: false, reason: `Invalid host characters in '${rawUrl}'` };
+    if (rawHost.length === 0 || rawHost === "." || rawHost.includes("..") || !/^[A-Za-z0-9.-]+$/.test(rawHost)) {
+      return { ok: false, reason: `Invalid host characters in '${safeUrl}'` };
     }
     if (isNumericIpv4Like(rawHost) && !isCanonicalIpv4(rawHost)) {
       return { ok: false, reason: `Non-canonical IPv4 host '${rawHost}' rejected` };
+    }
+    if (rawHost === "0.0.0.0") {
+      return { ok: false, reason: "Unspecified IPv4 host '0.0.0.0' rejected" };
     }
   }
   let url: URL;
   try {
     url = new URL(rawUrl);
   } catch {
-    return { ok: false, reason: `Malformed URL '${rawUrl}'` };
+    return { ok: false, reason: `Malformed URL '${safeUrl}'` };
   }
   if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username !== "" || url.password !== "") {
-    return { ok: false, reason: `Disallowed URL '${rawUrl}'` };
+    return { ok: false, reason: `Disallowed URL '${safeUrl}'` };
   }
   const isLoopback = rawHost === "127.0.0.1" || rawHost === "[::1]" || rawHost.toLowerCase() === "localhost";
+  // M6A-10: forbid plaintext http:// for non-loopback remote destinations.
+  if (!isLoopback && scheme !== "https") {
+    return {
+      ok: false,
+      reason: `Plaintext http:// is forbidden for non-loopback destination '${url.origin}' (https:// required)`,
+    };
+  }
   return { ok: true, url, isLoopback };
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 const HttpUrlSchema = z.string().refine(isHttpOrHttpsUrl, "Must be a strict http/https URL");
 
-const OsvAdvisorySchema = z.strictObject({
-  schema_version: z.string().optional(),
-  id: z.string().min(1),
-  summary: z.string().optional(),
-  details: z.string().optional(),
-  aliases: z.array(z.string()).optional(),
-  affected: z
+const OsvSeveritySchema = z.strictObject({
+  type: z.string().min(1),
+  score: z.string().min(1),
+});
+
+const OsvCreditSchema = z.strictObject({
+  name: z.string().min(1),
+  contact: z.array(HttpUrlSchema).optional(),
+  type: z.string().optional(),
+});
+
+const OsvEcosystemImportsSchema = z.strictObject({
+  imports: z
     .array(
       z.strictObject({
-        package: z
-          .strictObject({
-            name: z.string().min(1),
-            ecosystem: z.string().min(1),
-          })
-          .optional(),
-        versions: z.array(z.string()).optional(),
-        ranges: z
-          .array(
-            z.strictObject({
-              type: z.string(),
-              repo: z.string().optional(),
-              events: z.array(z.record(z.string(), z.string())),
-            }),
-          )
-          .optional(),
-        ecosystem_specific: z
-          .strictObject({
-            imports: z
-              .array(
-                z.strictObject({
-                  path: z.string(),
-                  symbols: z.array(z.string()).optional(),
-                }),
-              )
-              .optional(),
-            affected_functions: z.array(z.string()).optional(),
-          })
-          .optional(),
+        path: z.string(),
+        symbols: z.array(z.string()).optional(),
       }),
     )
     .optional(),
+  affected_functions: z.array(z.string()).optional(),
+});
+
+const OsvAffectedSchema = z.strictObject({
+  package: z
+    .strictObject({
+      name: z.string().min(1),
+      ecosystem: z.string().min(1),
+      purl: z.string().optional(),
+    })
+    .optional(),
+  severity: z.array(OsvSeveritySchema).optional(),
+  versions: z.array(z.string()).optional(),
+  ranges: z
+    .array(
+      z.strictObject({
+        type: z.string().min(1),
+        repo: HttpUrlSchema.optional(),
+        events: z.array(z.record(z.string(), z.string())),
+        database_specific: z.record(z.string(), z.unknown()).optional(),
+      }),
+    )
+    .optional(),
+  ecosystem_specific: z.record(z.string(), z.unknown()).optional(),
+  database_specific: z.record(z.string(), z.unknown()).optional(),
+});
+
+const OsvAdvisorySchema = z.strictObject({
+  schema_version: z.string().optional(),
+  id: z.string().min(1),
+  modified: z.string().optional(),
+  published: z.string().optional(),
+  withdrawn: z.string().optional(),
+  aliases: z.array(z.string()).optional(),
+  related: z.array(z.string()).optional(),
+  summary: z.string().optional(),
+  details: z.string().optional(),
+  severity: z.array(OsvSeveritySchema).optional(),
+  affected: z.array(OsvAffectedSchema).optional(),
   references: z
     .array(
       z.strictObject({
-        type: z.string(),
+        type: z.string().min(1),
         url: HttpUrlSchema,
       }),
     )
     .optional(),
+  credits: z.array(OsvCreditSchema).optional(),
+  database_specific: z.record(z.string(), z.unknown()).optional(),
+  ecosystem_specific: z.record(z.string(), z.unknown()).optional(),
 });
 
 const GhsaAdvisorySchema = z.strictObject({
   ghsa_id: z.string().min(1),
   cve_id: z.string().nullable().optional(),
   summary: z.string().optional(),
+  ecosystem: z
+    .string()
+    .refine((s) => s.trim().length > 0, "ecosystem must not be empty or whitespace")
+    .optional(),
   package_name: z.string().optional(),
   vulnerable_version_range: z.string().optional(),
   first_patched_version: z.string().nullable().optional(),
@@ -184,15 +247,28 @@ const GhsaAdvisorySchema = z.strictObject({
   fix_commit_sha: z.string().optional(),
 });
 
+export interface NormalizedAffectedEntry {
+  readonly package_name: string | null;
+  readonly ecosystem: string | null;
+  readonly versions: readonly string[];
+  readonly fixed_versions: readonly string[];
+  readonly fix_commit_shas: readonly string[];
+}
+
 export interface NormalizedAdvisoryInput {
   readonly trust_level: "UntrustedIntel";
   readonly source_record_digest: string;
   readonly advisory_id: string;
   readonly source_type: "osv" | "ghsa";
+  readonly summary: string | null;
   readonly package_name: string | null;
   readonly installed_version: string | null;
   readonly affected_version: string | null;
   readonly fixed_version: string | null;
+  readonly ecosystems: readonly string[];
+  readonly affected_packages: readonly string[];
+  readonly fixed_versions: readonly string[];
+  readonly affected_entries: readonly NormalizedAffectedEntry[];
   readonly affected_functions: readonly string[];
   readonly affected_imports: readonly string[];
   readonly fix_commit_url: string | null;
@@ -231,27 +307,104 @@ export function parseOsvAdvisory(
     };
   }
   const adv = valid.data;
-  const firstAff = adv.affected?.[0];
-  const affectedFunctions = new Set<string>(firstAff?.ecosystem_specific?.affected_functions ?? []);
+  const affectedFunctions = new Set<string>();
   const affectedImports = new Set<string>();
-  for (const imp of firstAff?.ecosystem_specific?.imports ?? []) {
-    affectedImports.add(imp.path);
-    for (const sym of imp.symbols ?? []) affectedFunctions.add(sym);
-  }
-  let fixedVersion: string | null = null;
-  let fixCommitSha: string | null = null;
-  for (const range of firstAff?.ranges ?? []) {
-    for (const ev of range.events) {
-      if (ev["fixed"] !== undefined) {
-        if (IMMUTABLE_SHA_RE.test(ev["fixed"])) {
-          fixCommitSha = ev["fixed"];
-        } else {
-          fixedVersion = ev["fixed"];
+  const ecosystems = new Set<string>();
+  const affectedPackages = new Set<string>();
+  const allFixedVersions = new Set<string>();
+  const allFixCommitShas = new Set<string>();
+  const affectedEntries: NormalizedAffectedEntry[] = [];
+
+  for (const aff of adv.affected ?? []) {
+    const pkgName = aff.package?.name ?? null;
+    const eco = aff.package?.ecosystem ?? null;
+    if (pkgName !== null) affectedPackages.add(pkgName);
+    if (eco !== null) ecosystems.add(eco);
+
+    const entryFixedVersions = new Set<string>();
+    const entryFixShas = new Set<string>();
+    for (const range of aff.ranges ?? []) {
+      for (const ev of range.events) {
+        const fixedVal = ev["fixed"];
+        if (fixedVal !== undefined) {
+          if (IMMUTABLE_SHA_RE.test(fixedVal)) {
+            entryFixShas.add(fixedVal);
+            allFixCommitShas.add(fixedVal);
+          } else {
+            entryFixedVersions.add(fixedVal);
+            allFixedVersions.add(fixedVal);
+          }
         }
       }
     }
+
+    if (aff.ecosystem_specific !== undefined) {
+      // Extract structured `imports` and `affected_functions` when present, ignoring unrelated ecosystem metadata.
+      const ecoSubset: Record<string, unknown> = {};
+      if ("imports" in aff.ecosystem_specific) {
+        ecoSubset["imports"] = aff.ecosystem_specific["imports"];
+      }
+      if ("affected_functions" in aff.ecosystem_specific) {
+        ecoSubset["affected_functions"] = aff.ecosystem_specific["affected_functions"];
+      }
+      if (Object.keys(ecoSubset).length > 0) {
+        const ecoValid = OsvEcosystemImportsSchema.safeParse(ecoSubset);
+        if (!ecoValid.success) {
+          return {
+            ok: false,
+            error: `Invalid OSV ecosystem_specific metadata: ${ecoValid.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+          };
+        }
+        for (const fn of ecoValid.data.affected_functions ?? []) {
+          affectedFunctions.add(fn);
+        }
+        for (const imp of ecoValid.data.imports ?? []) {
+          affectedImports.add(imp.path);
+          for (const sym of imp.symbols ?? []) affectedFunctions.add(sym);
+        }
+      }
+    }
+
+    affectedEntries.push({
+      package_name: pkgName,
+      ecosystem: eco,
+      versions: [...new Set(aff.versions ?? [])].sort(),
+      fixed_versions: [...entryFixedVersions].sort(),
+      fix_commit_shas: [...entryFixShas].sort(),
+    });
   }
+
+  affectedEntries.sort((a, b) => {
+    const ecoCmp = compareCodeUnits(a.ecosystem ?? "", b.ecosystem ?? "");
+    if (ecoCmp !== 0) return ecoCmp;
+    return compareCodeUnits(a.package_name ?? "", b.package_name ?? "");
+  });
+
+  // M6A-14: prefer the commit SHA pinned directly in the matched fixRef URL; fall back to
+  // affected[] range SHAs only when unambiguous (single unique SHA across entries).
   const fixRef = adv.references?.find((r) => r.type === "FIX")?.url ?? null;
+  let fixCommitSha: string | null = null;
+  if (fixRef !== null) {
+    try {
+      const segs = new URL(fixRef).pathname.split("/").filter((s) => s.length > 0);
+      for (const seg of segs) {
+        const matched = FIX_REF_SHA_SEG_RE.exec(seg);
+        if (matched?.[1] !== undefined) {
+          fixCommitSha = matched[1];
+          break;
+        }
+      }
+    } catch {
+      // Invalid URL already filtered by HttpUrlSchema.
+    }
+  }
+  if (fixCommitSha === null && allFixCommitShas.size === 1) {
+    fixCommitSha = [...allFixCommitShas][0] ?? null;
+  }
+  const sortedFixedVersions = [...allFixedVersions].sort(compareCodeUnits);
+  const sortedPackages = [...affectedPackages].sort(compareCodeUnits);
+  const sortedEcosystems = [...ecosystems].sort(compareCodeUnits);
+  const firstAff = adv.affected?.[0];
   const hasTier1 = affectedFunctions.size > 0 || affectedImports.size > 0;
   return {
     ok: true,
@@ -260,12 +413,17 @@ export function parseOsvAdvisory(
       source_record_digest: createHash("sha256").update(rawText, "utf8").digest("hex"),
       advisory_id: adv.id,
       source_type: "osv",
-      package_name: firstAff?.package?.name ?? null,
+      summary: adv.summary ?? null,
+      package_name: firstAff?.package?.name ?? sortedPackages[0] ?? null,
       installed_version: options?.installedVersion ?? null,
       affected_version: firstAff?.versions?.[0] ?? null,
-      fixed_version: fixedVersion,
-      affected_functions: [...affectedFunctions].sort(),
-      affected_imports: [...affectedImports].sort(),
+      fixed_version: sortedFixedVersions[0] ?? null,
+      ecosystems: sortedEcosystems,
+      affected_packages: sortedPackages,
+      fixed_versions: sortedFixedVersions,
+      affected_entries: affectedEntries,
+      affected_functions: [...affectedFunctions].sort(compareCodeUnits),
+      affected_imports: [...affectedImports].sort(compareCodeUnits),
       fix_commit_url: fixRef,
       fix_commit_sha: fixCommitSha,
       remote_fix_ref_required: !hasTier1 && fixRef !== null,
@@ -303,10 +461,33 @@ export function parseGhsaAdvisory(
       source_record_digest: createHash("sha256").update(rawText, "utf8").digest("hex"),
       advisory_id: adv.ghsa_id,
       source_type: "ghsa",
+      summary: adv.summary ?? null,
       package_name: adv.package_name ?? null,
       installed_version: options?.installedVersion ?? null,
       affected_version: adv.vulnerable_version_range ?? null,
       fixed_version: adv.first_patched_version ?? null,
+      ecosystems: adv.ecosystem !== undefined ? [adv.ecosystem] : [],
+      affected_packages: adv.package_name !== undefined ? [adv.package_name] : [],
+      fixed_versions:
+        adv.first_patched_version !== undefined && adv.first_patched_version !== null
+          ? [adv.first_patched_version]
+          : [],
+      affected_entries:
+        adv.package_name !== undefined
+          ? [
+              {
+                package_name: adv.package_name,
+                ecosystem: adv.ecosystem ?? null,
+                versions:
+                  adv.vulnerable_version_range !== undefined ? [adv.vulnerable_version_range] : [],
+                fixed_versions:
+                  adv.first_patched_version !== undefined && adv.first_patched_version !== null
+                    ? [adv.first_patched_version]
+                    : [],
+                fix_commit_shas: fixSha !== null ? [fixSha] : [],
+              },
+            ]
+          : [],
       affected_functions: funcs,
       affected_imports: imps,
       fix_commit_url: fixUrl,

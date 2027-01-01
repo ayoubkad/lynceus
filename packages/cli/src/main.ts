@@ -15,6 +15,10 @@ const ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "cve",
     "source",
     "advisory-file",
+    "advisory-id",
+    "advisory-base-url",
+    "allowed-fix-origin",
+    "allow-tier3-guidance",
     "config-dir",
     "static-only",
     "local-only",
@@ -27,6 +31,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "rev",
     "mcp-pins",
     "mcp-declarations",
+    "allow-tier3-guidance",
     "config-dir",
     "static-only",
     "local-only",
@@ -99,8 +104,8 @@ async function main(argv: readonly string[]): Promise<number> {
         "Lynceus v0.1 CLI",
         "Commands:",
         "  init          [--config-dir <dir>] [--state-dir <dir>]",
-        "  verify        --repo <path> --rev <rev> (--sarif <file> | --cve <id> | --source <osv|ghsa> --advisory-file <file>) [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown|sarif>]",
-        "  scan-ai       --repo <path> --rev <rev> [--mcp-pins <file>] [--mcp-declarations <file>] [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown>]",
+        "  verify        --repo <path> --rev <rev> (--sarif <file> | --cve <id> | --source <osv|ghsa> (--advisory-file <file> | --advisory-id <id>)) [--advisory-base-url <url>] [--allowed-fix-origin <origin>] [--allow-tier3-guidance] [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown|sarif>]",
+        "  scan-ai       --repo <path> --rev <rev> [--mcp-pins <file>] [--mcp-declarations <file>] [--allow-tier3-guidance] [--config-dir <dir>] [--static-only] [--local-only] [--resume-attempt <id>] [--out-dir <dir>] [--format <json|markdown>]",
         "  verify-bundle --bundle <dir> --trust-policy <file> [--expected-attempt <id>] [--expected-candidate <id>] [--expected-rev <sha>] [--expected-bundle-digest <sha256>]",
         "",
       ].join("\n"),
@@ -132,6 +137,9 @@ async function main(argv: readonly string[]): Promise<number> {
       const sarifPath = getStringFlag(flags, "sarif");
       const cveId = getStringFlag(flags, "cve");
       const advisoryFile = getStringFlag(flags, "advisory-file");
+      const advisoryId = getStringFlag(flags, "advisory-id");
+      const advisoryBaseUrl = getStringFlag(flags, "advisory-base-url");
+      const allowedFixOrigin = getStringFlag(flags, "allowed-fix-origin");
       const resumeAttemptId = getStringFlag(flags, "resume-attempt");
       const sourceRaw = getStringFlag(flags, "source");
       const source =
@@ -142,9 +150,15 @@ async function main(argv: readonly string[]): Promise<number> {
       if (advisoryFile !== undefined && source === undefined) {
         throw new Error("--advisory-file requires --source <osv|ghsa>");
       }
-      if (source !== undefined && advisoryFile === undefined && cveId === undefined && sarifPath === undefined) {
+      if (advisoryId !== undefined && source === undefined) {
+        throw new Error("--advisory-id requires --source <osv|ghsa>");
+      }
+      if (advisoryFile !== undefined && advisoryId !== undefined) {
+        throw new Error("Pass either --advisory-file or --advisory-id, not both");
+      }
+      if (source !== undefined && advisoryFile === undefined && advisoryId === undefined && cveId === undefined && sarifPath === undefined) {
         throw new Error(
-          `Live remote --source '${source}' HTTP intake is planned for v0.1.1; pass --advisory-file <file> with --source ${source} (or use --sarif / --cve)`,
+          `--source '${source}' requires --advisory-file <file> or --advisory-id <id>`,
         );
       }
       const formatRaw = getStringFlag(flags, "format") ?? "json";
@@ -160,8 +174,12 @@ async function main(argv: readonly string[]): Promise<number> {
         ...(sarifPath !== undefined ? { sarifPath } : {}),
         ...(cveId !== undefined ? { cveId } : {}),
         ...(advisoryFile !== undefined ? { advisoryFile } : {}),
+        ...(advisoryId !== undefined ? { advisoryId } : {}),
+        ...(advisoryBaseUrl !== undefined ? { advisoryBaseUrl } : {}),
+        ...(allowedFixOrigin !== undefined ? { allowedFixOrigins: [allowedFixOrigin] } : {}),
         ...(source !== undefined ? { source } : {}),
         ...(resumeAttemptId !== undefined ? { resumeAttemptId } : {}),
+        allowTier3Guidance: flags.get("allow-tier3-guidance") === true,
         staticOnly: flags.get("static-only") === true,
         localOnly: flags.get("local-only") === true,
         ...(outDir !== undefined ? { outDir } : {}),
@@ -190,6 +208,7 @@ async function main(argv: readonly string[]): Promise<number> {
         ...(mcpPinsPath !== undefined ? { mcpPinsPath } : {}),
         ...(mcpDeclarationsPath !== undefined ? { mcpDeclarationsPath } : {}),
         ...(resumeAttemptId !== undefined ? { resumeAttemptId } : {}),
+        allowTier3Guidance: flags.get("allow-tier3-guidance") === true,
         staticOnly: flags.get("static-only") === true,
         localOnly: flags.get("local-only") === true,
         format: formatRaw,

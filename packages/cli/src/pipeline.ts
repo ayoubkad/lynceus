@@ -17,9 +17,13 @@ import {
   type Sha256Digest,
 } from "@lynceus/agent-runtime";
 import {
+  fetchAuthorizedFixCommit,
   loadLocalAdvisoryFile,
   loadSarifFile,
+  parseGhsaAdvisory,
+  parseOsvAdvisory,
   readRegularFileNoFollow,
+  type NormalizedAdvisoryInput,
   type NormalizedSarifDocument,
 } from "@lynceus/intake";
 import {
@@ -28,7 +32,9 @@ import {
   type DestinationConfig,
   type PayloadRedactor,
 } from "@lynceus/model-transport";
+import { z } from "zod";
 import { loadOperatorConfig, TrustPolicyFileSchema, type TrustPolicyFile } from "./config.js";
+import { createAuthorizedIntakeHttpPort, validateIntakeDestinationUrl } from "./intake-http.js";
 import { loadCoreNapiAddon, type PolicyEngineBridgeHandle } from "./native.js";
 import {
   exportVerifiedBundleDirectory,
@@ -99,7 +105,273 @@ interface DecisionOutputJson {
 
 const MAX_MCP_DECLARATIONS_BYTES = 4 * 1024 * 1024;
 const MAX_TRUST_POLICY_BYTES = 1024 * 1024;
+const MAX_ADVISORY_FETCH_BYTES = 4 * 1024 * 1024;
 const MAX_U32_TOKENS = 4_294_967_295;
+const ADVISORY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+const FixDiffJsonSchema = z.strictObject({
+  logical_path: z.string().min(1),
+  before_source: z.string(),
+  after_source: z.string(),
+  expected_version: z.string().optional(),
+});
+
+interface ResolvedDepEntry {
+  readonly ecosystem: string;
+  readonly name: string;
+  readonly version: string;
+  readonly source_file: string;
+  readonly direct: boolean;
+}
+
+function normalizePkgForLookup(ecosystem: string, raw: string): string {
+  const trimmed = raw.trim();
+  if (ecosystem.toLowerCase() === "pypi") {
+    // M6A-15h: match Rust PEP 503 normalization (strip leading/trailing separators too).
+    return trimmed
+      .toLowerCase()
+      .replace(/[._-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+  }
+  return trimmed.toLowerCase();
+}
+
+const SEMVER_STRICT_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const PEP440_STRICT_RE =
+  /^(?:(0|[1-9]\d*)!)?((?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))+)(?:[._-]?(alpha|beta|preview|pre|rc|a|b|c)[._-]?(0|[1-9]\d*)?)?(?:-(0|[1-9]\d*)|[._-]?(post|rev|r)[._-]?(0|[1-9]\d*)?)?(?:[._-]?(dev)[._-]?(0|[1-9]\d*)?)?(?:\+[0-9A-Za-z._-]+)?$/i;
+
+function isPypiEcosystem(ecosystem: string): boolean {
+  return ecosystem.trim().toLowerCase() === "pypi";
+}
+
+type ParsedComparableVersion =
+  | {
+      readonly kind: "semver";
+      readonly release: readonly [bigint, bigint, bigint];
+      readonly pre: readonly string[] | null;
+    }
+  | {
+      readonly kind: "pep440";
+      readonly epoch: bigint;
+      readonly release: readonly bigint[];
+      readonly pre: readonly [number, bigint] | null;
+      readonly post: bigint | null;
+      readonly dev: bigint | null;
+    };
+
+function parseSemverVersion(raw: string): ParsedComparableVersion | null {
+  const m = SEMVER_STRICT_RE.exec(raw);
+  if (m === null) return null;
+  const [, maj, min, pat, preStr] = m;
+  if (maj === undefined || min === undefined || pat === undefined) return null;
+  return {
+    kind: "semver",
+    release: [BigInt(maj), BigInt(min), BigInt(pat)],
+    pre: preStr !== undefined ? preStr.split(".") : null,
+  };
+}
+
+function parsePep440Version(raw: string): ParsedComparableVersion | null {
+  const m = PEP440_STRICT_RE.exec(raw);
+  if (m === null) return null;
+  const epoch = m[1] !== undefined ? BigInt(m[1]) : 0n;
+  const relStr = m[2];
+  if (relStr === undefined) return null;
+  const release = relStr.split(".").map((s) => BigInt(s));
+  const preTag = m[3]?.toLowerCase();
+  const preNum = m[4] !== undefined ? BigInt(m[4]) : 0n;
+  let pre: readonly [number, bigint] | null = null;
+  if (preTag !== undefined) {
+    const rank =
+      preTag === "a" || preTag === "alpha"
+        ? 0
+        : preTag === "b" || preTag === "beta"
+          ? 1
+          : 2;
+    pre = [rank, preNum];
+  }
+  const post =
+    m[5] !== undefined
+      ? BigInt(m[5])
+      : m[7] !== undefined
+        ? BigInt(m[7])
+        : m[6] !== undefined
+          ? 0n
+          : null;
+  const dev = m[9] !== undefined ? BigInt(m[9]) : m[8] !== undefined ? 0n : null;
+  return { kind: "pep440", epoch, release, pre, post, dev };
+}
+
+function parseComparableVersion(raw: string, ecosystem: string): ParsedComparableVersion | null {
+  // P2-04: PyPI MUST parse exclusively as PEP 440 (never run SemVer regex first).
+  if (isPypiEcosystem(ecosystem)) {
+    return parsePep440Version(raw);
+  }
+  return parseSemverVersion(raw);
+}
+
+function compareBigInt(a: bigint, b: bigint): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareSemverPre(a: readonly string[] | null, b: readonly string[] | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  const max = Math.max(a.length, b.length);
+  for (let i = 0; i < max; i += 1) {
+    const ai = a[i];
+    const bi = b[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const cmp = compareBigInt(BigInt(ai), BigInt(bi));
+      if (cmp !== 0) return cmp;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else if (ai !== bi) {
+      return ai < bi ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/** Ecosystem-aware BigInt SemVer 2.0.0 / PEP 440 comparison returning -1, 0, 1, or null if unparseable. */
+function comparePackageVersions(aRaw: string, bRaw: string, ecosystem: string): number | null {
+  const a = parseComparableVersion(aRaw, ecosystem);
+  const b = parseComparableVersion(bRaw, ecosystem);
+  if (a === null || b === null || a.kind !== b.kind) return null;
+  if (a.kind === "semver" && b.kind === "semver") {
+    for (let i = 0; i < 3; i += 1) {
+      const cmp = compareBigInt(a.release[i] ?? 0n, b.release[i] ?? 0n);
+      if (cmp !== 0) return cmp;
+    }
+    return compareSemverPre(a.pre, b.pre);
+  }
+  if (a.kind !== "pep440" || b.kind !== "pep440") return null;
+  const epochCmp = compareBigInt(a.epoch, b.epoch);
+  if (epochCmp !== 0) return epochCmp;
+  const maxLen = Math.max(a.release.length, b.release.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const cmp = compareBigInt(a.release[i] ?? 0n, b.release[i] ?? 0n);
+    if (cmp !== 0) return cmp;
+  }
+  // PEP 440 stage ordering: pure dev < pre (optional .dev) < final < post (optional .dev)
+  const stage = (v: Extract<ParsedComparableVersion, { kind: "pep440" }>): number => {
+    if (v.dev !== null && v.pre === null && v.post === null) return 0;
+    if (v.pre !== null) return 1;
+    if (v.post !== null) return 3;
+    return 2;
+  };
+  const sa = stage(a);
+  const sb = stage(b);
+  if (sa !== sb) return sa < sb ? -1 : 1;
+  if (sa === 0 && a.dev !== null && b.dev !== null) {
+    return compareBigInt(a.dev, b.dev);
+  }
+  if (sa === 1 && a.pre !== null && b.pre !== null) {
+    if (a.pre[0] !== b.pre[0]) return a.pre[0] < b.pre[0] ? -1 : 1;
+    const preNumCmp = compareBigInt(a.pre[1], b.pre[1]);
+    if (preNumCmp !== 0) return preNumCmp;
+    // P2-C: PEP 440 pre-release post suffix sorts null < postN before dev suffix (devN < null).
+    if (a.post !== null && b.post === null) return 1;
+    if (a.post === null && b.post !== null) return -1;
+    if (a.post !== null && b.post !== null) {
+      const postCmp = compareBigInt(a.post, b.post);
+      if (postCmp !== 0) return postCmp;
+    }
+  }
+  if (sa === 3 && a.post !== null && b.post !== null) {
+    const postCmp = compareBigInt(a.post, b.post);
+    if (postCmp !== 0) return postCmp;
+  }
+  if (a.dev !== null && b.dev === null) return -1;
+  if (a.dev === null && b.dev !== null) return 1;
+  if (a.dev !== null && b.dev !== null) return compareBigInt(a.dev, b.dev);
+  return 0;
+}
+
+function isStrictTier1Package(name: string): boolean {
+  if (name.length === 0 || name.length > 128) return false;
+  if (name.startsWith("@")) {
+    const parts = name.slice(1).split("/");
+    if (parts.length !== 2) return false;
+    const segRe = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
+    const [scope, pkg] = parts;
+    return (
+      scope !== undefined &&
+      pkg !== undefined &&
+      !scope.includes("..") &&
+      !pkg.includes("..") &&
+      segRe.test(scope) &&
+      segRe.test(pkg)
+    );
+  }
+  if (name.includes("..")) return false;
+  return /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(name);
+}
+
+function isStrictTier1Version(ver: string, ecosystem: string): boolean {
+  if (ver.length === 0 || ver.length > 128 || /[\s\u0000-\u001f\u007f]/.test(ver)) {
+    return false;
+  }
+  return isPypiEcosystem(ecosystem) ? PEP440_STRICT_RE.test(ver) : SEMVER_STRICT_RE.test(ver);
+}
+
+function defaultAdvisoryBaseUrl(source: "osv" | "ghsa"): string {
+  return source === "osv" ? "https://api.osv.dev/v1/vulns" : "https://api.github.com/advisories";
+}
+
+function buildAdvisoryFetchUrl(baseUrl: string, advisoryId: string): string {
+  if (!ADVISORY_ID_RE.test(advisoryId) || advisoryId === "." || advisoryId.includes("..")) {
+    throw new Error(`Invalid --advisory-id '${advisoryId}' (allowed: [A-Za-z0-9._-]{1,128}, not '.' or '..')`);
+  }
+  const check = validateIntakeDestinationUrl(baseUrl);
+  if (!check.ok) {
+    throw new Error(`Invalid --advisory-base-url: ${check.reason}`);
+  }
+  if (
+    baseUrl.includes("?") ||
+    baseUrl.includes("#") ||
+    check.url.search !== "" ||
+    check.url.hash !== ""
+  ) {
+    throw new Error("Invalid --advisory-base-url: query strings and fragments are forbidden");
+  }
+  const baseStr = check.url.toString().replace(/\/+$/, "");
+  return `${baseStr}/${encodeURIComponent(advisoryId)}`;
+}
+
+function loadResolvedDepsFromInventory(rawInventoryJson: string): readonly ResolvedDepEntry[] {
+  try {
+    const obj = JSON.parse(rawInventoryJson) as { resolved_dependencies?: unknown };
+    if (!Array.isArray(obj.resolved_dependencies)) return [];
+    const out: ResolvedDepEntry[] = [];
+    for (const item of obj.resolved_dependencies) {
+      if (item === null || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (
+        typeof rec["ecosystem"] === "string" &&
+        typeof rec["name"] === "string" &&
+        typeof rec["version"] === "string"
+      ) {
+        out.push({
+          ecosystem: rec["ecosystem"],
+          name: rec["name"],
+          version: rec["version"],
+          source_file: typeof rec["source_file"] === "string" ? rec["source_file"] : "",
+          direct: rec["direct"] === true,
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
 
 export interface PipelineModelProviderConfig {
   readonly destinations: ReadonlyMap<string, DestinationConfig>;
@@ -119,6 +391,10 @@ export interface PipelineVerifyOptions {
   readonly sarifPath?: string;
   readonly cveId?: string;
   readonly advisoryFile?: string;
+  readonly advisoryId?: string;
+  readonly advisoryBaseUrl?: string;
+  readonly allowedFixOrigins?: readonly string[];
+  readonly allowTier3Guidance?: boolean;
   readonly source?: "osv" | "ghsa";
   readonly staticOnly: boolean;
   readonly localOnly: boolean;
@@ -131,6 +407,8 @@ export interface PipelineVerifyOptions {
   readonly resumeAttemptId?: string;
   readonly sandboxEnabled?: boolean;
   readonly modelProvider?: PipelineModelProviderConfig;
+  readonly intakeFetchImpl?: typeof globalThis.fetch;
+  readonly intakeEnv?: Readonly<Record<string, string | undefined>>;
 }
 
 /** Extracts raw element JSON slices from a validated top-level array (or returns `[raw]`). */
@@ -226,6 +504,7 @@ interface CandidateWorkItem {
   readonly source_record_digest: string;
   readonly sarif_key?: string;
   readonly summary_text?: string;
+  readonly advisory?: NormalizedAdvisoryInput;
   readonly extra_caveats: readonly {
     readonly code: string;
     readonly subject: string;
@@ -272,6 +551,9 @@ function executeCandidatePipeline(params: {
   readonly item: CandidateWorkItem;
   readonly config: ReturnType<typeof loadOperatorConfig>["config"];
   readonly trustPolicy: TrustPolicyFile;
+  readonly trustPolicyRawJson: string;
+  readonly resolvedDeps: readonly ResolvedDepEntry[];
+  readonly allowTier3Guidance: boolean;
   readonly ledgerPath: string;
   readonly casRoot: string;
   readonly outDir: string | undefined;
@@ -289,6 +571,9 @@ function executeCandidatePipeline(params: {
     item,
     config,
     trustPolicy,
+    trustPolicyRawJson,
+    resolvedDeps,
+    allowTier3Guidance,
     ledgerPath,
     casRoot,
     outDir,
@@ -437,18 +722,15 @@ function executeCandidatePipeline(params: {
     evidence_id: string;
     detail: string;
   }> = [];
-  if (item.extra_caveats.length > 0) {
-    const caveatArtId = `caveat-ev-${cand.candidate_id}`;
-    addExtraArtifact(caveatArtId, "StaticEvidence", JSON.stringify(item.extra_caveats), ["UntrustedIntel"]);
-    for (const c of item.extra_caveats) {
-      caveats.push({
-        code: c.code,
-        subject: c.subject,
-        evidence_id: caveatArtId,
-        detail: c.detail,
-      });
-    }
-  }
+  const rawCaveatEntries: Array<{
+    readonly code: string;
+    readonly subject: string;
+    readonly detail: string;
+  }> = item.extra_caveats.map((c) => ({
+    code: c.code,
+    subject: c.subject,
+    detail: c.detail,
+  }));
 
   const incidents = [...new Set([...mcpIncidents, ...extraIncidents])].sort();
   const obligations =
@@ -463,30 +745,206 @@ function executeCandidatePipeline(params: {
         ]
       : [];
 
-  // 6. Run pure deterministic `core-policy::PureDecisionEngine` via `core-napi`.
-  const decisionInputJson = JSON.stringify({
-    attempt_id: attemptId,
-    candidate_id: cand.candidate_id,
-    repo_revision: cand.repo_revision,
-    base_tree_digest: cand.base_tree_digest,
-    scope_digest: cand.base_tree_digest,
-    target_resolution: cand.target_resolution,
-    target_symbol_id: cand.target?.opaque_symbol_id ?? null,
-    policy: config.policy,
-    coverage: covEval.coverage_report,
-    facts,
-    obligations,
-    incidents,
-    static_only: staticOnly,
-    mitigation: null,
-    frozen_base_assessment: null,
-    patch_status: "NotRequested",
-    fix_comparison: null,
-    remediation: [],
-    caveats,
-    uncertainty_reasons: [],
-  });
-  const decision = JSON.parse(policy.evaluateDecision(decisionInputJson)) as DecisionOutputJson;
+  // 6. Run pure deterministic `core-policy::PureDecisionEngine` via `core-napi` first with empty
+  //    remediation so `remediation[]` can never influence the base verdict (§11.2).
+  const makeDecisionInput = (
+    curRemediation: readonly Record<string, unknown>[],
+    curCaveats: readonly { code: string; subject: string; evidence_id: string; detail: string }[],
+  ): string =>
+    JSON.stringify({
+      attempt_id: attemptId,
+      candidate_id: cand.candidate_id,
+      repo_revision: cand.repo_revision,
+      base_tree_digest: cand.base_tree_digest,
+      scope_digest: cand.base_tree_digest,
+      target_resolution: cand.target_resolution,
+      target_symbol_id: cand.target?.opaque_symbol_id ?? null,
+      policy: config.policy,
+      coverage: covEval.coverage_report,
+      facts,
+      obligations,
+      incidents,
+      static_only: staticOnly,
+      mitigation: null,
+      frozen_base_assessment: null,
+      patch_status: "NotRequested",
+      fix_comparison: null,
+      remediation: curRemediation,
+      caveats: curCaveats,
+      uncertainty_reasons: [],
+    });
+
+  const buildCaveatsPayload = (
+    entries: ReadonlyArray<{ code: string; subject: string; detail: string }>,
+  ): Array<{ code: string; subject: string; evidence_id: string; detail: string }> => {
+    if (entries.length === 0) return [];
+    const caveatArtId = `caveat-ev-${cand.candidate_id}`;
+    const idx = extraArtifacts.findIndex((a) => a.id === caveatArtId);
+    const content = JSON.stringify(entries);
+    if (idx >= 0) {
+      extraArtifacts[idx] = { id: caveatArtId, kind: "StaticEvidence", content_utf8: content, origins: ["UntrustedIntel"] };
+    } else {
+      addExtraArtifact(caveatArtId, "StaticEvidence", content, ["UntrustedIntel"]);
+    }
+    return entries.map((c) => ({
+      code: c.code,
+      subject: c.subject,
+      evidence_id: caveatArtId,
+      detail: c.detail,
+    }));
+  };
+
+  let decision = JSON.parse(
+    policy.evaluateDecision(makeDecisionInput([], buildCaveatsPayload(rawCaveatEntries))),
+  ) as DecisionOutputJson;
+
+  // 6b. Construct signed Tier 1 & opt-in Tier 3 remediation[] for non-Dismissed* advisories (D8, W-C).
+  //     Tier 2 (`Tier2VerifiedPatch`) is NEVER emitted in static-only mode (bound to M6C `ValidatedFix`).
+  const isDismissed =
+    decision.verdict === "DismissedUnreachable" || decision.verdict === "DismissedMitigated";
+  if (!isDismissed && item.advisory !== undefined) {
+    const adv = item.advisory;
+    let tier1Entry: Record<string, unknown> | null = null;
+    let tier1InvalidReason: string | null = null;
+
+    for (const aff of adv.affected_entries) {
+      if (aff.package_name === null || aff.fixed_versions.length === 0) continue;
+      // M6A-07: require an explicit non-empty ecosystem match; never wildcard across ecosystems.
+      const eco = (aff.ecosystem ?? "").trim();
+      if (eco === "") continue;
+      const normName = normalizePkgForLookup(eco, aff.package_name);
+      const matchingPins = resolvedDeps.filter(
+        (d) =>
+          d.ecosystem.toLowerCase() === eco.toLowerCase() &&
+          normalizePkgForLookup(d.ecosystem, d.name) === normName,
+      );
+      // P2-09b: select the minimal valid fixed_version strictly greater than installed.
+      let bestMatch: { readonly pin: ResolvedDepEntry; readonly fixedVersion: string } | null = null;
+      for (const candidateFixedVer of aff.fixed_versions) {
+        if (!isStrictTier1Package(normName) || !isStrictTier1Version(candidateFixedVer, eco)) {
+          tier1InvalidReason = "Advisory package or fixed version failed strict SemVer/PEP 440 grammar (W-C)";
+          continue;
+        }
+        if (matchingPins.length === 0) {
+          if (tier1InvalidReason === null) {
+            tier1InvalidReason = "Affected package has no exact pinned version in lockfile";
+          }
+          continue;
+        }
+        // M6A-06 / P2-04: inspect all matching pins using ecosystem-aware BigInt comparison.
+        for (const pin of matchingPins) {
+          if (!isStrictTier1Version(pin.version, eco)) {
+            tier1InvalidReason = "Installed lockfile version failed strict SemVer/PEP 440 grammar (W-C)";
+            continue;
+          }
+          const cmp = comparePackageVersions(pin.version, candidateFixedVer, eco);
+          if (cmp === null) {
+            tier1InvalidReason = "Unable to compare installed and fixed versions strictly (W-C)";
+            continue;
+          }
+          if (cmp >= 0) continue;
+          if (bestMatch === null) {
+            bestMatch = { pin, fixedVersion: candidateFixedVer };
+            continue;
+          }
+          const fixCmp = comparePackageVersions(candidateFixedVer, bestMatch.fixedVersion, eco);
+          if (fixCmp !== null && fixCmp < 0) {
+            bestMatch = { pin, fixedVersion: candidateFixedVer };
+          } else if (fixCmp === 0 && pin.direct && !bestMatch.pin.direct) {
+            bestMatch = { pin, fixedVersion: candidateFixedVer };
+          } else if (fixCmp === 0 && pin.direct === bestMatch.pin.direct) {
+            const pinCmp = comparePackageVersions(pin.version, bestMatch.pin.version, eco);
+            if (pinCmp !== null && pinCmp < 0) {
+              bestMatch = { pin, fixedVersion: candidateFixedVer };
+            }
+          }
+        }
+      }
+      if (bestMatch !== null) {
+        tier1Entry = {
+          tier: 1,
+          package: normName,
+          installed: bestMatch.pin.version,
+          fixed_range: `>=${bestMatch.fixedVersion}`,
+          fixed_version: bestMatch.fixedVersion,
+          direct: bestMatch.pin.direct,
+        };
+        break;
+      }
+    }
+
+    const candidateRemediation: Record<string, unknown>[] = [];
+    if (tier1Entry !== null) {
+      candidateRemediation.push(tier1Entry);
+    } else if (tier1InvalidReason !== null) {
+      rawCaveatEntries.push({
+        code: "Tier1ValidationFailed",
+        subject: cand.source_id,
+        detail: tier1InvalidReason,
+      });
+    }
+
+    // Opt-in Tier 3 only when no higher-tier remediation applies AND trust-policy permits it.
+    if (candidateRemediation.length === 0 && allowTier3Guidance) {
+      const guidanceRef = `guidance-${cand.candidate_id}`;
+      const rawGuidanceText =
+        adv.summary !== null && adv.summary.length > 0
+          ? adv.summary
+          : `Review advisory ${adv.advisory_id} manually; no validated upgrade version available.`;
+      const redactedGuidance = JSON.parse(policy.redactSecrets(rawGuidanceText, false)) as {
+        redacted_text: string;
+      };
+      const sanitizedGuidance = JSON.parse(
+        policy.sanitizeMarkdownOutput(
+          redactedGuidance.redacted_text,
+          [...config.approved_markdown_hosts],
+          2048,
+        ),
+      ) as { text: string };
+      addExtraArtifact(
+        guidanceRef,
+        "RemediationGuidance",
+        JSON.stringify({
+          label: "Non vérifié, revue requise",
+          unverified: true,
+          review_required: true,
+          advisory_id: adv.advisory_id,
+          guidance: sanitizedGuidance.text,
+        }),
+        ["UntrustedIntel"],
+      );
+      candidateRemediation.push({
+        tier: 3,
+        guidance_ref: guidanceRef,
+      });
+    }
+
+    if (candidateRemediation.length > 0) {
+      const rebuiltCaveats = buildCaveatsPayload(rawCaveatEntries);
+      try {
+        decision = JSON.parse(
+          policy.evaluateDecision(makeDecisionInput(candidateRemediation, rebuiltCaveats)),
+        ) as DecisionOutputJson;
+      } catch {
+        // Fail closed: drop Tier 1 on Rust validation rejection and record caveat (W-C).
+        const withoutTier1 = candidateRemediation.filter((r) => r["tier"] !== 1);
+        if (candidateRemediation.some((r) => r["tier"] === 1)) {
+          rawCaveatEntries.push({
+            code: "Tier1ValidationFailed",
+            subject: cand.source_id,
+            detail: "Rust policy engine rejected Tier 1 upgrade fields (W-C)",
+          });
+        }
+        decision = JSON.parse(
+          policy.evaluateDecision(makeDecisionInput(withoutTier1, buildCaveatsPayload(rawCaveatEntries))),
+        ) as DecisionOutputJson;
+      }
+    } else if (rawCaveatEntries.length > caveats.length) {
+      decision = JSON.parse(
+        policy.evaluateDecision(makeDecisionInput([], buildCaveatsPayload(rawCaveatEntries))),
+      ) as DecisionOutputJson;
+    }
+  }
 
   // 7. Deciding -> Sealing (freezing seq & prefix boundary per §10.3).
   ctx = submitFsm(policy, ledgerPath, attemptId, ctx.seq, ctx.state, "DecideNext", {
@@ -573,6 +1031,8 @@ function executeCandidatePipeline(params: {
     sealed_at_rfc3339: nowRfc3339Utc(),
     seal_event_id: `ev-${ctx.seq + 1}-seal`,
     block_event_id: `ev-${ctx.seq + 1}-block`,
+    trust_policy_json: trustPolicyRawJson,
+    allow_unverified_guidance_tier3: allowTier3Guidance,
     bundle: bundleDraft,
     coverage_report: covEval.coverage_report,
     budgets: {
@@ -710,9 +1170,41 @@ export async function runVerifyOrScanAiPipeline(
   }
 
   const addon = loadCoreNapiAddon(opts.nativeAddonPath);
-  const { config, trustPolicy, ledgerPath, casRoot, snapshotRoot } = loadOperatorConfig(opts.configDir);
+  const { config, trustPolicy, trustPolicyPath, ledgerPath, casRoot, snapshotRoot } =
+    loadOperatorConfig(opts.configDir);
+  const trustPolicyFileRes = readRegularFileNoFollow(
+    trustPolicyPath,
+    MAX_TRUST_POLICY_BYTES,
+    "trust-policy.json",
+  );
+  if (!trustPolicyFileRes.ok) {
+    throw new Error(trustPolicyFileRes.error);
+  }
+  const trustPolicyDupCheck = parseJsonRejectDuplicates(
+    trustPolicyFileRes.text,
+    MAX_TRUST_POLICY_BYTES,
+  );
+  if (!trustPolicyDupCheck.ok) {
+    throw new Error(`Invalid trust-policy.json: ${trustPolicyDupCheck.error}`);
+  }
+  const trustPolicyRawJson = trustPolicyFileRes.text;
+
+  // Enforce explicit Tier 3 opt-in and trust-policy authorization upfront (D8).
+  const allowTier3Guidance =
+    opts.allowTier3Guidance === true || config.policy.allow_unverified_guidance_tier3 === true;
+  if (allowTier3Guidance) {
+    const matchedPolicy = trustPolicy.trusted_policies.find(
+      (p) => p.version === config.policy.version && p.digest === config.policy.digest,
+    );
+    if (matchedPolicy === undefined || !matchedPolicy.allow_unverified_guidance_tier3) {
+      throw new Error(
+        "Tier 3 unverified guidance requested (--allow-tier3-guidance) but not authorized by trust-policy.json",
+      );
+    }
+  }
+
   const policy = new addon.PolicyEngineBridge();
-  const summariesDigest = opts.summariesDigestHex ?? sha256Hex("lynceus-default-summaries-v0.1");
+  const summariesDigest = opts.summariesDigestHex ?? policy.builtinSummariesDigest();
   fs.mkdirSync(snapshotRoot, { recursive: true });
 
   // A-12: Wire startup recovery (resumed attempts) and orphan container reconciliation (when sandbox enabled).
@@ -739,11 +1231,110 @@ export async function runVerifyOrScanAiPipeline(
       session.indexAndAnalyze(config.state_dir, summariesDigest),
     ) as { index_digest: string };
     const indexDigest = indexRes.index_digest;
+    const resolvedDeps = loadResolvedDepsFromInventory(session.getIndexInventory());
     const workItems: CandidateWorkItem[] = [];
     const mcpPinChecks: Record<string, unknown>[] = [];
     const mcpIncidents: string[] = [];
     let sourceSarif: NormalizedSarifDocument | null = null;
     let modelCallsMade = 0;
+
+    const allowedFixOrigins = new Set<string>(opts.allowedFixOrigins ?? []);
+    const buildIntakeHttp = (origins?: ReadonlySet<string>) =>
+      createAuthorizedIntakeHttpPort({
+        policy,
+        ...(origins !== undefined ? { allowedOrigins: origins } : {}),
+        ...(opts.intakeFetchImpl !== undefined ? { fetchImpl: opts.intakeFetchImpl } : {}),
+        ...(opts.intakeEnv !== undefined ? { env: opts.intakeEnv } : {}),
+      });
+
+    const ingestAdvisoryAndResolve = async (adv: NormalizedAdvisoryInput): Promise<void> => {
+      let fixDiffPayload: Record<string, unknown> | null = null;
+      let remoteFixRefAllowed = false;
+      const extraCaveats: Array<{
+        code: string;
+        subject: string;
+        evidence_id: string;
+        detail: string;
+      }> = [];
+
+      if (adv.fix_commit_url !== null && adv.remote_fix_ref_required) {
+        const outcome = await fetchAuthorizedFixCommit({
+          url: adv.fix_commit_url,
+          commitSha: adv.fix_commit_sha,
+          localOnly: opts.localOnly,
+          allowedOrigins: allowedFixOrigins,
+          httpPort: buildIntakeHttp(allowedFixOrigins),
+          sessionId: session.sessionId,
+          nonce: `fix-${randomUUID()}`,
+          expiresAtMs: Date.now() + 30_000,
+          maxBytes: MAX_ADVISORY_FETCH_BYTES,
+        });
+        remoteFixRefAllowed = outcome.remote_fix_ref_allowed;
+        if (outcome.status === "fetched") {
+          const parsedDiff = parseJsonRejectDuplicates(outcome.content, MAX_ADVISORY_FETCH_BYTES);
+          if (parsedDiff.ok) {
+            const diffValid = FixDiffJsonSchema.safeParse(parsedDiff.value);
+            if (diffValid.success) {
+              fixDiffPayload = {
+                logical_path: diffValid.data.logical_path,
+                before_source: diffValid.data.before_source,
+                after_source: diffValid.data.after_source,
+                ...(diffValid.data.expected_version !== undefined
+                  ? { expected_version: diffValid.data.expected_version }
+                  : {}),
+              };
+            } else {
+              extraCaveats.push({
+                code: "FixDiffUnparseable",
+                subject: adv.advisory_id,
+                evidence_id: "fix-diff",
+                detail: "Fetched fix commit payload did not match structured FixDiffInput schema",
+              });
+            }
+          } else {
+            extraCaveats.push({
+              code: "FixDiffUnparseable",
+              subject: adv.advisory_id,
+              evidence_id: "fix-diff",
+              detail: "Fetched fix commit payload was not strict JSON FixDiffInput",
+            });
+          }
+        } else {
+          extraCaveats.push({
+            code: "RemoteFixRefBlocked",
+            subject: adv.advisory_id,
+            evidence_id: "fix-ref",
+            detail: outcome.reason,
+          });
+        }
+      }
+
+      const resolved = JSON.parse(
+        session.resolveCveTargets(
+          JSON.stringify({
+            advisory_id: adv.advisory_id,
+            source_type: adv.source_type === "osv" ? "Osv" : "Ghsa",
+            package_name: adv.package_name,
+            installed_version: adv.installed_version,
+            affected_version: adv.affected_version,
+            sarif_location: null,
+            affected_functions: adv.affected_functions,
+            affected_imports: adv.affected_imports,
+            fix_diff: fixDiffPayload,
+            remote_fix_ref_required: adv.remote_fix_ref_required,
+            remote_fix_ref_allowed: remoteFixRefAllowed,
+          }),
+        ),
+      ) as ResolvedCandidateJson[];
+      for (const candidate of resolved) {
+        workItems.push({
+          candidate,
+          source_record_digest: adv.source_record_digest,
+          advisory: adv,
+          extra_caveats: extraCaveats,
+        });
+      }
+    };
 
     if (command === "verify") {
       if (opts.sarifPath !== undefined) {
@@ -792,31 +1383,36 @@ export async function runVerifyOrScanAiPipeline(
         if (!advRes.ok) {
           throw new Error(`Advisory import failed: ${advRes.error}`);
         }
-        const adv = advRes.advisory;
-        const resolved = JSON.parse(
-          session.resolveCveTargets(
-            JSON.stringify({
-              advisory_id: adv.advisory_id,
-              source_type: adv.source_type === "osv" ? "Osv" : "Ghsa",
-              package_name: adv.package_name,
-              installed_version: adv.installed_version,
-              affected_version: adv.affected_version,
-              sarif_location: null,
-              affected_functions: adv.affected_functions,
-              affected_imports: adv.affected_imports,
-              fix_diff: null,
-              remote_fix_ref_required: adv.remote_fix_ref_required,
-              remote_fix_ref_allowed: opts.localOnly ? false : adv.remote_fix_ref_allowed,
-            }),
-          ),
-        ) as ResolvedCandidateJson[];
-        for (const candidate of resolved) {
-          workItems.push({
-            candidate,
-            source_record_digest: adv.source_record_digest,
-            extra_caveats: [],
-          });
+        await ingestAdvisoryAndResolve(advRes.advisory);
+      } else if (opts.advisoryId !== undefined && opts.source !== undefined) {
+        const baseUrl = opts.advisoryBaseUrl ?? defaultAdvisoryBaseUrl(opts.source);
+        const targetUrl = buildAdvisoryFetchUrl(baseUrl, opts.advisoryId);
+        const originCheck = validateIntakeDestinationUrl(targetUrl);
+        if (!originCheck.ok) {
+          throw new Error(`Invalid advisory URL: ${originCheck.reason}`);
         }
+        const httpPort = buildIntakeHttp(new Set([originCheck.url.origin]));
+        const fetched = await httpPort.fetchText({
+          url: targetUrl,
+          method: "GET",
+          localOnly: opts.localOnly,
+          maxBytes: MAX_ADVISORY_FETCH_BYTES,
+          payloadDigestHex: createHash("sha256").update("").digest("hex"),
+          sessionId: session.sessionId,
+          nonce: `adv-${randomUUID()}`,
+          expiresAtMs: Date.now() + 30_000,
+        });
+        if (!fetched.ok) {
+          throw new Error(`Advisory HTTP fetch failed: ${fetched.reason}`);
+        }
+        const parsed =
+          opts.source === "osv"
+            ? parseOsvAdvisory(fetched.body)
+            : parseGhsaAdvisory(fetched.body);
+        if (!parsed.ok) {
+          throw new Error(`Advisory parse failed: ${parsed.error}`);
+        }
+        await ingestAdvisoryAndResolve(parsed.advisory);
       } else if (opts.cveId !== undefined) {
         // Without a local advisory or authorized remote source, surface Tier 3 Missing/Ambiguous cleanly (W-E).
         const resolved = JSON.parse(
@@ -1123,6 +1719,9 @@ export async function runVerifyOrScanAiPipeline(
         item,
         config,
         trustPolicy,
+        trustPolicyRawJson,
+        resolvedDeps,
+        allowTier3Guidance,
         ledgerPath,
         casRoot,
         outDir: opts.outDir,

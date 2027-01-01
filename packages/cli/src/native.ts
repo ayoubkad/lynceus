@@ -78,6 +78,7 @@ export interface PolicyEngineBridgeHandle {
   canonicalJcsSha256(rawJson: string): string;
   verifyLedgerReady(ledgerPath: string): boolean;
   verifyCasArtifact(casRoot: string, digestHex: string, expectedLen: number): boolean;
+  builtinSummariesDigest(): string;
   initOperatorKey(keyPath: string, keyId: string): string;
   loadOperatorPublicKey(keyPath: string, keyId: string): string;
   createAttempt(ledgerPath: string, attemptId: string, maxSealRetries: number): string;

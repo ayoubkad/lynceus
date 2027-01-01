@@ -1132,7 +1132,7 @@ test("A-21b: scripts/copy-native.mjs supports --release flag", () => {
   }
 });
 
-test("A-21d: verify exits non-zero when a candidate fails sealing or has InvalidEvidence", () => {
+test("A-21d: verify exits non-zero when trust-policy blocks sealing (PublicationBlocked)", () => {
   const tmp = createTempDir("lynceus-a21d-");
   try {
     const cfg = path.join(tmp, "cfg");
@@ -1141,7 +1141,7 @@ test("A-21d: verify exits non-zero when a candidate fails sealing or has Invalid
     const rev = createFixturePythonRepo(repo);
     assert.equal(runCli(["init", "--config-dir", cfg]).status, 0);
 
-    // Corrupt trusted_policies in trust-policy.json so offline read-back verification fails (InvalidEvidence)!
+    // Stale revocation_state_fresh in trust-policy.json MUST fail closed pre-commit (PublicationBlocked)!
     const tpPath = path.join(cfg, "trust-policy.json");
     const tp = JSON.parse(fs.readFileSync(tpPath, "utf8")) as {
       revocation_state_fresh: boolean;
@@ -1169,13 +1169,18 @@ test("A-21d: verify exits non-zero when a candidate fails sealing or has Invalid
       }),
       "utf8",
     );
+    // Stale revocation_state_fresh in trust-policy.json MUST fail closed BEFORE sealing (M6A real TrustPolicy enforcement)!
     const out = runCli([
       "verify", "--repo", repo, "--rev", rev, "--sarif", sarifPath,
       "--config-dir", cfg, "--static-only", "--local-only",
     ]);
-    assert.equal(out.status, 2, `expected exit code 2 on InvalidEvidence, got ${out.status}: ${out.stdout}`);
-    const parsedOut = JSON.parse(out.stdout) as { results: Array<{ technical_status: string }> };
-    assert.equal(parsedOut.results[0]?.technical_status, "InvalidEvidence");
+    assert.equal(out.status, 2, `expected exit code 2 on stale revocation trust-policy, got ${out.status}: ${out.stdout}`);
+    const parsedOut = JSON.parse(out.stdout) as {
+      results: Array<{ technical_status: string; verdict: string | null; error_reason?: string }>;
+    };
+    assert.equal(parsedOut.results[0]?.technical_status, "PublicationBlocked");
+    assert.equal(parsedOut.results[0]?.verdict, null);
+    assert.match(parsedOut.results[0]?.error_reason ?? "", /stale|revocation/i);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

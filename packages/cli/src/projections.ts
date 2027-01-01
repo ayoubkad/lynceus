@@ -108,7 +108,22 @@ export function renderSanitizedMarkdown(
     }
     lines.push(`- **Remediation entries:** ${r.remediation.length}`);
     for (const rem of r.remediation) {
-      lines.push(`  - Tier ${clean(String(rem["tier"] ?? ""))}: ${clean(JSON.stringify(rem))}`);
+      const tierVal = rem["tier"];
+      if (tierVal === 1) {
+        const pkg = clean(String(rem["package"] ?? ""));
+        const inst = clean(String(rem["installed"] ?? ""));
+        const range = clean(String(rem["fixed_range"] ?? ""));
+        const fixedVer =
+          typeof rem["fixed_version"] === "string" ? clean(rem["fixed_version"]) : "unspecified";
+        lines.push(
+          `  - Tier 1 (deterministic upgrade): ${pkg} ${inst} -> ${fixedVer} (${range})`,
+        );
+      } else if (tierVal === 3) {
+        const ref = clean(String(rem["guidance_ref"] ?? ""));
+        lines.push(`  - Tier 3 (Non vérifié, revue requise): unverified=true ref=${ref}`);
+      } else {
+        lines.push(`  - Tier ${clean(String(tierVal ?? ""))}: ${clean(JSON.stringify(rem))}`);
+      }
     }
     lines.push("");
   }
