@@ -435,6 +435,12 @@ impl PolicyEngineBridge {
             .evaluate_decision(input_json, ledger_path, cas_root)
     }
 
+    /// Returns the RFC 8785 JCS SHA-256 digest of the built-in dependency summary catalog (A3).
+    #[napi]
+    pub fn builtin_summaries_digest(&self) -> String {
+        self.inner.builtin_summaries_digest()
+    }
+
     /// Persists filtered CAS artifacts, freezes transition prefix, signs Ed25519 seal, and commits (§10.3).
     #[napi]
     pub fn seal_and_publish(&self, request_json: String) -> Result<String> {

@@ -3,7 +3,7 @@
 //!
 //! Always delegates final status computation to `core_policy::recompute_coverage_status`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use core_policy::{
     ArtifactId, CertificateKey, CheckResult, CoverageCheck, CoverageIssue, CoverageReport,
@@ -17,8 +17,9 @@ use crate::graph::{
     DataflowSoundness, GraphClosureReport, PathWitness, evaluate_dataflow_soundness,
 };
 use crate::index::IndexSnapshot;
-use crate::profiles::AnalyzerProfile;
+use crate::profiles::{AnalyzerProfile, Language};
 use crate::snapshot::{RepoSession, SnapshotGapKind};
+use crate::summaries::{DependencySummaryCatalog, normalize_package_name};
 
 /// Zero-token static unreachability certificate permitting direct `Analyzing -> Deciding`
 /// with zero LLM tokens and zero sandbox executions (§4.4, A3).
@@ -48,6 +49,8 @@ pub struct IntelCoverageBundle {
     pub analyzers: Vec<AnalyzerProfile>,
     /// Graph digest linking this coverage report to its call graph snapshot.
     pub graph_digest: Sha256Digest,
+    /// Active versioned dependency summaries catalog digest (RFC 8785 JCS SHA-256).
+    pub summaries_digest: Sha256Digest,
     /// Emitted only when target is resolved, coverage is complete, entry inventory is
     /// verified, and exhaustive traversal proves zero paths to target.
     pub unreachability_certificate: Option<StaticUnreachabilityCertificate>,
@@ -86,9 +89,42 @@ pub struct CoverageBuildInput<'a> {
 /// Builds a 7-obligation [`CoverageReport`], delegates status calculation to
 /// `core_policy::recompute_coverage_status`, and issues a [`StaticUnreachabilityCertificate`]
 /// strictly when every §4.4 Zero-Token Static Gate precondition holds.
+///
+/// Uses [`DependencySummaryCatalog::builtin`] ONLY when `input.summaries_digest` matches
+/// the canonical digest of the built-in catalog; mismatched digests fail closed (all external
+/// dependencies remain `Unresolved`).
 pub fn build_coverage_report(
     input: CoverageBuildInput<'_>,
 ) -> Result<IntelCoverageBundle, IntelError> {
+    let builtin = DependencySummaryCatalog::builtin();
+    let catalog = if &input.summaries_digest == builtin.digest() {
+        Some(&builtin)
+    } else {
+        None
+    };
+    build_coverage_report_inner(input, catalog)
+}
+
+/// Same as [`build_coverage_report`], evaluating dependencies against an explicit versioned
+/// [`DependencySummaryCatalog`]. Fails closed if `input.summaries_digest` differs from
+/// `catalog.digest()`.
+pub fn build_coverage_report_with_catalog(
+    input: CoverageBuildInput<'_>,
+    catalog: &DependencySummaryCatalog,
+) -> Result<IntelCoverageBundle, IntelError> {
+    let active = if &input.summaries_digest == catalog.digest() {
+        Some(catalog)
+    } else {
+        None
+    };
+    build_coverage_report_inner(input, active)
+}
+
+fn build_coverage_report_inner(
+    input: CoverageBuildInput<'_>,
+    active_catalog: Option<&DependencySummaryCatalog>,
+) -> Result<IntelCoverageBundle, IntelError> {
+    let summary_digest_out = input.summaries_digest.clone();
     let ev_manifest = ArtifactId::parse(format!(
         "ev-manifest-{}",
         &input.session.base_tree_digest().as_str()[..12]
@@ -234,7 +270,10 @@ pub fn build_coverage_report(
     };
     checks.push(entry_check);
 
-    // Obligation 3: Dependencies inventoried (internal, declared, native extensions).
+    // Obligation 3: Dependencies inventoried (internal, declared, locked, native extensions).
+    // A declared or transitive external dependency is marked `Modeled` ONLY when:
+    // 1. It has an exact pinned version resolved from a parsed lockfile, AND
+    // 2. An explicit matching summary entry exists in the active catalog matching `summaries_digest`.
     let mut dep_gap = false;
     for native in &input.index.inventory.native_extensions {
         dep_gap = true;
@@ -253,15 +292,98 @@ pub fn build_coverage_report(
             evidence_ref: Some(ev_index.clone()),
         });
     }
-    for ext_dep in &input.index.inventory.declared_dependencies {
-        dep_gap = true;
-        dependencies.push(DependencyRecord {
-            id: NonEmptyString::parse(format!("external:{ext_dep}"))?,
-            relevance: Relevance::Unknown,
-            treatment: DependencyTreatment::Unresolved,
-            evidence_ref: None,
-        });
+
+    let mut locked_by_name: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
+    let mut modeled_packages: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut unresolved_packages: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut emitted_dep_ids: BTreeSet<String> = BTreeSet::new();
+
+    for rdep in &input.index.inventory.resolved_dependencies {
+        locked_by_name
+            .entry((rdep.ecosystem.to_ascii_lowercase(), rdep.name.clone()))
+            .or_default()
+            .push(rdep.version.as_str());
     }
+
+    // Check every declared manifest dependency has a lockfile pin AND a matching summary.
+    for decl in &input.index.inventory.declared_dep_records {
+        let key = (decl.ecosystem.to_ascii_lowercase(), decl.name.clone());
+        let Some(versions) = locked_by_name.get(&key) else {
+            let dep_id = format!(
+                "external:{}:{}@{}",
+                decl.ecosystem, decl.name, decl.version_spec
+            );
+            if emitted_dep_ids.insert(dep_id.clone()) {
+                dep_gap = true;
+                unresolved_packages.insert(key);
+                dependencies.push(DependencyRecord {
+                    id: NonEmptyString::parse(dep_id)?,
+                    relevance: Relevance::Unknown,
+                    treatment: DependencyTreatment::Unresolved,
+                    evidence_ref: None,
+                });
+            }
+            continue;
+        };
+        for ver in versions {
+            let dep_id = format!("external:{}:{}@{}", decl.ecosystem, decl.name, ver);
+            if !emitted_dep_ids.insert(dep_id.clone()) {
+                continue;
+            }
+            if active_catalog
+                .and_then(|cat| cat.find_match(&decl.ecosystem, &decl.name, ver))
+                .is_some()
+            {
+                modeled_packages.insert(key.clone());
+                dependencies.push(DependencyRecord {
+                    id: NonEmptyString::parse(dep_id)?,
+                    relevance: Relevance::Relevant,
+                    treatment: DependencyTreatment::Modeled,
+                    evidence_ref: Some(ev_index.clone()),
+                });
+            } else {
+                dep_gap = true;
+                unresolved_packages.insert(key.clone());
+                dependencies.push(DependencyRecord {
+                    id: NonEmptyString::parse(dep_id)?,
+                    relevance: Relevance::Unknown,
+                    treatment: DependencyTreatment::Unresolved,
+                    evidence_ref: None,
+                });
+            }
+        }
+    }
+
+    // Check every locked (including transitive) dependency not already covered by declared records.
+    for rdep in &input.index.inventory.resolved_dependencies {
+        let dep_id = format!("external:{}:{}@{}", rdep.ecosystem, rdep.name, rdep.version);
+        if !emitted_dep_ids.insert(dep_id.clone()) {
+            continue;
+        }
+        let key = (rdep.ecosystem.to_ascii_lowercase(), rdep.name.clone());
+        if active_catalog
+            .and_then(|cat| cat.find_match(&rdep.ecosystem, &rdep.name, &rdep.version))
+            .is_some()
+        {
+            modeled_packages.insert(key);
+            dependencies.push(DependencyRecord {
+                id: NonEmptyString::parse(dep_id)?,
+                relevance: Relevance::Relevant,
+                treatment: DependencyTreatment::Modeled,
+                evidence_ref: Some(ev_index.clone()),
+            });
+        } else {
+            dep_gap = true;
+            unresolved_packages.insert(key);
+            dependencies.push(DependencyRecord {
+                id: NonEmptyString::parse(dep_id)?,
+                relevance: Relevance::Unknown,
+                treatment: DependencyTreatment::Unresolved,
+                evidence_ref: None,
+            });
+        }
+    }
+
     checks.push(CoverageCheck {
         obligation: ObligationKind::Dependencies,
         subject_id: NonEmptyString::parse("dependencies")?,
@@ -274,18 +396,26 @@ pub fn build_coverage_report(
         evidence_refs: vec![ev_manifest.clone(), ev_index.clone()],
         reason: if dep_gap {
             Some(NonEmptyString::parse(
-                "unmodeled external or native dependencies remain unresolved",
+                "unpinned, unsummarized, or native dependencies remain unresolved",
             )?)
         } else {
             None
         },
     });
 
-    // Obligation 4: Symbol/import resolution.
+    // Obligation 4: Symbol/import resolution (external imports covered iff pinned AND summarized).
     let mut unresolved_imports = Vec::new();
     for entry in input.index.modules.values() {
         for imp in &entry.unresolved_imports {
-            unresolved_imports.push((entry.logical_path.as_str(), imp.as_str()));
+            if !is_import_covered_by_summary(
+                imp,
+                entry.language,
+                &modeled_packages,
+                &unresolved_packages,
+                &locked_by_name,
+            ) {
+                unresolved_imports.push((entry.logical_path.as_str(), imp.as_str()));
+            }
         }
     }
     let has_ts_aliases = !input.index.inventory.unresolved_tsconfig_aliases.is_empty();
@@ -492,8 +622,44 @@ pub fn build_coverage_report(
         status,
         analyzers: input.index.analyzer_profiles.clone(),
         graph_digest: input.closure.graph_digest.clone(),
+        summaries_digest: summary_digest_out,
         unreachability_certificate,
     })
+}
+
+fn is_import_covered_by_summary(
+    raw_import: &str,
+    language: Language,
+    modeled_packages: &BTreeSet<(String, String)>,
+    unresolved_packages: &BTreeSet<(String, String)>,
+    locked_by_name: &BTreeMap<(String, String), Vec<&str>>,
+) -> bool {
+    let (eco, pkg_root) = match language {
+        Language::Python => {
+            let root = raw_import.split('.').next().unwrap_or(raw_import);
+            ("pypi".to_owned(), normalize_package_name("PyPI", root))
+        }
+        Language::TypeScript | Language::Tsx => {
+            let root = if raw_import.starts_with('@') {
+                let mut parts = raw_import.split('/');
+                match (parts.next(), parts.next()) {
+                    (Some(scope), Some(name)) => format!("{scope}/{name}"),
+                    _ => raw_import.to_owned(),
+                }
+            } else {
+                raw_import
+                    .split('/')
+                    .next()
+                    .unwrap_or(raw_import)
+                    .to_owned()
+            };
+            ("npm".to_owned(), normalize_package_name("npm", &root))
+        }
+    };
+    let key = (eco, pkg_root);
+    !unresolved_packages.contains(&key)
+        && modeled_packages.contains(&key)
+        && locked_by_name.contains_key(&key)
 }
 
 fn compute_analyzers_digest(profiles: &[AnalyzerProfile]) -> Sha256Digest {

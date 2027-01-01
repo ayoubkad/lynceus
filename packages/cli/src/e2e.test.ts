@@ -670,6 +670,7 @@ test("E2E X-07 & X-09: hard subprocess SIGKILL before final commit leaves 0 visi
           sealed_at_rfc3339: "2026-12-31T17:00:00Z",
           seal_event_id: "ev-final-seal",
           block_event_id: "ev-final-block",
+          trust_policy_json: trustPolicyJson,
           bundle: {
             schema_version: "lynceus-bundle/v3.1",
             attempt_id: attemptId,
@@ -784,6 +785,7 @@ test("E2E X-07 & X-09: hard subprocess SIGKILL before final commit leaves 0 visi
             sealed_at_rfc3339: "2026-12-31T17:00:00Z",
             seal_event_id: "ev-final-seal-dup",
             block_event_id: "ev-final-block-dup",
+            trust_policy_json: trustPolicyJson,
             bundle: JSON.parse(sealed.manifest_json) as unknown,
             coverage_report: covReport,
             budgets: { max_steps: 0, used_steps: 0 },

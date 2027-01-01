@@ -24,14 +24,16 @@ use core_policy::{
     JcsValue, LedgerStore, MitigationEvidence, MitigationStatus, NetworkMethod, NonEmptyString,
     ObligationState, OpaqueSymbolId, Operation, PatchStatus, PipelineState, PolicyGate, PolicySpec,
     PolicyVersion, ProofOrigin, Provenance, PureDecisionEngine, RecoveryAction, RemediationAdvice,
-    Role, SafeJsonInt, SealProvider, SecretRedactor, SessionId, Sha256Digest, SingleUseAuth,
+    Role, SEAL_CANONICALIZATION, SEAL_DOMAIN, SEAL_HASH_ALGORITHM, SEAL_SIGNATURE_ALGORITHM,
+    SafeJsonInt, Seal, SealProvider, SecretRedactor, SessionId, Sha256Digest, SingleUseAuth,
     SingleUseAuthRequest, SourceType, SqliteLedgerStore, TargetResolution, TokenReservation,
     TrustLevel, TrustPolicy, VerdictSubject, VerificationExpectations, VerificationResult,
     attempt_context_to_jcs, decode_coverage_report, decode_decision_input, decode_evidence_bundle,
     decode_transition_envelope, decode_transition_guards, encode_coverage_report,
-    encode_decision_output, encode_seal, parse_artifact_kind_label, parse_strict_json,
-    publish_bundle_atomic_verified, recompute_coverage_status, sanitize_log, sanitize_markdown,
-    sha256_digest, to_jcs_bytes, transition_effect_value, verify_bundle_offline,
+    encode_decision_output, encode_evidence_bundle, encode_seal, encode_transitions_prefix,
+    parse_artifact_kind_label, parse_strict_json, publish_bundle_atomic_verified,
+    recompute_coverage_status, sanitize_log, sanitize_markdown, sha256_digest, to_jcs_bytes,
+    transition_effect_value, verify_bundle_offline,
 };
 use core_sandbox::{
     AuthorizedPatchDiff, BollardContainerEngine, BreakerState, CircuitBreaker, ContainerEngine,
@@ -346,6 +348,23 @@ impl RepoSessionState {
             "unindexed_js_files".into(),
             str_arr(&inv.unindexed_js_files),
         );
+        let mut resolved_arr = Vec::with_capacity(inv.resolved_dependencies.len());
+        for rd in &inv.resolved_dependencies {
+            let mut rm = BTreeMap::new();
+            rm.insert("direct".into(), JcsValue::Bool(rd.direct));
+            rm.insert("ecosystem".into(), JcsValue::String(rd.ecosystem.clone()));
+            rm.insert("name".into(), JcsValue::String(rd.name.clone()));
+            rm.insert(
+                "source_file".into(),
+                JcsValue::String(rd.source_file.clone()),
+            );
+            rm.insert("version".into(), JcsValue::String(rd.version.clone()));
+            resolved_arr.push(JcsValue::Object(rm));
+        }
+        obj.insert(
+            "resolved_dependencies".into(),
+            JcsValue::Array(resolved_arr),
+        );
         obj.insert(
             "unresolved_tsconfig_aliases".into(),
             str_arr(&inv.unresolved_tsconfig_aliases),
@@ -592,6 +611,10 @@ impl RepoSessionState {
                     JcsValue::String(c.proof_reason.clone()),
                 );
                 cm.insert(
+                    "summaries_digest".into(),
+                    JcsValue::String(c.certificate_key.summaries_digest.as_str().into()),
+                );
+                cm.insert(
                     "target_symbol".into(),
                     JcsValue::String(c.target_symbol.as_str().into()),
                 );
@@ -610,6 +633,10 @@ impl RepoSessionState {
         obj.insert(
             "status".into(),
             JcsValue::String(format!("{:?}", bundle.status)),
+        );
+        obj.insert(
+            "summaries_digest".into(),
+            JcsValue::String(bundle.summaries_digest.as_str().into()),
         );
         obj.insert("unreachability_certificate".into(), cert_val);
         obj.insert("unresolved_sites".into(), JcsValue::Array(unres_arr?));
@@ -1458,6 +1485,13 @@ impl PolicyEngineState {
             .map_err(|e| NapiError::new(Status::GenericFailure, format!("UTF-8 error: {e}")))
     }
 
+    pub(crate) fn builtin_summaries_digest(&self) -> String {
+        core_intel::DependencySummaryCatalog::builtin()
+            .digest()
+            .as_str()
+            .to_owned()
+    }
+
     pub(crate) fn seal_and_publish(&self, request_json: String) -> Result<String> {
         let val =
             parse_strict_json(request_json.as_bytes(), MAX_FFI_JSON_BYTES).map_err(to_napi_err)?;
@@ -1652,15 +1686,110 @@ impl PolicyEngineState {
             }
         }
 
-        // A-03: Recompute and verify coverage, references, frozen base, and pure decision matrix
-        // BEFORE writing any artifact to CAS, recording seal_intent, signing, or committing.
+        // Parse REQUIRED real TrustPolicy and optional explicit Tier 3 opt-in flag BEFORE any CAS writes (M6A-01).
+        let explicit_allow_tier3 = match map.get("allow_unverified_guidance_tier3") {
+            None | Some(JcsValue::Null) => None,
+            Some(JcsValue::Bool(b)) => Some(*b),
+            Some(_) => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "allow_unverified_guidance_tier3 must be a boolean",
+                ));
+            }
+        };
+        let tp_raw = match map.get("trust_policy_json") {
+            Some(JcsValue::String(s)) if !s.trim().is_empty() => s,
+            None | Some(JcsValue::Null) => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "missing required field 'trust_policy_json'",
+                ));
+            }
+            Some(JcsValue::String(_)) => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "trust_policy_json must not be empty",
+                ));
+            }
+            Some(_) => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "trust_policy_json must be a JSON string",
+                ));
+            }
+        };
+        let tp = parse_trust_policy_json(tp_raw)?;
+
+        let signer =
+            Ed25519SealProvider::load_key(Path::new(key_path), key_id).map_err(to_napi_err)?;
+
+        if !tp.revocation_state_fresh {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "trust_policy revocation state is stale; refusing to seal",
+            ));
+        }
+        if tp.revoked_key_ids.contains(signer.public_key_id()) {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                format!(
+                    "signing key '{}' is revoked in trust_policy; refusing to seal",
+                    signer.public_key_id().as_str()
+                ),
+            ));
+        }
+        match tp.allowed_keys.get(signer.public_key_id()) {
+            Some(expected_pk) if expected_pk == &signer.public_key_bytes() => {}
+            Some(_) => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "signing key bytes do not match trust_policy allowed_keys",
+                ));
+            }
+            None => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    format!(
+                        "signing key '{}' is not present in trust_policy allowed_keys",
+                        signer.public_key_id().as_str()
+                    ),
+                ));
+            }
+        }
+        let tp_spec = tp
+            .trusted_policies
+            .get(&(bundle.policy_version.clone(), bundle.policy_digest.clone()))
+            .ok_or_else(|| {
+                NapiError::new(
+                    Status::InvalidArg,
+                    "bundle policy (version, digest) is not authorized in trust_policy",
+                )
+            })?
+            .clone();
+        if tp_spec.is_watch_mode {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "watch mode policy is forbidden in v0.1 seal_and_publish",
+            ));
+        }
+        if explicit_allow_tier3 == Some(true) && !tp_spec.allow_unverified_guidance_tier3 {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "allow_unverified_guidance_tier3=true cannot widen trust_policy",
+            ));
+        }
         let policy_spec = PolicySpec {
-            version: bundle.policy_version.clone(),
-            digest: bundle.policy_digest.clone(),
-            max_seal_retries: ctx.max_seal_retries,
-            allow_unverified_guidance_tier3: false,
+            version: tp_spec.version.clone(),
+            digest: tp_spec.digest.clone(),
+            max_seal_retries: tp_spec.max_seal_retries,
+            allow_unverified_guidance_tier3: explicit_allow_tier3
+                .unwrap_or(tp_spec.allow_unverified_guidance_tier3),
             is_watch_mode: false,
         };
+        let trust_policy = tp;
+
+        // A-03: Recompute and verify coverage, references, frozen base, and pure decision matrix
+        // BEFORE writing any artifact to CAS, recording seal_intent, signing, or committing.
         precheck_bundle_before_seal(
             &bundle,
             &cov_report,
@@ -1669,9 +1798,138 @@ impl PolicyEngineState {
             ctx.frozen_base_assessment.as_ref(),
         )?;
 
+        // P2-07: Enforce artifact, seal envelope, and canonical manifest size limits BEFORE
+        // opening CAS or writing any CAS file / SQLite attempt_artifacts row.
+        let min_seal_bytes = encode_seal(&Seal {
+            domain: SEAL_DOMAIN.to_owned(),
+            canonicalization_version: SEAL_CANONICALIZATION.to_owned(),
+            hash_algorithm: SEAL_HASH_ALGORITHM.to_owned(),
+            signature_algorithm: SEAL_SIGNATURE_ALGORITHM.to_owned(),
+            key_id: signer.public_key_id().clone(),
+            sealed_at_rfc3339: sealed_at.clone(),
+            bundle_digest: Sha256Digest::parse("0".repeat(64)).map_err(to_napi_err)?,
+            signature_b64: NonEmptyString::parse("A".repeat(88)).map_err(to_napi_err)?,
+        })
+        .map_err(to_napi_err)?
+        .len();
+        if min_seal_bytes > trust_policy.max_seal_bytes {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                format!(
+                    "SizeLimitExceeded: seal envelope ({min_seal_bytes} bytes) exceeds trust_policy.max_seal_bytes ({})",
+                    trust_policy.max_seal_bytes
+                ),
+            ));
+        }
+
+        let check_artifact_size = |id: &ArtifactId, byte_len: usize| -> Result<()> {
+            if byte_len > trust_policy.max_artifact_bytes {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    format!(
+                        "SizeLimitExceeded: artifact '{}' ({byte_len} bytes) exceeds trust_policy.max_artifact_bytes ({})",
+                        id.as_str(),
+                        trust_policy.max_artifact_bytes
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        let make_preview_rec = |id: ArtifactId,
+                                kind: ArtifactKind,
+                                bytes: &[u8],
+                                origins: Vec<TrustLevel>,
+                                transform_id: &str|
+         -> Result<ArtifactRecord> {
+            check_artifact_size(&id, bytes.len())?;
+            let digest = sha256_digest(bytes);
+            let prov = Provenance::new(
+                origins,
+                Vec::<ArtifactId>::new(),
+                NonEmptyString::parse(transform_id).map_err(to_napi_err)?,
+                NonEmptyString::parse("1.0").map_err(to_napi_err)?,
+            );
+            Ok(ArtifactRecord {
+                id,
+                kind,
+                digest,
+                length: u64::try_from(bytes.len())
+                    .map_err(|_| NapiError::new(Status::InvalidArg, "artifact length overflow"))?,
+                provenance: prov,
+            })
+        };
+
+        let mut preview_artifacts = Vec::with_capacity(prepared_extras.len() + 5);
+        preview_artifacts.push(make_preview_rec(
+            bundle.coverage_report_ref.clone(),
+            ArtifactKind::CoverageReport,
+            &cov_bytes,
+            vec![TrustLevel::UntrustedRepo],
+            "coverage-builder",
+        )?);
+        preview_artifacts.push(make_preview_rec(
+            bundle.budgets_ref.clone(),
+            ArtifactKind::StaticEvidence,
+            &budgets_red.redacted_bytes,
+            Vec::new(),
+            "budget-tracker",
+        )?);
+        if let Some((routing_id, bytes)) = &routing_bytes {
+            preview_artifacts.push(make_preview_rec(
+                routing_id.clone(),
+                ArtifactKind::StaticEvidence,
+                bytes,
+                Vec::new(),
+                "model-router",
+            )?);
+        }
+        if let Some((cert_id, bytes)) = &cert_bytes {
+            preview_artifacts.push(make_preview_rec(
+                cert_id.clone(),
+                ArtifactKind::StaticEvidence,
+                bytes,
+                vec![TrustLevel::UntrustedRepo],
+                "static-gate",
+            )?);
+        }
+        for extra in &prepared_extras {
+            preview_artifacts.push(make_preview_rec(
+                extra.id.clone(),
+                extra.kind,
+                &extra.bytes,
+                extra.origins.clone(),
+                "seal-artifact",
+            )?);
+        }
+        let prefix = ledger
+            .load_transitions_prefix(&bundle.attempt_id, frozen_seq)
+            .map_err(to_napi_err)?;
+        let prefix_bytes = encode_transitions_prefix(&prefix).map_err(to_napi_err)?;
+        preview_artifacts.push(make_preview_rec(
+            bundle.transitions_ref.clone(),
+            ArtifactKind::TransitionPrefix,
+            &prefix_bytes,
+            Vec::new(),
+            "ledger-prefix",
+        )?);
+
+        let mut preview_bundle = bundle.clone();
+        preview_bundle.frozen_seq = frozen_seq;
+        preview_bundle.artifacts = preview_artifacts;
+        let preview_manifest_len = encode_evidence_bundle(&preview_bundle)
+            .map_err(to_napi_err)?
+            .len();
+        if preview_manifest_len > trust_policy.max_manifest_bytes {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                format!(
+                    "SizeLimitExceeded: manifest ({preview_manifest_len} bytes) exceeds trust_policy.max_manifest_bytes ({})",
+                    trust_policy.max_manifest_bytes
+                ),
+            ));
+        }
+
         let mut cas = FsArtifactStore::open(Path::new(cas_root)).map_err(to_napi_err)?;
-        let signer =
-            Ed25519SealProvider::load_key(Path::new(key_path), key_id).map_err(to_napi_err)?;
 
         let mut artifacts: Vec<ArtifactRecord> = Vec::new();
         let store_and_link = |ledger: &mut SqliteLedgerStore,
@@ -1758,23 +2016,6 @@ impl PolicyEngineState {
         }
         bundle.artifacts = artifacts;
 
-        // Build local strict TrustPolicy to run full verify_bundle_offline pre-commit.
-        let mut allowed_keys = BTreeMap::new();
-        allowed_keys.insert(signer.public_key_id().clone(), signer.public_key_bytes());
-        let mut trusted_policies = BTreeMap::new();
-        trusted_policies.insert(
-            (policy_spec.version.clone(), policy_spec.digest.clone()),
-            policy_spec,
-        );
-        let trust_policy = TrustPolicy {
-            allowed_keys,
-            revoked_key_ids: BTreeSet::new(),
-            trusted_policies,
-            max_manifest_bytes: MAX_FFI_JSON_BYTES,
-            max_seal_bytes: 64 * 1024,
-            max_artifact_bytes: MAX_FFI_JSON_BYTES,
-            revocation_state_fresh: true,
-        };
         let expectations = VerificationExpectations {
             expected_attempt_id: bundle.attempt_id.clone(),
             expected_candidate_id: Some(bundle.candidate_id.clone()),
@@ -2800,7 +3041,12 @@ fn parse_trust_policy_json(raw: &str) -> Result<TrustPolicy> {
             allow_unverified_guidance_tier3: req_json_bool(pm, "allow_unverified_guidance_tier3")?,
             is_watch_mode: req_json_bool(pm, "is_watch_mode")?,
         };
-        trusted_policies.insert((version, digest), spec);
+        if trusted_policies.insert((version, digest), spec).is_some() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "duplicate (version, digest) entry in trust_policy trusted_policies",
+            ));
+        }
     }
 
     let max_manifest_bytes = usize::try_from(req_json_u64(&map, "max_manifest_bytes")?)
@@ -2809,6 +3055,12 @@ fn parse_trust_policy_json(raw: &str) -> Result<TrustPolicy> {
         .map_err(|_| NapiError::new(Status::InvalidArg, "invalid max_seal_bytes"))?;
     let max_artifact_bytes = usize::try_from(req_json_u64(&map, "max_artifact_bytes")?)
         .map_err(|_| NapiError::new(Status::InvalidArg, "invalid max_artifact_bytes"))?;
+    if max_manifest_bytes == 0 || max_seal_bytes == 0 || max_artifact_bytes == 0 {
+        return Err(NapiError::new(
+            Status::InvalidArg,
+            "trust_policy size limits (max_manifest_bytes, max_seal_bytes, max_artifact_bytes) must be > 0",
+        ));
+    }
     let revocation_state_fresh = req_json_bool(&map, "revocation_state_fresh")?;
 
     Ok(TrustPolicy {
@@ -3926,21 +4178,613 @@ mod tests {
     }
 
     #[test]
+    fn m6a_seal_and_publish_enforces_real_trust_policy_and_tier3_flag() {
+        let dir = temp_bridge_dir("m6a-tp");
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let cas = dir.join("cas").to_string_lossy().into_owned();
+        let key_path = dir.join("op.key").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+        let key_meta_raw = policy
+            .init_operator_key(key_path.clone(), "op-m6a".into())
+            .unwrap();
+        let JcsValue::Object(key_meta) =
+            parse_strict_json(key_meta_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected key meta object");
+        };
+        let JcsValue::String(pub_hex) = key_meta.get("public_key_hex").unwrap() else {
+            panic!("expected public_key_hex");
+        };
+
+        let rev = "b".repeat(40);
+        let tree = "c".repeat(64);
+        let pol_dg = "d".repeat(64);
+
+        let make_req = |att: &str,
+                        frozen_seq: u64,
+                        trust_policy_json: &str,
+                        allow_tier3: bool,
+                        with_tier3_advice: bool| {
+            let cov_json = minimal_coverage_json(att);
+            let rem_json = if with_tier3_advice {
+                format!(r#"[{{"tier":3,"guidance_ref":"guid-{att}"}}]"#)
+            } else {
+                "[]".to_owned()
+            };
+            let extra_json = if with_tier3_advice {
+                format!(
+                    r#"[{{"id":"guid-{att}","kind":"RemediationGuidance","content_utf8":"{{\"unverified\":true,\"label\":\"Non vérifié, revue requise\"}}","origins":["UntrustedIntel"]}}]"#
+                )
+            } else {
+                "[]".to_owned()
+            };
+            format!(
+                r#"{{
+                    "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-m6a",
+                    "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                    "seal_event_id":"e-s-{att}","block_event_id":"e-b-{att}",
+                    "trust_policy_json":{trust_policy_json},
+                    "allow_unverified_guidance_tier3":{allow_tier3},
+                    "bundle":{{
+                        "schema_version":"lynceus-bundle/v3.1",
+                        "attempt_id":"{att}",
+                        "candidate_id":"cand-1",
+                        "source_type":"Sarif",
+                        "source_record_digest":"{tree}",
+                        "repo_id":"repo-1",
+                        "repo_revision":"{rev}",
+                        "base_tree_digest":"{tree}",
+                        "scope_digest":"{tree}",
+                        "target_resolution":"Resolved",
+                        "target_symbol_id":"sym-1",
+                        "policy_version":"v3.1",
+                        "policy_digest":"{pol_dg}",
+                        "decision_rule_id":"R-Default",
+                        "isolation_profile":"core-napi",
+                        "static_only":true,
+                        "verdict":"NeedsHumanReview",
+                        "subject":"Base",
+                        "advisory":false,
+                        "review_required":true,
+                        "proof_origin":"None",
+                        "base_assessment":{{"verdict":"NeedsHumanReview","proof_origin":"None","rule_id":"R-Default","evidence_refs":[]}},
+                        "facts":[],
+                        "caveats":[],
+                        "uncertainty_reasons":[{{"code":"CoverageGap","subject":"coverage","evidence_id":"coverage_report","affected_claims":[]}}],
+                        "coverage_status":"Incomplete",
+                        "coverage_assumptions":[],
+                        "coverage_report_ref":"cov-{att}",
+                        "validated_path_ids":[],
+                        "static_certificate_ref":null,
+                        "mitigation_symbol_id":null,
+                        "mitigation":{{"status":"NotInvoked","invoked_and_anchored":false,"validated_path_count":0,"dominance_ref":null,"all_paths_ref":null,"control_run_ref":null}},
+                        "patch":{{"status":"NotRequested","diff_digest":null,"applied_tree_digest":null,"application_ref":null}},
+                        "remediation":{rem_json},
+                        "comparison_id":null,
+                        "regression_scope_ref":null,
+                        "before":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}}}},
+                        "after":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}}}},
+                        "runs":[],
+                        "incidents":[],
+                        "obligations":[],
+                        "budgets_ref":"budgets-{att}",
+                        "routing_ref":null,
+                        "transitions_ref":"transitions-{att}",
+                        "frozen_seq":{frozen_seq},
+                        "artifacts":[]
+                    }},
+                    "coverage_report":{cov_json},
+                    "budgets":{{"max_steps":1,"used_steps":0}},
+                    "extra_artifacts":{extra_json}
+                }}"#
+            )
+        };
+
+        let quote_json = |s: &str| to_jcs_string(&JcsValue::String(s.to_owned())).unwrap();
+        let count_cas_files = |root: &str| -> usize {
+            let mut count = 0usize;
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if let Ok(sub) = std::fs::read_dir(p) {
+                            count += sub.flatten().filter(|e| e.path().is_file()).count();
+                        }
+                    } else if p.is_file() {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let assert_not_finalized = |attempt_id: &str| {
+            let st = policy
+                .load_attempt_state(lp.clone(), attempt_id.to_owned())
+                .unwrap();
+            assert!(
+                st.contains(r#""state":"Sealing""#) && st.contains(r#""has_sealed_verdict":false"#),
+                "rejected seal must leave attempt unfinalized in Sealing, got: {st}"
+            );
+        };
+
+        // 0a. Omitting trust_policy_json MUST fail closed with InvalidArg and zero CAS/ledger commit (M6A-01)!
+        let att_omitted = "att-m6a-omitted-tp";
+        let fseq0a = advance_bridge_to_sealing(&policy, &lp, att_omitted);
+        let cas_before_0a = count_cas_files(&cas);
+        let req_omitted = make_req(att_omitted, fseq0a, "null", true, true)
+            .replace(r#""trust_policy_json":null,"#, "");
+        let err0a = policy
+            .seal_and_publish(req_omitted)
+            .expect_err("omitted trust_policy_json must fail closed (M6A-01)");
+        assert_eq!(err0a.status, Status::InvalidArg);
+        assert!(
+            err0a.reason.contains("trust_policy_json"),
+            "expected trust_policy_json error, got: {}",
+            err0a.reason
+        );
+        assert_not_finalized(att_omitted);
+        assert_eq!(count_cas_files(&cas), cas_before_0a);
+
+        // 0b. Null trust_policy_json MUST fail closed with InvalidArg and zero CAS/ledger commit (M6A-01)!
+        let att_null = "att-m6a-null-tp";
+        let fseq0b = advance_bridge_to_sealing(&policy, &lp, att_null);
+        let cas_before_0b = count_cas_files(&cas);
+        let err0b = policy
+            .seal_and_publish(make_req(att_null, fseq0b, "null", true, true))
+            .expect_err("null trust_policy_json must fail closed (M6A-01)");
+        assert_eq!(err0b.status, Status::InvalidArg);
+        assert!(
+            err0b.reason.contains("trust_policy_json"),
+            "expected trust_policy_json error, got: {}",
+            err0b.reason
+        );
+        assert_not_finalized(att_null);
+        assert_eq!(count_cas_files(&cas), cas_before_0b);
+
+        // 0c. Empty trust_policy_json string MUST fail closed with InvalidArg!
+        let att_empty = "att-m6a-empty-tp";
+        let fseq0c = advance_bridge_to_sealing(&policy, &lp, att_empty);
+        let cas_before_0c = count_cas_files(&cas);
+        let err0c = policy
+            .seal_and_publish(make_req(att_empty, fseq0c, r#""""#, false, false))
+            .expect_err("empty trust_policy_json must fail closed (M6A-01)");
+        assert_eq!(err0c.status, Status::InvalidArg);
+        assert!(
+            err0c.reason.contains("trust_policy_json"),
+            "expected trust_policy_json error, got: {}",
+            err0c.reason
+        );
+        assert_not_finalized(att_empty);
+        assert_eq!(count_cas_files(&cas), cas_before_0c);
+
+        // 0d. Duplicate (version, digest) in trusted_policies MUST fail closed with InvalidArg (M6A-02)!
+        let att_dup = "att-m6a-dup-pol";
+        let fseq0d = advance_bridge_to_sealing(&policy, &lp, att_dup);
+        let cas_before_0d = count_cas_files(&cas);
+        let tp_dup = format!(
+            r#"{{"allowed_keys":{{"op-m6a":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}},{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":true,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":true}}"#
+        );
+        let err0d = policy
+            .seal_and_publish(make_req(att_dup, fseq0d, &quote_json(&tp_dup), true, true))
+            .expect_err(
+                "duplicate (version, digest) in trusted_policies must fail closed (M6A-02)",
+            );
+        assert_eq!(err0d.status, Status::InvalidArg);
+        assert!(
+            err0d.reason.to_ascii_lowercase().contains("duplicate"),
+            "expected duplicate policy error, got: {}",
+            err0d.reason
+        );
+        assert_not_finalized(att_dup);
+        assert_eq!(count_cas_files(&cas), cas_before_0d);
+
+        // 0e. Absent operator key in allowed_keys MUST fail closed!
+        let att_absent = "att-m6a-absent-key";
+        let fseq0e = advance_bridge_to_sealing(&policy, &lp, att_absent);
+        let cas_before_0e = count_cas_files(&cas);
+        let tp_absent = format!(
+            r#"{{"allowed_keys":{{"other-key":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":true}}"#
+        );
+        let err0e = policy
+            .seal_and_publish(make_req(
+                att_absent,
+                fseq0e,
+                &quote_json(&tp_absent),
+                false,
+                false,
+            ))
+            .expect_err("absent operator key must fail closed");
+        assert_eq!(err0e.status, Status::InvalidArg);
+        assert!(
+            err0e
+                .reason
+                .contains("not present in trust_policy allowed_keys"),
+            "unexpected absent key error: {}",
+            err0e.reason
+        );
+        assert_not_finalized(att_absent);
+        assert_eq!(count_cas_files(&cas), cas_before_0e);
+
+        // 0f. Mismatched operator public key bytes MUST fail closed!
+        let att_mismatch = "att-m6a-mismatch-key";
+        let fseq0f = advance_bridge_to_sealing(&policy, &lp, att_mismatch);
+        let cas_before_0f = count_cas_files(&cas);
+        let wrong_hex = "00".repeat(32);
+        let tp_mismatch = format!(
+            r#"{{"allowed_keys":{{"op-m6a":"{wrong_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":true}}"#
+        );
+        let err0f = policy
+            .seal_and_publish(make_req(
+                att_mismatch,
+                fseq0f,
+                &quote_json(&tp_mismatch),
+                false,
+                false,
+            ))
+            .expect_err("mismatched public key bytes must fail closed");
+        assert_eq!(err0f.status, Status::InvalidArg);
+        assert!(
+            err0f
+                .reason
+                .contains("do not match trust_policy allowed_keys"),
+            "unexpected mismatch key error: {}",
+            err0f.reason
+        );
+        assert_not_finalized(att_mismatch);
+        assert_eq!(count_cas_files(&cas), cas_before_0f);
+
+        // 1. Revoked operator key in trust_policy_json MUST fail closed!
+        let att_revoked = "att-m6a-revoked";
+        let fseq1 = advance_bridge_to_sealing(&policy, &lp, att_revoked);
+        let cas_before_1 = count_cas_files(&cas);
+        let tp_revoked = format!(
+            r#"{{"allowed_keys":{{"op-m6a":"{pub_hex}"}},"revoked_key_ids":["op-m6a"],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":true}}"#
+        );
+        let err1 = policy
+            .seal_and_publish(make_req(
+                att_revoked,
+                fseq1,
+                &quote_json(&tp_revoked),
+                false,
+                false,
+            ))
+            .expect_err("revoked key in trust_policy_json must fail closed");
+        assert_eq!(err1.status, Status::InvalidArg);
+        assert!(
+            err1.reason.to_ascii_lowercase().contains("revok"),
+            "expected revoked error, got: {}",
+            err1.reason
+        );
+        assert_not_finalized(att_revoked);
+        assert_eq!(count_cas_files(&cas), cas_before_1);
+
+        // 2. Stale revocation state MUST fail closed!
+        let att_stale = "att-m6a-stale";
+        let fseq2 = advance_bridge_to_sealing(&policy, &lp, att_stale);
+        let cas_before_2 = count_cas_files(&cas);
+        let tp_stale = format!(
+            r#"{{"allowed_keys":{{"op-m6a":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":false}}"#
+        );
+        let err2 = policy
+            .seal_and_publish(make_req(
+                att_stale,
+                fseq2,
+                &quote_json(&tp_stale),
+                false,
+                false,
+            ))
+            .expect_err("stale revocation state must fail closed");
+        assert_eq!(err2.status, Status::InvalidArg);
+        assert!(
+            err2.reason.to_ascii_lowercase().contains("stale")
+                || err2.reason.to_ascii_lowercase().contains("revocation"),
+            "expected stale revocation error, got: {}",
+            err2.reason
+        );
+        assert_not_finalized(att_stale);
+        assert_eq!(count_cas_files(&cas), cas_before_2);
+
+        // 3. Tier 3 rejected when policy forbids it, even if request flag tries to widen it!
+        let att_widen = "att-m6a-widen";
+        let fseq3 = advance_bridge_to_sealing(&policy, &lp, att_widen);
+        let cas_before_3 = count_cas_files(&cas);
+        let tp_no_t3 = format!(
+            r#"{{"allowed_keys":{{"op-m6a":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":true}}"#
+        );
+        let err3 = policy
+            .seal_and_publish(make_req(
+                att_widen,
+                fseq3,
+                &quote_json(&tp_no_t3),
+                true,
+                true,
+            ))
+            .expect_err(
+                "request flag must not widen trust_policy allow_unverified_guidance_tier3=false",
+            );
+        assert_eq!(err3.status, Status::InvalidArg);
+        assert!(
+            err3.reason.contains("cannot widen trust_policy"),
+            "unexpected widen error: {}",
+            err3.reason
+        );
+        assert_not_finalized(att_widen);
+        assert_eq!(count_cas_files(&cas), cas_before_3);
+
+        // 4. Tier 3 succeeds when BOTH trust_policy_json and request flag authorize it!
+        let att_ok_t3 = "att-m6a-ok-t3";
+        let fseq4 = advance_bridge_to_sealing(&policy, &lp, att_ok_t3);
+        let tp_yes_t3 = format!(
+            r#"{{"allowed_keys":{{"op-m6a":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":true,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":true}}"#
+        );
+        let sealed_raw = policy
+            .seal_and_publish(make_req(
+                att_ok_t3,
+                fseq4,
+                &quote_json(&tp_yes_t3),
+                true,
+                true,
+            ))
+            .expect("valid trust_policy_json with allow_unverified_guidance_tier3=true must seal");
+        let JcsValue::Object(sealed_obj) =
+            parse_strict_json(sealed_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected sealed JSON object");
+        };
+        let JcsValue::String(bundle_digest) = sealed_obj.get("bundle_digest").unwrap() else {
+            panic!("expected bundle_digest");
+        };
+        let JcsValue::String(manifest_json) = sealed_obj.get("manifest_json").unwrap() else {
+            panic!("expected manifest_json");
+        };
+        let JcsValue::String(seal_json) = sealed_obj.get("seal_json").unwrap() else {
+            panic!("expected seal_json");
+        };
+        let replay_raw = policy
+            .verify_bundle_offline(
+                manifest_json.clone(),
+                seal_json.clone(),
+                tp_yes_t3,
+                cas.clone(),
+                att_ok_t3.into(),
+                Some("cand-1".into()),
+                Some(rev.clone()),
+                Some(bundle_digest.clone()),
+            )
+            .unwrap();
+        let JcsValue::Object(replay_obj) =
+            parse_strict_json(replay_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected replay JSON object");
+        };
+        assert_eq!(replay_obj.get("valid"), Some(&JcsValue::Bool(true)));
+        assert_eq!(
+            replay_obj.get("verdict"),
+            Some(&JcsValue::String("NeedsHumanReview".into()))
+        );
+        let ok_state = policy
+            .load_attempt_state(lp.clone(), att_ok_t3.into())
+            .unwrap();
+        assert!(
+            ok_state.contains(r#""state":"Finalized""#)
+                && ok_state.contains(r#""has_sealed_verdict":true"#),
+            "expected Finalized state, got: {ok_state}"
+        );
+
+        // 5. Watch mode rejected for v0.1!
+        let att_watch = "att-m6a-watch";
+        let fseq5 = advance_bridge_to_sealing(&policy, &lp, att_watch);
+        let cas_before_5 = count_cas_files(&cas);
+        let tp_watch = format!(
+            r#"{{"allowed_keys":{{"op-m6a":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":true}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":true}}"#
+        );
+        let err5 = policy
+            .seal_and_publish(make_req(
+                att_watch,
+                fseq5,
+                &quote_json(&tp_watch),
+                false,
+                false,
+            ))
+            .expect_err("watch mode policy must be rejected in v0.1 seal_and_publish");
+        assert_eq!(err5.status, Status::InvalidArg);
+        assert!(
+            err5.reason.contains("watch mode policy is forbidden"),
+            "unexpected watch error: {}",
+            err5.reason
+        );
+        assert_not_finalized(att_watch);
+        assert_eq!(count_cas_files(&cas), cas_before_5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_07_seal_and_publish_zero_bounds_and_atomic_size_limits() {
+        let dir = temp_bridge_dir("p207-size-limits");
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let cas = dir.join("cas").to_string_lossy().into_owned();
+        let key_path = dir.join("op.key").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+        let key_meta_raw = policy
+            .init_operator_key(key_path.clone(), "op-p207".into())
+            .unwrap();
+        let JcsValue::Object(key_meta) =
+            parse_strict_json(key_meta_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected key meta object");
+        };
+        let JcsValue::String(pub_hex) = key_meta.get("public_key_hex").unwrap() else {
+            panic!("expected public_key_hex");
+        };
+        let rev = "b".repeat(40);
+        let tree = "c".repeat(64);
+        let pol_dg = "d".repeat(64);
+        let quote_json = |s: &str| to_jcs_string(&JcsValue::String(s.to_owned())).unwrap();
+        let count_cas_files = |root: &str| -> usize {
+            let mut count = 0usize;
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if let Ok(sub) = std::fs::read_dir(p) {
+                            count += sub.flatten().filter(|e| e.path().is_file()).count();
+                        }
+                    } else if p.is_file() {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let count_artifact_links = |attempt_id: &str| -> i64 {
+            let out = std::process::Command::new("sqlite3")
+                .arg(&lp)
+                .arg(format!(
+                    "SELECT COUNT(*) FROM attempt_artifacts WHERE attempt_id = '{attempt_id}';"
+                ))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "sqlite3 query failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<i64>()
+                .unwrap()
+        };
+        let make_req = |att: &str, frozen_seq: u64, tp_json: &str| {
+            let cov_json = minimal_coverage_json(att);
+            format!(
+                r#"{{
+                    "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-p207",
+                    "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
+                    "seal_event_id":"e-s-{att}","block_event_id":"e-b-{att}",
+                    "trust_policy_json":{},
+                    "bundle":{{
+                        "schema_version":"lynceus-bundle/v3.1",
+                        "attempt_id":"{att}",
+                        "candidate_id":"cand-1",
+                        "source_type":"Sarif",
+                        "source_record_digest":"{tree}",
+                        "repo_id":"repo-1",
+                        "repo_revision":"{rev}",
+                        "base_tree_digest":"{tree}",
+                        "scope_digest":"{tree}",
+                        "target_resolution":"Resolved",
+                        "target_symbol_id":"sym-1",
+                        "policy_version":"v3.1",
+                        "policy_digest":"{pol_dg}",
+                        "decision_rule_id":"R-Default",
+                        "isolation_profile":"core-napi",
+                        "static_only":true,
+                        "verdict":"NeedsHumanReview",
+                        "subject":"Base",
+                        "advisory":false,
+                        "review_required":true,
+                        "proof_origin":"None",
+                        "base_assessment":{{"verdict":"NeedsHumanReview","proof_origin":"None","rule_id":"R-Default","evidence_refs":[]}},
+                        "facts":[],
+                        "caveats":[],
+                        "uncertainty_reasons":[{{"code":"CoverageGap","subject":"coverage","evidence_id":"coverage_report","affected_claims":[]}}],
+                        "coverage_status":"Incomplete",
+                        "coverage_assumptions":[],
+                        "coverage_report_ref":"cov-{att}",
+                        "validated_path_ids":[],
+                        "static_certificate_ref":null,
+                        "mitigation_symbol_id":null,
+                        "mitigation":{{"status":"NotInvoked","invoked_and_anchored":false,"validated_path_count":0,"dominance_ref":null,"all_paths_ref":null,"control_run_ref":null}},
+                        "patch":{{"status":"NotRequested","diff_digest":null,"applied_tree_digest":null,"application_ref":null}},
+                        "remediation":[],
+                        "comparison_id":null,
+                        "regression_scope_ref":null,
+                        "before":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}}}},
+                        "after":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"static"}}}},
+                        "runs":[],
+                        "incidents":[],
+                        "obligations":[],
+                        "budgets_ref":"budgets-{att}",
+                        "routing_ref":null,
+                        "transitions_ref":"transitions-{att}",
+                        "frozen_seq":{frozen_seq},
+                        "artifacts":[]
+                    }},
+                    "coverage_report":{cov_json},
+                    "budgets":{{"max_steps":1,"used_steps":0}},
+                    "extra_artifacts":[]
+                }}"#,
+                quote_json(tp_json)
+            )
+        };
+
+        for (label, max_m, max_s, max_a) in [
+            ("zero-manifest", 0usize, 65536usize, 8388608usize),
+            ("zero-seal", 8388608, 0, 8388608),
+            ("zero-artifact", 8388608, 65536, 0),
+            ("tiny-manifest", 1, 65536, 8388608),
+            ("tiny-seal", 8388608, 16, 8388608),
+            ("tiny-artifact", 8388608, 65536, 10),
+        ] {
+            let att = format!("att-p207-{label}");
+            let fseq = advance_bridge_to_sealing(&policy, &lp, &att);
+            let cas_before = count_cas_files(&cas);
+            let tp = format!(
+                r#"{{"allowed_keys":{{"op-p207":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":{max_m},"max_seal_bytes":{max_s},"max_artifact_bytes":{max_a},"revocation_state_fresh":true}}"#
+            );
+            let err = policy
+                .seal_and_publish(make_req(&att, fseq, &tp))
+                .expect_err(&format!("{label}: must fail closed before writing CAS"));
+            assert_eq!(err.status, Status::InvalidArg, "{label}: {err:?}");
+            assert_eq!(
+                count_cas_files(&cas),
+                cas_before,
+                "{label}: rejected seal_and_publish must write 0 CAS files"
+            );
+            assert_eq!(
+                count_artifact_links(&att),
+                0,
+                "{label}: rejected seal_and_publish must write 0 artifact_links rows"
+            );
+            let st = policy.load_attempt_state(lp.clone(), att).unwrap();
+            assert!(
+                st.contains(r#""state":"Sealing""#) && st.contains(r#""has_sealed_verdict":false"#),
+                "{label}: attempt must stay unfinalized in Sealing: {st}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_03_seal_and_publish_validates_decision_inventory_redacts_budgets_and_patch_diff() {
         let dir = temp_bridge_dir("a03");
         let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
         let cas = dir.join("cas").to_string_lossy().into_owned();
         let key_path = dir.join("op.key").to_string_lossy().into_owned();
         let policy = PolicyEngineState::new();
-        policy
+        let key_meta_raw = policy
             .init_operator_key(key_path.clone(), "op-1".into())
             .unwrap();
+        let JcsValue::Object(key_meta) =
+            parse_strict_json(key_meta_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected key meta object");
+        };
+        let JcsValue::String(pub_hex) = key_meta.get("public_key_hex").unwrap() else {
+            panic!("expected public_key_hex");
+        };
 
         let att = "att-a03";
         let frozen_seq = advance_bridge_to_sealing(&policy, &lp, att);
         let rev = "b".repeat(40);
         let tree = "c".repeat(64);
         let pol_dg = "d".repeat(64);
+        let tp_a03 = format!(
+            r#"{{"allowed_keys":{{"op-1":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":true}}"#
+        );
+        let tp_a03_q = to_jcs_string(&JcsValue::String(tp_a03)).unwrap();
         let cov_json = minimal_coverage_json(att);
         let secret = "ghp_1234567890abcdefghijklmnopqrstuvwx";
 
@@ -4008,6 +4852,7 @@ mod tests {
                 "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-1",
                 "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
                 "seal_event_id":"e-s1","block_event_id":"e-b1",
+                "trust_policy_json":{tp_a03_q},
                 "bundle":{},
                 "coverage_report":{cov_json},
                 "budgets":{{"max_steps":1,"used_steps":0}}
@@ -4038,6 +4883,7 @@ mod tests {
                     "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-1",
                     "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
                     "seal_event_id":"e-s2","block_event_id":"e-b2",
+                    "trust_policy_json":{tp_a03_q},
                     "bundle":{},
                     "coverage_report":{cov_json},
                     "budgets":{{"max_steps":1,"used_steps":0}},
@@ -4064,6 +4910,7 @@ mod tests {
                 "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-1",
                 "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
                 "seal_event_id":"e-s3","block_event_id":"e-b3",
+                "trust_policy_json":{tp_a03_q},
                 "bundle":{},
                 "coverage_report":{cov_json},
                 "budgets":{{"max_steps":1,"used_steps":0}},
@@ -4089,6 +4936,7 @@ mod tests {
                 "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-1",
                 "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
                 "seal_event_id":"e-s4","block_event_id":"e-b4",
+                "trust_policy_json":{tp_a03_q},
                 "bundle":{},
                 "coverage_report":{cov_json},
                 "budgets":{{"max_steps":1,"used_steps":0,"note":"token={secret}"}}
@@ -4699,15 +5547,27 @@ mod tests {
         let cas = cas_path.to_string_lossy().into_owned();
         let key_path = dir.join("op.key").to_string_lossy().into_owned();
         let policy = PolicyEngineState::new();
-        policy
+        let key_meta_raw = policy
             .init_operator_key(key_path.clone(), "op-s8".into())
             .unwrap();
+        let JcsValue::Object(key_meta) =
+            parse_strict_json(key_meta_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected key meta object");
+        };
+        let JcsValue::String(pub_hex) = key_meta.get("public_key_hex").unwrap() else {
+            panic!("expected public_key_hex");
+        };
 
         let att = "att-s08";
         let frozen_seq = advance_bridge_to_sealing(&policy, &lp, att);
         let rev = "b".repeat(40);
         let tree = "c".repeat(64);
         let pol_dg = "d".repeat(64);
+        let tp_s8 = format!(
+            r#"{{"allowed_keys":{{"op-s8":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_dg}","max_seal_retries":3,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":8388608,"revocation_state_fresh":true}}"#
+        );
+        let tp_s8_q = to_jcs_string(&JcsValue::String(tp_s8)).unwrap();
         let sec_cov = "ghp_111111111111111111111111111111111111";
         let sec_route = "AKIAIOSFODNN7EXAMPLE";
         let sec_cert = "sk-proj-22222222222222222222222222222222";
@@ -4729,6 +5589,7 @@ mod tests {
                 "ledger_path":"{lp}","cas_root":"{cas}","key_path":"{key_path}","key_id":"op-s8",
                 "sealed_at_rfc3339":"2026-12-31T18:00:00Z",
                 "seal_event_id":"e-s8-fin","block_event_id":"e-s8-blk",
+                "trust_policy_json":{tp_s8_q},
                 "bundle":{{
                     "schema_version":"lynceus-bundle/v3.1",
                     "attempt_id":"{att}",

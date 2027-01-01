@@ -245,15 +245,18 @@ pub struct ParsedSymbol {
     pub body_digest: Sha256Digest,
 }
 
-/// Extracted import or `require` statement.
+/// Extracted import, `require`, or ES re-export statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedImport {
     /// Module specifier as written in source.
     pub raw_module: String,
     /// Imported symbol names (`*` for wildcard/namespace).
     pub imported_names: Vec<String>,
-    /// Optional local alias bound to the import.
+    /// Optional local alias bound to the import (or namespace alias for `export * as ns from`).
     pub local_alias: Option<String>,
+    /// Re-export bindings `(source_name, exported_name)` for `export ... from` statements.
+    /// Empty for regular imports.
+    pub reexports: Vec<(String, String)>,
     /// 1-indexed source line number.
     pub line: usize,
     /// `true` for dynamic `import(expr)`, non-literal `require(expr)`, `importlib`, `__import__`.
@@ -424,6 +427,10 @@ pub struct InventorySummary {
     pub native_extensions: Vec<String>,
     /// Declared package dependencies parsed from manifests/lockfiles.
     pub declared_dependencies: Vec<String>,
+    /// Structured declared dependencies extracted from manifests (`package.json`, `pyproject.toml`, `requirements*.txt`).
+    pub declared_dep_records: Vec<crate::summaries::DeclaredDependency>,
+    /// Exact pinned dependencies parsed from lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `Pipfile.lock`, `uv.lock`, `poetry.lock`).
+    pub resolved_dependencies: Vec<crate::summaries::ResolvedDependency>,
     /// CLI bin entry names declared in `package.json`.
     pub declared_cli_bins: Vec<String>,
     /// Unparseable or unreadable manifest/tsconfig gaps requiring fail-closed coverage.
@@ -483,7 +490,12 @@ pub(crate) fn normalize_syntax_summary(summary: &mut SyntaxSummary) {
             .cmp(&b.line)
             .then_with(|| a.raw_module.cmp(&b.raw_module))
             .then_with(|| a.imported_names.cmp(&b.imported_names))
+            .then_with(|| a.reexports.cmp(&b.reexports))
     });
+    for imp in &mut summary.imports {
+        imp.reexports.sort();
+        imp.reexports.dedup();
+    }
     summary.calls.sort_by(|a, b| {
         a.caller_symbol
             .cmp(&b.caller_symbol)

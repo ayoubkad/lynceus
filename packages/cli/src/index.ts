@@ -14,6 +14,13 @@ export {
 } from "./config.js";
 
 export {
+  createAuthorizedIntakeHttpPort,
+  IntakeFetchError,
+  validateIntakeDestinationUrl,
+  type AuthorizedIntakeHttpPortOptions,
+} from "./intake-http.js";
+
+export {
   loadCoreNapiAddon,
   type NativeAddon,
   type PolicyEngineBridgeHandle,

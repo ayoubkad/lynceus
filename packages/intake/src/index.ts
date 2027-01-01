@@ -23,7 +23,9 @@ export {
   loadLocalAdvisoryFile,
   parseGhsaAdvisory,
   parseOsvAdvisory,
+  validateStrictHttpAuthority,
   type AuthorizedIntakeHttpPort,
   type FixCommitFetchOutcome,
   type NormalizedAdvisoryInput,
+  type NormalizedAffectedEntry,
 } from "./advisory.js";

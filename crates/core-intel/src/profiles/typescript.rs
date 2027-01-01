@@ -113,9 +113,73 @@ impl<'a> TsCtx<'a> {
         exported: bool,
         assigned: &mut BTreeSet<String>,
     ) {
+        let mut pending_decorators: Vec<(String, usize)> = Vec::new();
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            self.visit_node(child, scope, in_class, exported, assigned);
+            if child.kind() == "decorator" {
+                let d_text = bounded_expr(node_text(child, self.source));
+                let line = child.start_position().row + 1;
+                pending_decorators.push((d_text, line));
+                continue;
+            }
+            self.visit_node(
+                child,
+                scope,
+                in_class,
+                exported,
+                &mut pending_decorators,
+                assigned,
+            );
+            // Flush orphan decorators (e.g., before unsupported constructs) as unresolved obligations.
+            for (d_text, line) in pending_decorators.drain(..) {
+                self.record_decorator_gap(&d_text, line);
+            }
+        }
+    }
+
+    fn record_decorator_gap(&mut self, d_text: &str, line: usize) {
+        self.dynamic_gaps.push(DynamicConstructGap {
+            site_id: format!("{}:{line}:decorator", self.logical_path),
+            kind: "unresolved_decorator".into(),
+            line,
+            detail: format!("unresolved decorator {d_text}"),
+        });
+    }
+
+    fn collect_child_decorators(&self, node: Node<'_>) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "decorator" {
+                out.push((
+                    bounded_expr(node_text(child, self.source)),
+                    child.start_position().row + 1,
+                ));
+            }
+        }
+        out
+    }
+
+    fn scan_parameter_decorators(&mut self, func_node: Node<'_>) {
+        let Some(params) = func_node
+            .child_by_field_name("parameters")
+            .or_else(|| find_direct_child_kind(func_node, "formal_parameters"))
+        else {
+            return;
+        };
+        let mut cursor = params.walk();
+        for child in params.named_children(&mut cursor) {
+            if child.kind() == "decorator" {
+                let d_text = bounded_expr(node_text(child, self.source));
+                self.record_decorator_gap(&d_text, child.start_position().row + 1);
+            } else if matches!(
+                child.kind(),
+                "required_parameter" | "optional_parameter" | "rest_parameter"
+            ) {
+                for (d_text, line) in self.collect_child_decorators(child) {
+                    self.record_decorator_gap(&d_text, line);
+                }
+            }
         }
     }
 
@@ -125,22 +189,47 @@ impl<'a> TsCtx<'a> {
         scope: &str,
         in_class: bool,
         exported: bool,
+        pending_decorators: &mut Vec<(String, usize)>,
         assigned: &mut BTreeSet<String>,
     ) {
         match node.kind() {
             "ERROR" | "MISSING" => {
                 self.has_syntax_errors = true;
             }
+            "decorator" => {
+                let d_text = bounded_expr(node_text(node, self.source));
+                let line = node.start_position().row + 1;
+                pending_decorators.push((d_text, line));
+            }
             "export_statement" => {
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    self.visit_node(child, scope, in_class, true, assigned);
+                if node.child_by_field_name("source").is_some() {
+                    self.record_reexport(node);
+                } else {
+                    let mut decs = std::mem::take(pending_decorators);
+                    decs.extend(self.collect_child_decorators(node));
+                    let mut cursor = node.walk();
+                    for child in node.named_children(&mut cursor) {
+                        if child.kind() == "decorator" {
+                            continue;
+                        }
+                        self.visit_node(child, scope, in_class, true, &mut decs, assigned);
+                    }
+                    for (d_text, line) in decs {
+                        self.record_decorator_gap(&d_text, line);
+                    }
                 }
             }
             "import_statement" => {
                 self.record_import(node);
             }
             "class_declaration" => {
+                let mut raw_decs = std::mem::take(pending_decorators);
+                raw_decs.extend(self.collect_child_decorators(node));
+                let mut dec_labels = Vec::with_capacity(raw_decs.len());
+                for (d_text, line) in raw_decs {
+                    self.record_decorator_gap(&d_text, line);
+                    dec_labels.push(d_text);
+                }
                 let name = node
                     .child_by_field_name("name")
                     .map(|n| node_text(n, self.source))
@@ -159,7 +248,7 @@ impl<'a> TsCtx<'a> {
                     entrypoint_kind: None,
                     is_mcp_tool: false,
                     mcp_tool_name: None,
-                    decorators: Vec::new(),
+                    decorators: dec_labels,
                     body_digest: normalized_body_digest(node_text(node, self.source)),
                 });
                 if let Some(body) = node.child_by_field_name("body") {
@@ -167,7 +256,25 @@ impl<'a> TsCtx<'a> {
                     self.walk_block(body, &qualified, true, exported, &mut class_assigned);
                 }
             }
+            "public_field_definition" | "field_definition" => {
+                let mut raw_decs = std::mem::take(pending_decorators);
+                raw_decs.extend(self.collect_child_decorators(node));
+                for (d_text, line) in raw_decs {
+                    self.record_decorator_gap(&d_text, line);
+                }
+                if let Some(value) = node.child_by_field_name("value") {
+                    let mut empty_decs = Vec::new();
+                    self.visit_node(value, scope, in_class, false, &mut empty_decs, assigned);
+                }
+            }
             "function_declaration" | "generator_function_declaration" | "method_definition" => {
+                let mut raw_decs = std::mem::take(pending_decorators);
+                raw_decs.extend(self.collect_child_decorators(node));
+                let mut dec_labels = Vec::with_capacity(raw_decs.len());
+                for (d_text, line) in raw_decs {
+                    self.record_decorator_gap(&d_text, line);
+                    dec_labels.push(d_text);
+                }
                 let name = node
                     .child_by_field_name("name")
                     .map(|n| node_text(n, self.source))
@@ -195,9 +302,10 @@ impl<'a> TsCtx<'a> {
                     },
                     is_mcp_tool: false,
                     mcp_tool_name: None,
-                    decorators: Vec::new(),
+                    decorators: dec_labels,
                     body_digest: normalized_body_digest(node_text(node, self.source)),
                 });
+                self.scan_parameter_decorators(node);
                 if let Some(body) = node.child_by_field_name("body") {
                     let mut cf = ParsedControlFlow {
                         scope_symbol: qualified.clone(),
@@ -241,6 +349,7 @@ impl<'a> TsCtx<'a> {
                             decorators: Vec::new(),
                             body_digest: normalized_body_digest(node_text(value, self.source)),
                         });
+                        self.scan_parameter_decorators(value);
                         if let Some(body) = value.child_by_field_name("body") {
                             let mut cf = ParsedControlFlow {
                                 scope_symbol: qualified.clone(),
@@ -262,7 +371,21 @@ impl<'a> TsCtx<'a> {
                         node.start_position().row + 1,
                         assigned,
                     );
-                    self.visit_node(value, scope, in_class, false, assigned);
+                    self.visit_node(value, scope, in_class, false, &mut Vec::new(), assigned);
+                }
+            }
+            "arrow_function" | "function_expression" => {
+                self.scan_parameter_decorators(node);
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut fn_assigned = BTreeSet::new();
+                    self.visit_node(
+                        body,
+                        scope,
+                        in_class,
+                        false,
+                        &mut Vec::new(),
+                        &mut fn_assigned,
+                    );
                 }
             }
             "call_expression" => {
@@ -284,7 +407,7 @@ impl<'a> TsCtx<'a> {
                 }
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.visit_node(child, scope, in_class, false, assigned);
+                    self.visit_node(child, scope, in_class, false, &mut Vec::new(), assigned);
                 }
             }
             "assignment_expression" => {
@@ -306,13 +429,20 @@ impl<'a> TsCtx<'a> {
                         is_alias,
                         is_shared_mutable: is_shared,
                     });
-                    self.visit_node(rhs, scope, in_class, false, assigned);
+                    self.visit_node(rhs, scope, in_class, false, &mut Vec::new(), assigned);
                 }
             }
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.visit_node(child, scope, in_class, exported, assigned);
+                    self.visit_node(
+                        child,
+                        scope,
+                        in_class,
+                        exported,
+                        pending_decorators,
+                        assigned,
+                    );
                 }
             }
         }
@@ -408,6 +538,13 @@ impl<'a> TsCtx<'a> {
                 }
                 return;
             }
+            "arrow_function" | "function_expression" => {
+                self.scan_parameter_decorators(node);
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.walk_function_body(body, scope, branch_depth, assigned, cf);
+                }
+                return;
+            }
             "call_expression" => {
                 self.record_call(node, scope, Some(cf));
                 return;
@@ -456,8 +593,14 @@ impl<'a> TsCtx<'a> {
             .map(|n| unquote(node_text(n, self.source)))
             .unwrap_or_default();
         let mut imported_names = Vec::new();
+        let mut local_alias = None;
         let text = node_text(node, self.source);
-        if let Some(brace_start) = text.find('{')
+        if let Some(clause) = find_descendant_kind(node, "namespace_import")
+            && let Some(ident) = find_descendant_kind(clause, "identifier")
+        {
+            imported_names.push("*".to_owned());
+            local_alias = Some(node_text(ident, self.source).trim().to_owned());
+        } else if let Some(brace_start) = text.find('{')
             && let Some(brace_end) = text[brace_start + 1..].find('}')
         {
             for item in text[brace_start + 1..brace_start + 1 + brace_end].split(',') {
@@ -471,7 +614,68 @@ impl<'a> TsCtx<'a> {
         self.imports.push(ParsedImport {
             raw_module: source_mod,
             imported_names,
-            local_alias: None,
+            local_alias,
+            reexports: Vec::new(),
+            line,
+            is_dynamic: false,
+        });
+    }
+
+    fn record_reexport(&mut self, node: Node<'_>) {
+        let line = node.start_position().row + 1;
+        let source_mod = node
+            .child_by_field_name("source")
+            .map(|n| unquote(node_text(n, self.source)))
+            .unwrap_or_default();
+        if source_mod.is_empty() {
+            return;
+        }
+        let mut imported_names = Vec::new();
+        let mut local_alias = None;
+        let mut reexports = Vec::new();
+
+        if let Some(ns_export) = find_descendant_kind(node, "namespace_export") {
+            let ns_name = ns_export
+                .named_child(0)
+                .map(|n| node_text(n, self.source).trim().to_owned())
+                .unwrap_or_default();
+            imported_names.push("*".to_owned());
+            if !ns_name.is_empty() {
+                local_alias = Some(ns_name.clone());
+                reexports.push(("*".to_owned(), ns_name));
+            } else {
+                reexports.push(("*".to_owned(), "*".to_owned()));
+            }
+        } else if let Some(export_clause) = find_descendant_kind(node, "export_clause") {
+            let mut cursor = export_clause.walk();
+            for spec in export_clause.named_children(&mut cursor) {
+                if spec.kind() != "export_specifier" {
+                    continue;
+                }
+                let src_name = spec
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, self.source).trim().to_owned())
+                    .unwrap_or_default();
+                let exp_name = spec
+                    .child_by_field_name("alias")
+                    .map(|n| node_text(n, self.source).trim().to_owned())
+                    .unwrap_or_else(|| src_name.clone());
+                if !src_name.is_empty() {
+                    imported_names.push(src_name.clone());
+                    reexports.push((src_name, exp_name));
+                }
+            }
+        } else {
+            // `export * from "./mod"`
+            imported_names.push("*".to_owned());
+            reexports.push(("*".to_owned(), "*".to_owned()));
+        }
+
+        self.imports.push(ParsedImport {
+            raw_module: source_mod,
+            imported_names,
+            local_alias,
+            reexports,
             line,
             is_dynamic: false,
         });
@@ -524,6 +728,7 @@ impl<'a> TsCtx<'a> {
                 raw_module: bounded_expr(node_text(node, self.source)),
                 imported_names: Vec::new(),
                 local_alias: None,
+                reexports: Vec::new(),
                 line,
                 is_dynamic: true,
             });
@@ -539,6 +744,7 @@ impl<'a> TsCtx<'a> {
                     raw_module: unquote(node_text(first, self.source)),
                     imported_names: Vec::new(),
                     local_alias: None,
+                    reexports: Vec::new(),
                     line,
                     is_dynamic: false,
                 });
@@ -556,6 +762,7 @@ impl<'a> TsCtx<'a> {
                     raw_module: bounded_expr(node_text(first, self.source)),
                     imported_names: Vec::new(),
                     local_alias: None,
+                    reexports: Vec::new(),
                     line,
                     is_dynamic: true,
                 });
@@ -708,7 +915,14 @@ impl<'a> TsCtx<'a> {
             if let Some(cf_ref) = cf.as_deref_mut() {
                 self.walk_function_body(func_node, scope, 0, &mut BTreeSet::new(), cf_ref);
             } else {
-                self.visit_node(func_node, scope, false, false, &mut BTreeSet::new());
+                self.visit_node(
+                    func_node,
+                    scope,
+                    false,
+                    false,
+                    &mut Vec::new(),
+                    &mut BTreeSet::new(),
+                );
             }
         }
 
@@ -723,6 +937,7 @@ impl<'a> TsCtx<'a> {
                     }
                 }
                 if matches!(arg.kind(), "arrow_function" | "function_expression") {
+                    self.scan_parameter_decorators(arg);
                     let cb_scope = callback_scope_override.as_deref().unwrap_or(scope);
                     if let Some(body) = arg.child_by_field_name("body") {
                         let mut cb_cf = ParsedControlFlow {
@@ -739,11 +954,37 @@ impl<'a> TsCtx<'a> {
                 } else if let Some(cf_ref) = cf.as_deref_mut() {
                     self.walk_function_body(arg, scope, 0, &mut BTreeSet::new(), cf_ref);
                 } else {
-                    self.visit_node(arg, scope, false, false, &mut BTreeSet::new());
+                    self.visit_node(
+                        arg,
+                        scope,
+                        false,
+                        false,
+                        &mut Vec::new(),
+                        &mut BTreeSet::new(),
+                    );
                 }
             }
         }
     }
+}
+
+fn find_direct_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| child.kind() == kind)
+}
+
+fn find_descendant_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == kind {
+            return Some(child);
+        }
+        if let Some(found) = find_descendant_kind(child, kind) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn unquote(raw: &str) -> String {
