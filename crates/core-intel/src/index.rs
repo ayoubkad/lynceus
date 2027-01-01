@@ -28,9 +28,17 @@ use crate::profiles::{
 };
 use crate::snapshot::{RepoSession, SnapshotEntryKind};
 
-const INDEX_SCHEMA_VERSION: i64 = 2;
+use crate::summaries::{
+    DeclaredDependency, ResolvedDependency, is_exact_pinned_pypi_version, is_exact_pinned_version,
+    normalize_package_name,
+};
+
+const INDEX_SCHEMA_VERSION: i64 = 4;
 const MAX_SOURCE_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LOCKFILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LOCKFILE_ENTRIES: usize = 50_000;
+const MAX_LOCKFILE_DEPTH: usize = 32;
 
 /// Resolved call edge linking caller and callee qualified symbols across indexed modules.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -163,7 +171,7 @@ impl IncrementalIndex {
         let rebuilt_from_corruption = self.rebuilt_from_corruption;
         self.rebuilt_from_corruption = false;
 
-        let inventory = extract_inventory(session)?;
+        let mut inventory = self.extract_inventory_cached(session)?;
         let config_digest = &inventory.config_digest;
         let deps_digest = &inventory.dependencies_digest;
 
@@ -178,6 +186,14 @@ impl IncrementalIndex {
             language: Language,
             syntax_key: Sha256Digest,
             syntax: SyntaxSummary,
+        }
+        impl HasSyntaxAndPath for FileWork {
+            fn syntax(&self) -> &SyntaxSummary {
+                &self.syntax
+            }
+            fn logical_path(&self) -> &str {
+                &self.logical_path
+            }
         }
 
         let mut files: BTreeMap<String, FileWork> = BTreeMap::new();
@@ -228,8 +244,9 @@ impl IncrementalIndex {
             );
         }
 
-        // Build global module-to-exported-symbols map so import resolution is deterministic.
+        // Build global module-to-exported-symbols map and propagate TS re-exports to fixed point.
         let mut exports_by_module: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut namespace_exports: BTreeMap<(String, String), String> = BTreeMap::new();
         for (mod_id, fw) in &files {
             let mut exps = BTreeMap::new();
             for sym in &fw.syntax.symbols {
@@ -238,6 +255,13 @@ impl IncrementalIndex {
                 }
             }
             exports_by_module.insert(mod_id.clone(), exps);
+        }
+        if propagate_reexports(&files, &mut exports_by_module, &mut namespace_exports) {
+            inventory
+                .manifest_gaps
+                .push("reexport-propagation-truncated".to_owned());
+            inventory.manifest_gaps.sort();
+            inventory.manifest_gaps.dedup();
         }
 
         // Compute direct dependency module IDs and per-module semantic keys.
@@ -286,6 +310,15 @@ impl IncrementalIndex {
                     exps_json.push(JcsValue::String(format!("{k}={v}")));
                 }
             }
+            for ((ns_mod, ns_name), target_mod) in &namespace_exports {
+                if ns_mod == mod_id {
+                    exps_json.push(JcsValue::String(format!("ns:{ns_name}={target_mod}")));
+                }
+            }
+            exps_json.sort_by(|a, b| match (a, b) {
+                (JcsValue::String(sa), JcsValue::String(sb)) => sa.cmp(sb),
+                _ => std::cmp::Ordering::Equal,
+            });
             let mut obj = BTreeMap::new();
             obj.insert("exports".to_owned(), JcsValue::Array(exps_json));
             obj.insert(
@@ -363,6 +396,7 @@ impl IncrementalIndex {
                 deps,
                 sem_key.clone(),
                 &exports_by_module,
+                &namespace_exports,
                 &files
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.logical_path.as_str()))
@@ -627,6 +661,15 @@ fn open_and_verify_db(path: &Path) -> Result<Connection, IntelError> {
                  file_sha256 TEXT NOT NULL,
                  semantic_key TEXT NOT NULL,
                  payload_jcs TEXT NOT NULL
+             );
+             CREATE TABLE lockfile_entries (
+                 lockfile_path TEXT NOT NULL,
+                 lockfile_sha256 TEXT NOT NULL,
+                 ecosystem TEXT NOT NULL,
+                 package_name TEXT NOT NULL,
+                 version TEXT NOT NULL,
+                 direct INTEGER NOT NULL,
+                 PRIMARY KEY (lockfile_path, ecosystem, package_name, version)
              );",
         )
         .map_err(|e| IntelError::IndexError(format!("create index schema: {e}")))?;
@@ -823,6 +866,196 @@ fn resolve_import_module<T>(
     None
 }
 
+fn propagate_reexports<T>(
+    files: &BTreeMap<String, T>,
+    exports_by_module: &mut BTreeMap<String, BTreeMap<String, String>>,
+    namespace_exports: &mut BTreeMap<(String, String), String>,
+) -> bool
+where
+    T: HasSyntaxAndPath,
+{
+    let max_iters = files.len().clamp(1, 32);
+    let mut truncated = false;
+    for iter_idx in 0..max_iters {
+        let mut changed = false;
+        for (mod_id, fw) in files {
+            for imp in &fw.syntax().imports {
+                if imp.is_dynamic || imp.reexports.is_empty() {
+                    continue;
+                }
+                let Some(target_mod) =
+                    resolve_import_module(mod_id, fw.logical_path(), &imp.raw_module, files)
+                else {
+                    continue;
+                };
+                let target_exps = exports_by_module
+                    .get(&target_mod)
+                    .cloned()
+                    .unwrap_or_default();
+                let mod_exps = exports_by_module.entry(mod_id.clone()).or_default();
+                for (src_name, exp_name) in &imp.reexports {
+                    if src_name == "*" && exp_name == "*" {
+                        for (k, v) in &target_exps {
+                            if !mod_exps.contains_key(k) {
+                                mod_exps.insert(k.clone(), v.clone());
+                                changed = true;
+                            }
+                        }
+                    } else if src_name == "*" {
+                        let key = (mod_id.clone(), exp_name.clone());
+                        if let std::collections::btree_map::Entry::Vacant(e) =
+                            namespace_exports.entry(key)
+                        {
+                            e.insert(target_mod.clone());
+                            changed = true;
+                        }
+                    } else if let Some(qname) = target_exps.get(src_name)
+                        && !mod_exps.contains_key(exp_name)
+                    {
+                        mod_exps.insert(exp_name.clone(), qname.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        if iter_idx + 1 == max_iters {
+            truncated = true;
+        }
+    }
+    truncated
+}
+
+trait HasSyntaxAndPath {
+    fn syntax(&self) -> &SyntaxSummary;
+    fn logical_path(&self) -> &str;
+}
+
+impl IncrementalIndex {
+    fn load_lockfile_cache(
+        &self,
+        lockfile_path: &str,
+        lockfile_sha256: &str,
+    ) -> Result<Option<Vec<ResolvedDependency>>, IntelError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT ecosystem, package_name, version, direct FROM lockfile_entries \
+                 WHERE lockfile_path = ?1 AND lockfile_sha256 = ?2 \
+                 ORDER BY ecosystem, package_name, version",
+            )
+            .map_err(|e| IntelError::IndexError(format!("prepare lockfile cache lookup: {e}")))?;
+        let mut rows = stmt
+            .query(params![lockfile_path, lockfile_sha256])
+            .map_err(|e| IntelError::IndexError(format!("query lockfile cache: {e}")))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| IntelError::IndexError(format!("read lockfile row: {e}")))?
+        {
+            let ecosystem: String = row
+                .get(0)
+                .map_err(|e| IntelError::IndexError(format!("decode lock ecosystem: {e}")))?;
+            let name: String = row
+                .get(1)
+                .map_err(|e| IntelError::IndexError(format!("decode lock name: {e}")))?;
+            let version: String = row
+                .get(2)
+                .map_err(|e| IntelError::IndexError(format!("decode lock version: {e}")))?;
+            let direct_int: i64 = row
+                .get(3)
+                .map_err(|e| IntelError::IndexError(format!("decode lock direct: {e}")))?;
+            out.push(ResolvedDependency {
+                ecosystem,
+                name,
+                version,
+                source_file: lockfile_path.to_owned(),
+                direct: direct_int != 0,
+            });
+        }
+        if out.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(out))
+        }
+    }
+
+    fn persist_lockfile_cache(
+        &self,
+        active_lockfiles: &BTreeMap<String, (String, Vec<ResolvedDependency>)>,
+    ) -> Result<(), IntelError> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| IntelError::IndexError(format!("begin lockfile cache tx: {e}")))?;
+        let mut existing_paths = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT DISTINCT lockfile_path FROM lockfile_entries")
+                .map_err(|e| IntelError::IndexError(format!("list cached lockfiles: {e}")))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| IntelError::IndexError(format!("query cached lockfiles: {e}")))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| IntelError::IndexError(format!("read lockfile path: {e}")))?
+            {
+                let p: String = row
+                    .get(0)
+                    .map_err(|e| IntelError::IndexError(format!("decode lockfile path: {e}")))?;
+                existing_paths.push(p);
+            }
+        }
+        for stale in existing_paths {
+            if !active_lockfiles.contains_key(&stale) {
+                tx.execute(
+                    "DELETE FROM lockfile_entries WHERE lockfile_path = ?1",
+                    params![stale],
+                )
+                .map_err(|e| IntelError::IndexError(format!("delete stale lockfile: {e}")))?;
+            }
+        }
+        for (lock_path, (sha, entries)) in active_lockfiles {
+            tx.execute(
+                "DELETE FROM lockfile_entries WHERE lockfile_path = ?1",
+                params![lock_path],
+            )
+            .map_err(|e| IntelError::IndexError(format!("refresh lockfile rows: {e}")))?;
+            for dep in entries {
+                tx.execute(
+                    "INSERT INTO lockfile_entries \
+                     (lockfile_path, lockfile_sha256, ecosystem, package_name, version, direct) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                     ON CONFLICT(lockfile_path, ecosystem, package_name, version) DO UPDATE SET \
+                     lockfile_sha256 = excluded.lockfile_sha256, \
+                     direct = MAX(lockfile_entries.direct, excluded.direct)",
+                    params![
+                        lock_path,
+                        sha,
+                        dep.ecosystem,
+                        dep.name,
+                        dep.version,
+                        if dep.direct { 1i64 } else { 0i64 },
+                    ],
+                )
+                .map_err(|e| IntelError::IndexError(format!("insert lockfile entry: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| IntelError::IndexError(format!("commit lockfile cache tx: {e}")))?;
+        Ok(())
+    }
+
+    fn extract_inventory_cached(
+        &self,
+        session: &RepoSession,
+    ) -> Result<InventorySummary, IntelError> {
+        extract_inventory_inner(session, Some(self))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_module_semantics(
     module_id: String,
@@ -833,6 +1066,7 @@ fn resolve_module_semantics(
     deps: Vec<String>,
     semantic_key_digest: Sha256Digest,
     exports_by_module: &BTreeMap<String, BTreeMap<String, String>>,
+    namespace_exports: &BTreeMap<(String, String), String>,
     all_module_paths: &BTreeMap<&str, &str>,
 ) -> SemanticModuleEntry {
     // Build local symbol & import binding tables.
@@ -874,6 +1108,10 @@ fn resolve_module_semantics(
                         }
                     } else if let Some(qname) = exps.get(name) {
                         imported_symbols.insert(name.clone(), (target_mod.clone(), qname.clone()));
+                    } else if let Some(ns_target) =
+                        namespace_exports.get(&(target_mod.clone(), name.clone()))
+                    {
+                        module_aliases.insert(name.clone(), ns_target.clone());
                     }
                 }
             }
@@ -1039,10 +1277,14 @@ fn is_known_stdlib_or_builtin(spec: &str, language: Language) -> bool {
     }
 }
 
-fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelError> {
+fn extract_inventory_inner(
+    session: &RepoSession,
+    cache: Option<&IncrementalIndex>,
+) -> Result<InventorySummary, IntelError> {
     let mut inv = InventorySummary::default();
     let mut config_items: BTreeMap<String, JcsValue> = BTreeMap::new();
     let mut dep_items: BTreeSet<String> = BTreeSet::new();
+    let mut active_lockfiles: BTreeMap<String, (String, Vec<ResolvedDependency>)> = BTreeMap::new();
 
     for entry in session.manifest() {
         let p = entry.path.as_str();
@@ -1081,35 +1323,104 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
                 JcsValue::String(entry.sha256.as_str().to_owned()),
             );
             dep_items.insert(format!("py:{p}:{}", entry.sha256.as_str()));
-            match session
-                .resolve_logical_path(p)
-                .and_then(|h| session.read_file_bytes(&h, 4 * 1024 * 1024))
-            {
-                Ok(bytes) => {
-                    if file_name.starts_with("requirements") {
-                        for line in String::from_utf8_lossy(&bytes).lines() {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty()
-                                && !trimmed.starts_with('#')
-                                && !trimmed.starts_with('-')
-                            {
-                                inv.declared_dependencies.push(trimmed.to_owned());
+            if file_name == "Pipfile.lock" {
+                let cached = cache.and_then(|c| {
+                    c.load_lockfile_cache(p, entry.sha256.as_str())
+                        .ok()
+                        .flatten()
+                });
+                if let Some(entries) = cached {
+                    for dep in &entries {
+                        inv.declared_dependencies
+                            .push(format!("{}=={}", dep.name, dep.version));
+                    }
+                    inv.resolved_dependencies.extend(entries.clone());
+                    active_lockfiles
+                        .insert(p.to_owned(), (entry.sha256.as_str().to_owned(), entries));
+                } else {
+                    match session
+                        .resolve_logical_path(p)
+                        .and_then(|h| session.read_file_bytes(&h, MAX_LOCKFILE_BYTES))
+                        .and_then(|bytes| parse_pipfile_lock(p, &bytes))
+                    {
+                        Ok(entries) => {
+                            for dep in &entries {
+                                inv.declared_dependencies
+                                    .push(format!("{}=={}", dep.name, dep.version));
                             }
+                            inv.resolved_dependencies.extend(entries.clone());
+                            active_lockfiles
+                                .insert(p.to_owned(), (entry.sha256.as_str().to_owned(), entries));
                         }
-                    } else if file_name == "pyproject.toml" {
-                        match parse_pyproject_dependencies(&bytes) {
-                            Ok(deps) => inv.declared_dependencies.extend(deps),
-                            Err(_) => inv.manifest_gaps.push(format!("unparseable-manifest:{p}")),
-                        }
-                    } else if matches!(file_name, "uv.lock" | "poetry.lock") {
-                        match parse_lock_packages(&bytes) {
-                            Ok(deps) => inv.declared_dependencies.extend(deps),
-                            Err(_) => inv.manifest_gaps.push(format!("unparseable-manifest:{p}")),
-                        }
+                        Err(_) => inv.manifest_gaps.push(format!("unparseable-manifest:{p}")),
                     }
                 }
-                Err(_) => {
-                    inv.manifest_gaps.push(format!("unreadable-manifest:{p}"));
+            } else {
+                match session
+                    .resolve_logical_path(p)
+                    .and_then(|h| session.read_file_bytes(&h, MAX_LOCKFILE_BYTES))
+                {
+                    Ok(bytes) => {
+                        if file_name.starts_with("requirements") {
+                            for line in String::from_utf8_lossy(&bytes).lines() {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty()
+                                    && !trimmed.starts_with('#')
+                                    && !trimmed.starts_with('-')
+                                {
+                                    inv.declared_dependencies.push(trimmed.to_owned());
+                                    if let Some(rec) = parse_python_declared_dep(trimmed, p, true) {
+                                        inv.declared_dep_records.push(rec);
+                                    }
+                                }
+                            }
+                        } else if file_name == "pyproject.toml" {
+                            match parse_pyproject_dependencies(&bytes) {
+                                Ok(deps) => {
+                                    for d in &deps {
+                                        if let Some(rec) = parse_python_declared_dep(d, p, true) {
+                                            inv.declared_dep_records.push(rec);
+                                        }
+                                    }
+                                    inv.declared_dependencies.extend(deps);
+                                }
+                                Err(_) => {
+                                    inv.manifest_gaps.push(format!("unparseable-manifest:{p}"))
+                                }
+                            }
+                        } else if matches!(file_name, "uv.lock" | "poetry.lock") {
+                            match parse_lock_packages(&bytes) {
+                                Ok(deps) => {
+                                    let mut locked = Vec::new();
+                                    for d in &deps {
+                                        if let Some((name, ver)) = d.split_once("==")
+                                            && is_exact_pinned_pypi_version(ver)
+                                        {
+                                            locked.push(ResolvedDependency {
+                                                ecosystem: "PyPI".to_owned(),
+                                                name: normalize_package_name("PyPI", name),
+                                                version: ver.trim().to_owned(),
+                                                source_file: p.to_owned(),
+                                                direct: false,
+                                            });
+                                        }
+                                    }
+                                    inv.declared_dependencies.extend(deps);
+                                    inv.resolved_dependencies.extend(locked.clone());
+                                    active_lockfiles.insert(
+                                        p.to_owned(),
+                                        (entry.sha256.as_str().to_owned(), locked),
+                                    );
+                                }
+                                Err(_) => {
+                                    inv.manifest_gaps.push(format!("unparseable-manifest:{p}"))
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        inv.manifest_gaps.push(format!("unreadable-manifest:{p}"));
+                    }
                 }
             }
         }
@@ -1137,6 +1448,13 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
                                         _ => "*",
                                     };
                                     inv.declared_dependencies.push(format!("{name}@{ver_s}"));
+                                    inv.declared_dep_records.push(DeclaredDependency {
+                                        ecosystem: "npm".to_owned(),
+                                        name: normalize_package_name("npm", name),
+                                        version_spec: ver_s.to_owned(),
+                                        source_file: p.to_owned(),
+                                        direct: true,
+                                    });
                                 }
                             }
                         }
@@ -1147,6 +1465,70 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
                         }
                     }
                     _ => inv.manifest_gaps.push(format!("unparseable-manifest:{p}")),
+                }
+            } else if file_name == "package-lock.json" {
+                let cached = cache.and_then(|c| {
+                    c.load_lockfile_cache(p, entry.sha256.as_str())
+                        .ok()
+                        .flatten()
+                });
+                if let Some(entries) = cached {
+                    for dep in &entries {
+                        inv.declared_dependencies
+                            .push(format!("{}@{}", dep.name, dep.version));
+                    }
+                    inv.resolved_dependencies.extend(entries.clone());
+                    active_lockfiles
+                        .insert(p.to_owned(), (entry.sha256.as_str().to_owned(), entries));
+                } else {
+                    match session
+                        .resolve_logical_path(p)
+                        .and_then(|h| session.read_file_bytes(&h, MAX_LOCKFILE_BYTES))
+                        .and_then(|bytes| parse_package_lock_json(p, &bytes))
+                    {
+                        Ok(entries) => {
+                            for dep in &entries {
+                                inv.declared_dependencies
+                                    .push(format!("{}@{}", dep.name, dep.version));
+                            }
+                            inv.resolved_dependencies.extend(entries.clone());
+                            active_lockfiles
+                                .insert(p.to_owned(), (entry.sha256.as_str().to_owned(), entries));
+                        }
+                        Err(_) => inv.manifest_gaps.push(format!("unparseable-manifest:{p}")),
+                    }
+                }
+            } else if file_name == "pnpm-lock.yaml" {
+                let cached = cache.and_then(|c| {
+                    c.load_lockfile_cache(p, entry.sha256.as_str())
+                        .ok()
+                        .flatten()
+                });
+                if let Some(entries) = cached {
+                    for dep in &entries {
+                        inv.declared_dependencies
+                            .push(format!("{}@{}", dep.name, dep.version));
+                    }
+                    inv.resolved_dependencies.extend(entries.clone());
+                    active_lockfiles
+                        .insert(p.to_owned(), (entry.sha256.as_str().to_owned(), entries));
+                } else {
+                    match session
+                        .resolve_logical_path(p)
+                        .and_then(|h| session.read_file_bytes(&h, MAX_LOCKFILE_BYTES))
+                        .and_then(|bytes| parse_pnpm_lock_yaml(p, &bytes))
+                    {
+                        Ok(entries) => {
+                            for dep in &entries {
+                                inv.declared_dependencies
+                                    .push(format!("{}@{}", dep.name, dep.version));
+                            }
+                            inv.resolved_dependencies.extend(entries.clone());
+                            active_lockfiles
+                                .insert(p.to_owned(), (entry.sha256.as_str().to_owned(), entries));
+                        }
+                        Err(_) => inv.manifest_gaps.push(format!("unparseable-manifest:{p}")),
+                    }
                 }
             }
         }
@@ -1182,6 +1564,10 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
         }
     }
 
+    if let Some(c) = cache {
+        c.persist_lockfile_cache(&active_lockfiles)?;
+    }
+
     inv.python_manifests.sort();
     inv.ts_manifests.sort();
     inv.tsconfig_files.sort();
@@ -1190,6 +1576,10 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
     inv.native_extensions.sort();
     inv.declared_dependencies.sort();
     inv.declared_dependencies.dedup();
+    inv.declared_dep_records.sort();
+    inv.declared_dep_records.dedup();
+    inv.resolved_dependencies.sort();
+    inv.resolved_dependencies.dedup();
     inv.declared_cli_bins.sort();
     inv.declared_cli_bins.dedup();
     inv.manifest_gaps.sort();
@@ -1204,6 +1594,1055 @@ fn extract_inventory(session: &RepoSession) -> Result<InventorySummary, IntelErr
         .as_str()
         .to_owned();
     Ok(inv)
+}
+
+fn parse_python_declared_dep(
+    spec: &str,
+    source_file: &str,
+    direct: bool,
+) -> Option<DeclaredDependency> {
+    let trimmed = spec.split(';').next()?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed
+        .find(['=', '<', '>', '!', '~', '[', '@', ' '])
+        .unwrap_or(trimmed.len());
+    let name_raw = trimmed[..split_idx].trim();
+    if name_raw.is_empty() {
+        return None;
+    }
+    let ver_spec = trimmed[split_idx..].trim();
+    Some(DeclaredDependency {
+        ecosystem: "PyPI".to_owned(),
+        name: normalize_package_name("PyPI", name_raw),
+        version_spec: ver_spec.to_owned(),
+        source_file: source_file.to_owned(),
+        direct,
+    })
+}
+
+fn parse_package_lock_json(
+    source_file: &str,
+    bytes: &[u8],
+) -> Result<Vec<ResolvedDependency>, IntelError> {
+    if bytes.len() > MAX_LOCKFILE_BYTES {
+        return Err(IntelError::IndexError(
+            "package-lock.json exceeds size cap".into(),
+        ));
+    }
+    let val = parse_strict_json(bytes, MAX_LOCKFILE_BYTES)
+        .map_err(|e| IntelError::IndexError(format!("package-lock.json parse error: {e}")))?;
+    let JcsValue::Object(root) = val else {
+        return Err(IntelError::IndexError(
+            "package-lock.json root must be an object".into(),
+        ));
+    };
+    let lock_ver = match root.get("lockfileVersion") {
+        Some(JcsValue::Int(n)) => n.get(),
+        _ => {
+            return Err(IntelError::IndexError(
+                "package-lock.json missing integer lockfileVersion".into(),
+            ));
+        }
+    };
+    if !matches!(lock_ver, 1..=3) {
+        return Err(IntelError::IndexError(format!(
+            "unsupported package-lock.json lockfileVersion {lock_ver}"
+        )));
+    }
+    let mut direct_names = BTreeSet::new();
+    let mut out = BTreeMap::<(String, String), ResolvedDependency>::new();
+
+    if let Some(JcsValue::Object(pkgs)) = root.get("packages") {
+        if let Some(JcsValue::Object(root_pkg)) = pkgs.get("") {
+            for sec in ["dependencies", "devDependencies", "optionalDependencies"] {
+                if let Some(JcsValue::Object(sec_map)) = root_pkg.get(sec) {
+                    for name in sec_map.keys() {
+                        direct_names.insert(normalize_package_name("npm", name));
+                    }
+                }
+            }
+        }
+        for (pkg_key, pkg_val) in pkgs {
+            if pkg_key.is_empty() {
+                continue;
+            }
+            if out.len() >= MAX_LOCKFILE_ENTRIES {
+                return Err(IntelError::IndexError(
+                    "package-lock.json entry count exceeds cap".into(),
+                ));
+            }
+            let JcsValue::Object(pm) = pkg_val else {
+                return Err(IntelError::IndexError(
+                    "package-lock.json packages entry must be an object".into(),
+                ));
+            };
+            if let Some(link_val) = pm.get("link")
+                && !matches!(link_val, JcsValue::Bool(false))
+            {
+                return Err(IntelError::IndexError(format!(
+                    "package-lock.json entry '{pkg_key}' is a local link or has invalid link field"
+                )));
+            }
+            if let Some(resolved_val) = pm.get("resolved") {
+                let JcsValue::String(resolved) = resolved_val else {
+                    return Err(IntelError::IndexError(format!(
+                        "package-lock.json entry '{pkg_key}' has non-string resolved field"
+                    )));
+                };
+                if !is_registry_npm_resolved(resolved) {
+                    return Err(IntelError::IndexError(format!(
+                        "package-lock.json entry '{pkg_key}' has non-registry resolved '{resolved}'"
+                    )));
+                }
+            }
+            let Some(JcsValue::String(ver)) = pm.get("version") else {
+                return Err(IntelError::IndexError(format!(
+                    "package-lock.json entry '{pkg_key}' missing version string"
+                )));
+            };
+            if !is_exact_pinned_version(ver) {
+                return Err(IntelError::IndexError(format!(
+                    "package-lock.json entry '{pkg_key}' has non-exact version '{ver}'"
+                )));
+            }
+            let raw_name = pkg_key
+                .rsplit("node_modules/")
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    IntelError::IndexError(format!(
+                        "package-lock.json invalid package key '{pkg_key}'"
+                    ))
+                })?;
+            let norm_name = normalize_package_name("npm", raw_name);
+            if let Some(name_val) = pm.get("name") {
+                let JcsValue::String(alias_name) = name_val else {
+                    return Err(IntelError::IndexError(format!(
+                        "package-lock.json entry '{pkg_key}' has non-string name field"
+                    )));
+                };
+                if normalize_package_name("npm", alias_name) != norm_name {
+                    return Err(IntelError::IndexError(format!(
+                        "package-lock.json entry '{pkg_key}' aliases '{alias_name}'"
+                    )));
+                }
+            }
+            let is_direct = pkg_key.matches("node_modules/").count() == 1
+                && (direct_names.is_empty() || direct_names.contains(&norm_name));
+            out.entry((norm_name.clone(), ver.clone()))
+                .and_modify(|e| {
+                    if is_direct {
+                        e.direct = true;
+                    }
+                })
+                .or_insert_with(|| ResolvedDependency {
+                    ecosystem: "npm".to_owned(),
+                    name: norm_name,
+                    version: ver.clone(),
+                    source_file: source_file.to_owned(),
+                    direct: is_direct,
+                });
+        }
+        return Ok(out.into_values().collect());
+    }
+
+    if let Some(JcsValue::Object(deps)) = root.get("dependencies") {
+        collect_npm_v1_dependencies(deps, source_file, 0, &mut out)?;
+        return Ok(out.into_values().collect());
+    }
+
+    Err(IntelError::IndexError(
+        "package-lock.json missing both 'packages' and 'dependencies'".into(),
+    ))
+}
+
+fn is_registry_npm_resolved(resolved: &str) -> bool {
+    if resolved.is_empty()
+        || resolved.trim() != resolved
+        || !resolved.starts_with("https://")
+        || resolved.contains('\\')
+        || resolved.contains('?')
+        || resolved.contains('#')
+        || resolved
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x21 || b == 0x7f)
+    {
+        return false;
+    }
+    let after_scheme = &resolved["https://".len()..];
+    let Some((authority, path_rest)) = after_scheme.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('%')
+        || !matches!(authority, "registry.npmjs.org" | "registry.yarnpkg.com")
+    {
+        return false;
+    }
+    let path_lower = path_rest.to_ascii_lowercase();
+    !path_rest.is_empty()
+        && path_rest.len() > ".tgz".len()
+        && !path_rest.contains("..")
+        && !path_lower.ends_with(".git")
+        && !path_lower.contains(".git/")
+        && path_lower.ends_with(".tgz")
+}
+
+fn collect_npm_v1_dependencies(
+    deps: &BTreeMap<String, JcsValue>,
+    source_file: &str,
+    depth: usize,
+    out: &mut BTreeMap<(String, String), ResolvedDependency>,
+) -> Result<(), IntelError> {
+    if depth > MAX_LOCKFILE_DEPTH {
+        return Err(IntelError::IndexError(
+            "package-lock.json v1 dependency nesting exceeded cap".into(),
+        ));
+    }
+    for (raw_name, val) in deps {
+        if out.len() >= MAX_LOCKFILE_ENTRIES {
+            return Err(IntelError::IndexError(
+                "package-lock.json entry count exceeds cap".into(),
+            ));
+        }
+        let JcsValue::Object(dm) = val else {
+            return Err(IntelError::IndexError(
+                "package-lock.json v1 dependency must be an object".into(),
+            ));
+        };
+        let Some(JcsValue::String(ver)) = dm.get("version") else {
+            return Err(IntelError::IndexError(format!(
+                "package-lock.json v1 dependency '{raw_name}' missing version string"
+            )));
+        };
+        let ver_lower = ver.to_ascii_lowercase();
+        if ver_lower.starts_with("file:")
+            || ver_lower.starts_with("link:")
+            || ver_lower.starts_with("git+")
+            || ver_lower.starts_with("git://")
+            || ver_lower.starts_with("http://")
+            || ver_lower.starts_with("https://")
+            || ver_lower.starts_with("github:")
+            || ver_lower.starts_with("gitlab:")
+            || ver_lower.starts_with("bitbucket:")
+            || ver_lower.starts_with("ssh://")
+        {
+            return Err(IntelError::IndexError(format!(
+                "package-lock.json v1 dependency '{raw_name}' uses local/git/URL version '{ver}'"
+            )));
+        }
+        if let Some(resolved_val) = dm.get("resolved") {
+            let JcsValue::String(resolved) = resolved_val else {
+                return Err(IntelError::IndexError(format!(
+                    "package-lock.json v1 dependency '{raw_name}' has non-string resolved field"
+                )));
+            };
+            if !is_registry_npm_resolved(resolved) {
+                return Err(IntelError::IndexError(format!(
+                    "package-lock.json v1 dependency '{raw_name}' has non-registry resolved '{resolved}'"
+                )));
+            }
+        }
+        if !is_exact_pinned_version(ver) {
+            return Err(IntelError::IndexError(format!(
+                "package-lock.json v1 dependency '{raw_name}' has non-exact version '{ver}'"
+            )));
+        }
+        let norm_name = normalize_package_name("npm", raw_name);
+        if let Some(name_val) = dm.get("name") {
+            let JcsValue::String(alias_name) = name_val else {
+                return Err(IntelError::IndexError(format!(
+                    "package-lock.json v1 dependency '{raw_name}' has non-string name field"
+                )));
+            };
+            if normalize_package_name("npm", alias_name) != norm_name {
+                return Err(IntelError::IndexError(format!(
+                    "package-lock.json v1 dependency '{raw_name}' aliases '{alias_name}'"
+                )));
+            }
+        }
+        let is_direct = depth == 0;
+        out.entry((norm_name.clone(), ver.clone()))
+            .and_modify(|e| {
+                if is_direct {
+                    e.direct = true;
+                }
+            })
+            .or_insert_with(|| ResolvedDependency {
+                ecosystem: "npm".to_owned(),
+                name: norm_name,
+                version: ver.clone(),
+                source_file: source_file.to_owned(),
+                direct: is_direct,
+            });
+        if let Some(JcsValue::Object(nested)) = dm.get("dependencies") {
+            collect_npm_v1_dependencies(nested, source_file, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_pipfile_lock(
+    source_file: &str,
+    bytes: &[u8],
+) -> Result<Vec<ResolvedDependency>, IntelError> {
+    if bytes.len() > MAX_LOCKFILE_BYTES {
+        return Err(IntelError::IndexError(
+            "Pipfile.lock exceeds size cap".into(),
+        ));
+    }
+    let val = parse_strict_json(bytes, MAX_LOCKFILE_BYTES)
+        .map_err(|e| IntelError::IndexError(format!("Pipfile.lock parse error: {e}")))?;
+    let JcsValue::Object(root) = val else {
+        return Err(IntelError::IndexError(
+            "Pipfile.lock root must be an object".into(),
+        ));
+    };
+    let mut saw_section = false;
+    let mut out = BTreeMap::<(String, String), ResolvedDependency>::new();
+    for section in ["default", "develop"] {
+        let Some(sec_val) = root.get(section) else {
+            continue;
+        };
+        saw_section = true;
+        let JcsValue::Object(sec_map) = sec_val else {
+            return Err(IntelError::IndexError(format!(
+                "Pipfile.lock section '{section}' must be an object"
+            )));
+        };
+        for (raw_name, meta_val) in sec_map {
+            if out.len() >= MAX_LOCKFILE_ENTRIES {
+                return Err(IntelError::IndexError(
+                    "Pipfile.lock entry count exceeds cap".into(),
+                ));
+            }
+            let JcsValue::Object(meta) = meta_val else {
+                return Err(IntelError::IndexError(format!(
+                    "Pipfile.lock entry '{raw_name}' must be an object"
+                )));
+            };
+            // M6A-05 / P2-03: fail closed on any editable value other than false or non-registry source overrides.
+            if let Some(ed) = meta.get("editable")
+                && !matches!(ed, JcsValue::Bool(false))
+            {
+                return Err(IntelError::IndexError(format!(
+                    "Pipfile.lock entry '{raw_name}' uses editable or non-boolean editable field"
+                )));
+            }
+            if [
+                "path",
+                "git",
+                "file",
+                "hg",
+                "svn",
+                "bzr",
+                "ref",
+                "url",
+                "subdirectory",
+                "vcs",
+                "uri",
+                "index",
+            ]
+            .iter()
+            .any(|k| meta.contains_key(*k))
+            {
+                return Err(IntelError::IndexError(format!(
+                    "Pipfile.lock entry '{raw_name}' uses non-registry source override"
+                )));
+            }
+            let Some(JcsValue::String(ver_raw)) = meta.get("version") else {
+                return Err(IntelError::IndexError(format!(
+                    "Pipfile.lock entry '{raw_name}' missing version string"
+                )));
+            };
+            let Some(stripped) = ver_raw.strip_prefix("==") else {
+                return Err(IntelError::IndexError(format!(
+                    "Pipfile.lock entry '{raw_name}' version must start with '=='"
+                )));
+            };
+            if !is_exact_pinned_pypi_version(stripped) {
+                return Err(IntelError::IndexError(format!(
+                    "Pipfile.lock entry '{raw_name}' has invalid pinned version '{stripped}'"
+                )));
+            }
+            let norm_name = normalize_package_name("PyPI", raw_name);
+            out.entry((norm_name.clone(), stripped.to_owned()))
+                .or_insert_with(|| ResolvedDependency {
+                    ecosystem: "PyPI".to_owned(),
+                    name: norm_name,
+                    version: stripped.to_owned(),
+                    source_file: source_file.to_owned(),
+                    direct: true,
+                });
+        }
+    }
+    if !saw_section {
+        return Err(IntelError::IndexError(
+            "Pipfile.lock missing both 'default' and 'develop' sections".into(),
+        ));
+    }
+    Ok(out.into_values().collect())
+}
+
+fn parse_pnpm_lock_yaml(
+    source_file: &str,
+    bytes: &[u8],
+) -> Result<Vec<ResolvedDependency>, IntelError> {
+    if bytes.len() > MAX_LOCKFILE_BYTES {
+        return Err(IntelError::IndexError(
+            "pnpm-lock.yaml exceeds size cap".into(),
+        ));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| IntelError::IndexError("pnpm-lock.yaml is not valid UTF-8".into()))?;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TopSection {
+        None,
+        Importers,
+        Packages,
+        PatchedDependencies,
+        Other,
+    }
+
+    let mut lock_version: Option<String> = None;
+    let mut saw_known_section = false;
+    let mut section = TopSection::None;
+    let mut seen_top_keys = BTreeSet::<String>::new();
+    let mut in_importer_dep_group = false;
+    let mut importer_dep_group_indent = 0usize;
+    let mut current_dep: Option<(String, Option<String>, Option<String>)> = None;
+    let mut current_dep_indent = 0usize;
+    let mut in_package_header = false;
+    let mut in_pkg_resolution = false;
+    let mut seen_package_keys = BTreeSet::<String>::new();
+    let mut out = BTreeMap::<(String, String), ResolvedDependency>::new();
+
+    let flush_importer_dep = |cur: &mut Option<(String, Option<String>, Option<String>)>,
+                              out_map: &mut BTreeMap<(String, String), ResolvedDependency>|
+     -> Result<(), IntelError> {
+        let Some((dep_name, spec_opt, ver_opt)) = cur.take() else {
+            return Ok(());
+        };
+        if let Some(spec_val) = spec_opt.as_deref()
+            && (is_patched_pnpm_marker(spec_val) || is_local_pnpm_spec(spec_val))
+        {
+            return Err(IntelError::IndexError(format!(
+                "pnpm-lock.yaml importer '{dep_name}' uses patched or local specifier '{spec_val}'"
+            )));
+        }
+        if let Some(ver_raw) = ver_opt.as_deref() {
+            if is_patched_pnpm_marker(ver_raw) || is_local_pnpm_spec(ver_raw) {
+                return Err(IntelError::IndexError(format!(
+                    "pnpm-lock.yaml importer '{dep_name}' uses patched or local version '{ver_raw}'"
+                )));
+            }
+            let clean_ver = strip_pnpm_peer_suffix(ver_raw);
+            if is_exact_pinned_version(&clean_ver) {
+                insert_pnpm_dep(out_map, &dep_name, &clean_ver, source_file, true)?;
+            }
+        }
+        Ok(())
+    };
+
+    for raw_line in text.lines() {
+        let stripped_comment = strip_yaml_comment(raw_line)?;
+        if stripped_comment.trim().is_empty() || matches!(stripped_comment.trim(), "---" | "...") {
+            continue;
+        }
+        let leading_tabs = stripped_comment.bytes().take_while(|b| *b == b'\t').count();
+        let leading_spaces = stripped_comment.bytes().take_while(|b| *b == b' ').count();
+        if leading_tabs > 0 || stripped_comment[leading_spaces..].starts_with('\t') {
+            return Err(IntelError::IndexError(
+                "pnpm-lock.yaml forbids tab indentation".into(),
+            ));
+        }
+        let trimmed = stripped_comment.trim();
+        if has_unquoted_yaml_anchor_or_alias(trimmed) {
+            return Err(IntelError::IndexError(
+                "pnpm-lock.yaml forbids YAML anchors/aliases (&/*)".into(),
+            ));
+        }
+        if trimmed.starts_with('-') {
+            return Err(IntelError::IndexError(
+                "pnpm-lock.yaml forbids unsupported YAML sequence syntax".into(),
+            ));
+        }
+        let (raw_key, raw_val) = split_yaml_mapping_line(trimmed)?;
+        let key = unquote_yaml_scalar(raw_key)?;
+        let val = raw_val.trim();
+        if key == "<<" {
+            return Err(IntelError::IndexError(
+                "pnpm-lock.yaml forbids YAML merge keys (<<)".into(),
+            ));
+        }
+        let allow_pkg_metadata_flow = section == TopSection::Packages
+            && in_package_header
+            && leading_spaces >= 4
+            && matches!(
+                key.as_str(),
+                "resolution"
+                    | "engines"
+                    | "peerDependencies"
+                    | "peerDependenciesMeta"
+                    | "dependencies"
+                    | "optionalDependencies"
+            );
+        if !allow_pkg_metadata_flow && has_unquoted_yaml_flow(trimmed) {
+            return Err(IntelError::IndexError(
+                "pnpm-lock.yaml forbids unsupported YAML flow syntax".into(),
+            ));
+        }
+
+        if leading_spaces == 0 {
+            flush_importer_dep(&mut current_dep, &mut out)?;
+            in_importer_dep_group = false;
+            in_package_header = false;
+            in_pkg_resolution = false;
+            if matches!(
+                key.as_str(),
+                "lockfileVersion" | "importers" | "packages" | "patchedDependencies"
+            ) && !seen_top_keys.insert(key.clone())
+            {
+                return Err(IntelError::IndexError(format!(
+                    "duplicate top-level key '{key}' in pnpm-lock.yaml"
+                )));
+            }
+            if key == "lockfileVersion" {
+                let v = unquote_yaml_scalar(val)?;
+                if v.is_empty() || !v.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err(IntelError::IndexError(format!(
+                        "invalid pnpm lockfileVersion '{v}'"
+                    )));
+                }
+                lock_version = Some(v);
+                section = TopSection::Other;
+            } else if key == "importers" {
+                if !val.is_empty() {
+                    return Err(IntelError::IndexError(
+                        "pnpm-lock.yaml 'importers' section header must have empty value".into(),
+                    ));
+                }
+                saw_known_section = true;
+                section = TopSection::Importers;
+            } else if key == "packages" {
+                if !val.is_empty() {
+                    return Err(IntelError::IndexError(
+                        "pnpm-lock.yaml 'packages' section header must have empty value".into(),
+                    ));
+                }
+                saw_known_section = true;
+                section = TopSection::Packages;
+            } else if key == "patchedDependencies" {
+                if !val.is_empty() {
+                    return Err(IntelError::IndexError(
+                        "pnpm-lock.yaml 'patchedDependencies' section header must have empty value"
+                            .into(),
+                    ));
+                }
+                section = TopSection::PatchedDependencies;
+            } else {
+                section = TopSection::Other;
+            }
+            continue;
+        }
+
+        if leading_spaces == 1 || !leading_spaces.is_multiple_of(2) {
+            return Err(IntelError::IndexError(format!(
+                "unexpected odd indentation ({leading_spaces}) in pnpm-lock.yaml"
+            )));
+        }
+
+        match section {
+            TopSection::Importers => {
+                if in_importer_dep_group && leading_spaces <= importer_dep_group_indent {
+                    flush_importer_dep(&mut current_dep, &mut out)?;
+                    in_importer_dep_group = false;
+                }
+                if !in_importer_dep_group {
+                    if matches!(
+                        key.as_str(),
+                        "dependencies" | "devDependencies" | "optionalDependencies"
+                    ) {
+                        if !val.is_empty() {
+                            return Err(IntelError::IndexError(format!(
+                                "pnpm-lock.yaml '{key}' mapping must have empty value"
+                            )));
+                        }
+                        in_importer_dep_group = true;
+                        importer_dep_group_indent = leading_spaces;
+                        current_dep = None;
+                    }
+                    continue;
+                }
+                if let Some((dep_name, spec_opt, ver_opt)) = current_dep.as_mut()
+                    && leading_spaces > current_dep_indent
+                {
+                    if key == "specifier" {
+                        let spec_val = unquote_yaml_scalar(val)?;
+                        if spec_opt.replace(spec_val).is_some() {
+                            return Err(IntelError::IndexError(format!(
+                                "duplicate specifier for pnpm-lock.yaml importer '{dep_name}'"
+                            )));
+                        }
+                    } else if key == "version" {
+                        let ver_raw = unquote_yaml_scalar(val)?;
+                        if ver_opt.replace(ver_raw).is_some() {
+                            return Err(IntelError::IndexError(format!(
+                                "duplicate version for pnpm-lock.yaml importer '{dep_name}'"
+                            )));
+                        }
+                    }
+                    continue;
+                }
+                // Direct child of dependencies/devDependencies/optionalDependencies: flush prior dep first.
+                flush_importer_dep(&mut current_dep, &mut out)?;
+                current_dep_indent = leading_spaces;
+                if val.is_empty() {
+                    current_dep = Some((key, None, None));
+                } else {
+                    // v5 shorthand: `pkg: 1.2.3`
+                    let ver_raw = unquote_yaml_scalar(val)?;
+                    if is_patched_pnpm_marker(&ver_raw) || is_local_pnpm_spec(&ver_raw) {
+                        return Err(IntelError::IndexError(format!(
+                            "pnpm-lock.yaml importer '{key}' uses patched or local version '{ver_raw}'"
+                        )));
+                    }
+                    let clean_ver = strip_pnpm_peer_suffix(&ver_raw);
+                    if is_exact_pinned_version(&clean_ver) {
+                        insert_pnpm_dep(&mut out, &key, &clean_ver, source_file, true)?;
+                    }
+                }
+            }
+            TopSection::Packages => {
+                // Package header keys MUST sit at indent 2; metadata requires a preceding header.
+                if leading_spaces == 2 {
+                    if !val.is_empty() {
+                        return Err(IntelError::IndexError(
+                            "pnpm-lock.yaml package header must have empty value".into(),
+                        ));
+                    }
+                    if !seen_package_keys.insert(key.clone()) {
+                        return Err(IntelError::IndexError(format!(
+                            "duplicate package key '{key}' in pnpm-lock.yaml"
+                        )));
+                    }
+                    in_package_header = true;
+                    in_pkg_resolution = false;
+                    match parse_pnpm_package_key_with_patch(&key) {
+                        Some((name, ver, false)) => {
+                            insert_pnpm_dep(&mut out, &name, &ver, source_file, false)?;
+                        }
+                        Some((_, _, true)) => {
+                            return Err(IntelError::IndexError(format!(
+                                "pnpm-lock.yaml contains locally patched package '{key}'"
+                            )));
+                        }
+                        None => {
+                            return Err(IntelError::IndexError(format!(
+                                "pnpm-lock.yaml contains non-exact or invalid package key '{key}'"
+                            )));
+                        }
+                    }
+                } else if !in_package_header {
+                    return Err(IntelError::IndexError(
+                        "unexpected indentation under pnpm-lock.yaml packages section".into(),
+                    ));
+                } else if leading_spaces == 4 {
+                    if key == "resolution" {
+                        in_pkg_resolution = true;
+                        if !val.is_empty() {
+                            validate_pnpm_resolution_flow(val)?;
+                            in_pkg_resolution = false;
+                        }
+                    } else {
+                        in_pkg_resolution = false;
+                        if matches!(key.as_str(), "id" | "version") && !val.is_empty() {
+                            let fv = unquote_yaml_scalar(val)?;
+                            if is_local_pnpm_spec(&fv) || is_patched_pnpm_marker(&fv) {
+                                return Err(IntelError::IndexError(format!(
+                                    "pnpm-lock.yaml package metadata '{key}' uses local/patched value '{fv}'"
+                                )));
+                            }
+                        }
+                    }
+                } else if in_pkg_resolution && leading_spaces >= 6 {
+                    let fv = unquote_yaml_scalar(val)?;
+                    validate_pnpm_resolution_field(&key, &fv)?;
+                }
+            }
+            TopSection::PatchedDependencies => {
+                // P2-01: fail closed on ANY entry under patchedDependencies (bare, range, scoped, quoted, or versioned).
+                return Err(IntelError::IndexError(format!(
+                    "pnpm-lock.yaml forbids patchedDependencies entry '{key}'"
+                )));
+            }
+            TopSection::None | TopSection::Other => {}
+        }
+    }
+    flush_importer_dep(&mut current_dep, &mut out)?;
+
+    if lock_version.is_none() || !saw_known_section {
+        return Err(IntelError::IndexError(
+            "pnpm-lock.yaml missing lockfileVersion or importers/packages section".into(),
+        ));
+    }
+    Ok(out.into_values().collect())
+}
+
+fn insert_pnpm_dep(
+    out: &mut BTreeMap<(String, String), ResolvedDependency>,
+    raw_name: &str,
+    ver: &str,
+    source_file: &str,
+    direct: bool,
+) -> Result<(), IntelError> {
+    if out.len() >= MAX_LOCKFILE_ENTRIES {
+        return Err(IntelError::IndexError(
+            "pnpm-lock.yaml entry count exceeds cap".into(),
+        ));
+    }
+    let norm = normalize_package_name("npm", raw_name);
+    out.entry((norm.clone(), ver.to_owned()))
+        .and_modify(|e| {
+            if direct {
+                e.direct = true;
+            }
+        })
+        .or_insert_with(|| ResolvedDependency {
+            ecosystem: "npm".to_owned(),
+            name: norm,
+            version: ver.to_owned(),
+            source_file: source_file.to_owned(),
+            direct,
+        });
+    Ok(())
+}
+
+fn validate_pnpm_resolution_field(field_key: &str, field_val: &str) -> Result<(), IntelError> {
+    match field_key {
+        "tarball" => {
+            if !is_registry_npm_resolved(field_val) {
+                return Err(IntelError::IndexError(format!(
+                    "pnpm-lock.yaml resolution tarball '{field_val}' is not an official npm registry tarball"
+                )));
+            }
+            Ok(())
+        }
+        "type" => {
+            if !field_val.eq_ignore_ascii_case("tarball") {
+                return Err(IntelError::IndexError(format!(
+                    "pnpm-lock.yaml forbids non-tarball resolution type '{field_val}'"
+                )));
+            }
+            Ok(())
+        }
+        "directory" | "path" | "git" | "repo" | "commit" | "requested" | "url" | "file"
+        | "link" => Err(IntelError::IndexError(format!(
+            "pnpm-lock.yaml forbids non-registry resolution field '{field_key}'"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn validate_pnpm_resolution_flow(raw: &str) -> Result<(), IntelError> {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Err(IntelError::IndexError(
+            "pnpm-lock.yaml resolution flow mapping must be enclosed in '{...}'".into(),
+        ));
+    };
+    let bytes = inner.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut entries = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => in_quote = Some(b),
+                b'{' | b'}' | b'[' | b']' => {
+                    return Err(IntelError::IndexError(
+                        "pnpm-lock.yaml forbids nested flow syntax inside resolution".into(),
+                    ));
+                }
+                b',' => {
+                    entries.push(inner[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if in_quote.is_some() {
+        return Err(IntelError::IndexError(
+            "unclosed quote inside pnpm-lock.yaml resolution flow mapping".into(),
+        ));
+    }
+    entries.push(inner[start..].trim());
+    for entry in entries {
+        if entry.is_empty() {
+            continue;
+        }
+        let (rk, rv) = split_yaml_mapping_line(entry)?;
+        let k = unquote_yaml_scalar(rk)?;
+        let v = unquote_yaml_scalar(rv)?;
+        validate_pnpm_resolution_field(&k, &v)?;
+    }
+    Ok(())
+}
+
+fn is_local_pnpm_spec(spec: &str) -> bool {
+    let lower = spec.trim().to_ascii_lowercase();
+    lower.starts_with("link:")
+        || lower.starts_with("file:")
+        || lower.starts_with("workspace:")
+        || lower.starts_with("patch:")
+        || lower.starts_with("npm:")
+        || lower.starts_with("git+")
+        || lower.starts_with("git://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:")
+        || lower.starts_with("ssh://")
+}
+
+fn is_patched_pnpm_marker(spec: &str) -> bool {
+    let lower = spec.to_ascii_lowercase();
+    lower.starts_with("patch:")
+        || lower.contains("@patch:")
+        || lower.contains("patch_hash=")
+        || lower.contains("_patch_hash=")
+}
+
+fn has_unquoted_yaml_anchor_or_alias(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+        } else if (b == b'&' || b == b'*')
+            && (i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b':' | b',' | b'{' | b'[' | b'('))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_unquoted_yaml_flow(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+        } else if matches!(b, b'{' | b'}' | b'[' | b']') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn strip_pnpm_peer_suffix(ver: &str) -> String {
+    let before_paren = ver.split('(').next().unwrap_or(ver);
+    let before_underscore = before_paren.split('_').next().unwrap_or(before_paren);
+    before_underscore.trim().to_owned()
+}
+
+fn parse_pnpm_package_key_with_patch(key: &str) -> Option<(String, String, bool)> {
+    let trimmed = key.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if [
+        "file:",
+        "link:",
+        "git+",
+        "git://",
+        "workspace:",
+        "http://",
+        "https://",
+        "github:",
+        "gitlab:",
+        "bitbucket:",
+        "ssh://",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+    {
+        return None;
+    }
+    let is_patched = is_patched_pnpm_marker(trimmed);
+    // M6A-08: strip peer/patch suffix BEFORE calling rfind('@') so v6/v9 peer suffixes
+    // like `pkg@1.2.3(react@18.2.0)` split at the package version `@`, not inside `(...)`.
+    let stripped = strip_pnpm_peer_suffix(trimmed);
+    if let Some(after_slash) = stripped.strip_prefix('/') {
+        // v6 style: `/@scope/pkg@1.2.3` or `/pkg@1.2.3`
+        if let Some(at_pos) = after_slash.rfind('@')
+            && at_pos > 0
+        {
+            let name = &after_slash[..at_pos];
+            let ver = after_slash[at_pos + 1..].trim();
+            if is_exact_pinned_version(ver) {
+                return Some((name.to_owned(), ver.to_owned(), is_patched));
+            }
+        }
+        // v5 style: `/@scope/pkg/1.2.3` or `/pkg/1.2.3`
+        let parts: Vec<&str> = after_slash.split('/').collect();
+        if parts.len() == 2 && is_exact_pinned_version(parts[1]) {
+            return Some((parts[0].to_owned(), parts[1].to_owned(), is_patched));
+        } else if parts.len() == 3 && parts[0].starts_with('@') && is_exact_pinned_version(parts[2])
+        {
+            return Some((
+                format!("{}/{}", parts[0], parts[1]),
+                parts[2].to_owned(),
+                is_patched,
+            ));
+        }
+        return None;
+    }
+    // v9 style: `pkg@1.2.3` or `@scope/pkg@1.2.3`
+    let at_pos = stripped.rfind('@')?;
+    if at_pos == 0 {
+        return None;
+    }
+    let name = &stripped[..at_pos];
+    let ver = stripped[at_pos + 1..].trim();
+    if is_exact_pinned_version(ver) {
+        Some((name.to_owned(), ver.to_owned(), is_patched))
+    } else {
+        None
+    }
+}
+
+fn strip_yaml_comment(line: &str) -> Result<&str, IntelError> {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return Ok(&line[..i]);
+        }
+        i += 1;
+    }
+    if in_quote.is_some() {
+        return Err(IntelError::IndexError(
+            "unclosed quote in pnpm-lock.yaml".into(),
+        ));
+    }
+    Ok(line)
+}
+
+fn split_yaml_mapping_line(trimmed: &str) -> Result<(&str, &str), IntelError> {
+    let bytes = trimmed.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+        } else if b == b':' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
+            return Ok((trimmed[..i].trim(), trimmed[i + 1..].trim()));
+        }
+        i += 1;
+    }
+    Err(IntelError::IndexError(
+        "malformed YAML mapping line in pnpm-lock.yaml".into(),
+    ))
+}
+
+fn unquote_yaml_scalar(raw: &str) -> Result<String, IntelError> {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return Ok(s[1..s.len() - 1].replace("''", "'"));
+    }
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        return Ok(s[1..s.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\"));
+    }
+    if s.starts_with('\'') || s.starts_with('"') {
+        return Err(IntelError::IndexError(
+            "unclosed quoted scalar in pnpm-lock.yaml".into(),
+        ));
+    }
+    Ok(s.to_owned())
 }
 
 fn find_toml_array_end(
@@ -1316,11 +2755,304 @@ fn parse_pyproject_dependencies(bytes: &[u8]) -> Result<Vec<String>, IntelError>
     Ok(deps)
 }
 
+fn is_official_pypi_registry_url(url: &str) -> bool {
+    matches!(
+        url.trim().trim_end_matches('/'),
+        "https://pypi.org/simple" | "https://pypi.python.org/simple"
+    )
+}
+
+fn validate_toml_inline_source(raw: &str) -> Result<(), IntelError> {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Err(IntelError::IndexError(
+            "lockfile package source must be a valid TOML inline table".into(),
+        ));
+    };
+    let bytes = inner.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut entries = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'{' | b'}' | b'[' | b']' => {
+                    return Err(IntelError::IndexError(
+                        "lockfile package source forbids nested TOML collections".into(),
+                    ));
+                }
+                b',' => {
+                    entries.push(inner[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if in_quote.is_some() {
+        return Err(IntelError::IndexError(
+            "unclosed quote inside lockfile package source".into(),
+        ));
+    }
+    entries.push(inner[start..].trim());
+    let mut saw_registry = false;
+    for entry in entries {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((rk, rv)) = entry.split_once('=') else {
+            return Err(IntelError::IndexError(
+                "malformed entry inside lockfile package source".into(),
+            ));
+        };
+        let key = rk.trim().trim_matches(['"', '\'']);
+        let val = unquote_toml_str(rv).ok_or_else(|| {
+            IntelError::IndexError(format!(
+                "lockfile package source field '{key}' must be a quoted string"
+            ))
+        })?;
+        if key == "registry" && is_official_pypi_registry_url(&val) {
+            saw_registry = true;
+        } else {
+            return Err(IntelError::IndexError(format!(
+                "lockfile package uses non-registry source '{key}'"
+            )));
+        }
+    }
+    if !saw_registry {
+        return Err(IntelError::IndexError(
+            "lockfile package source must specify an official PyPI registry".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn strip_toml_comment_strict(line: &str) -> Result<&str, IntelError> {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return Err(IntelError::IndexError(
+                        "dangling escape sequence in TOML lockfile".into(),
+                    ));
+                }
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''") {
+            return Err(IntelError::IndexError(
+                "unsupported multiline triple-quoted string in TOML lockfile".into(),
+            ));
+        } else if matches!(b, b'"' | b'\'') {
+            in_quote = Some(b);
+        } else if b == b'#' {
+            return Ok(&line[..i]);
+        }
+        i += 1;
+    }
+    if in_quote.is_some() {
+        return Err(IntelError::IndexError(
+            "unclosed string literal in TOML lockfile".into(),
+        ));
+    }
+    Ok(line)
+}
+
+fn parse_toml_header_inner<'a>(
+    line: &'a str,
+    open: &str,
+    close: &str,
+) -> Result<&'a str, IntelError> {
+    let Some(rest) = line.strip_prefix(open) else {
+        return Err(IntelError::IndexError("malformed TOML header".into()));
+    };
+    let bytes = rest.as_bytes();
+    let close_bytes = close.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                return Err(IntelError::IndexError(
+                    "escaped character in TOML table header key is unsupported".into(),
+                ));
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_quote = Some(b);
+        } else if bytes[i..].starts_with(close_bytes) {
+            if !rest[i + close.len()..].trim().is_empty() {
+                return Err(IntelError::IndexError(
+                    "unexpected trailing tokens after TOML header".into(),
+                ));
+            }
+            return Ok(rest[..i].trim());
+        }
+        i += 1;
+    }
+    Err(IntelError::IndexError(
+        "unclosed TOML table header in lockfile".into(),
+    ))
+}
+
+fn parse_toml_key_path(raw: &str) -> Result<Vec<String>, IntelError> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut segments = Vec::new();
+    loop {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(IntelError::IndexError(
+                "empty or trailing-dot TOML key path in lockfile".into(),
+            ));
+        }
+        let seg = match bytes[i] {
+            b'"' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        return Err(IntelError::IndexError(
+                            "escaped character inside TOML key is unsupported".into(),
+                        ));
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(IntelError::IndexError(
+                        "unclosed basic quoted TOML key in lockfile".into(),
+                    ));
+                }
+                let s = &raw[start..i];
+                i += 1;
+                if s.is_empty() {
+                    return Err(IntelError::IndexError(
+                        "empty quoted TOML key segment in lockfile".into(),
+                    ));
+                }
+                s.to_owned()
+            }
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(IntelError::IndexError(
+                        "unclosed literal quoted TOML key in lockfile".into(),
+                    ));
+                }
+                let s = &raw[start..i];
+                i += 1;
+                if s.is_empty() {
+                    return Err(IntelError::IndexError(
+                        "empty literal quoted TOML key segment in lockfile".into(),
+                    ));
+                }
+                s.to_owned()
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(IntelError::IndexError(
+                        "invalid character in TOML bare key in lockfile".into(),
+                    ));
+                }
+                raw[start..i].to_owned()
+            }
+        };
+        if segments.len() >= MAX_LOCKFILE_DEPTH {
+            return Err(IntelError::IndexError(
+                "TOML key path exceeded maximum nesting depth".into(),
+            ));
+        }
+        segments.push(seg);
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Ok(segments);
+        }
+        if bytes[i] == b'.' {
+            i += 1;
+            continue;
+        }
+        return Err(IntelError::IndexError(
+            "unexpected character after TOML key segment in lockfile".into(),
+        ));
+    }
+}
+
+fn split_toml_kv_line(line: &str) -> Result<Option<(&str, &str)>, IntelError> {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'"' && b == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return Err(IntelError::IndexError(
+                        "dangling escape sequence in TOML lockfile".into(),
+                    ));
+                }
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            in_quote = Some(b);
+        } else if b == b'=' {
+            return Ok(Some((line[..i].trim(), line[i + 1..].trim())));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 fn parse_lock_packages(bytes: &[u8]) -> Result<Vec<String>, IntelError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| IntelError::IndexError("lockfile is not valid UTF-8".into()))?;
     let mut deps = Vec::new();
     let mut in_pkg = false;
+    let mut in_pkg_source = false;
+    let mut pkg_source_inline_seen = false;
+    let mut pkg_source_dotted_seen = false;
+    let mut pkg_source_table_seen = false;
+    let mut pkg_source_dotted_keys = BTreeSet::<String>::new();
+    let mut pkg_source_saw_url = false;
     let mut cur_name: Option<String> = None;
     let mut cur_ver: Option<String> = None;
 
@@ -1335,42 +3067,200 @@ fn parse_lock_packages(bytes: &[u8]) -> Result<Vec<String>, IntelError> {
             ver.take();
         }
     };
+    let finish_pkg_source = |in_src: &mut bool, saw_url: &mut bool| -> Result<(), IntelError> {
+        if *in_src && !*saw_url {
+            return Err(IntelError::IndexError(
+                "lockfile [package.source] missing required official PyPI url/registry".into(),
+            ));
+        }
+        *in_src = false;
+        *saw_url = false;
+        Ok(())
+    };
 
     for raw_line in text.lines() {
-        let line = strip_toml_comment(raw_line).trim();
+        let line = strip_toml_comment_strict(raw_line)?.trim();
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("[[") {
-            let Some(end) = rest.find("]]") else {
-                return Err(IntelError::IndexError(
-                    "unclosed TOML array-of-tables header in lockfile".into(),
-                ));
-            };
+        if line.starts_with("[[") {
+            let inner = parse_toml_header_inner(line, "[[", "]]")?;
+            let header_path = parse_toml_key_path(inner)?;
+            finish_pkg_source(&mut in_pkg_source, &mut pkg_source_saw_url)?;
             flush(&mut cur_name, &mut cur_ver, &mut deps);
-            in_pkg = rest[..end].trim() == "package";
+            if header_path.len() >= 2 && header_path[0] == "package" && header_path[1] == "source" {
+                return Err(IntelError::IndexError(
+                    "lockfile forbids [[package.source]] array-of-tables".into(),
+                ));
+            }
+            in_pkg = header_path.len() == 1 && header_path[0] == "package";
+            if in_pkg {
+                pkg_source_inline_seen = false;
+                pkg_source_dotted_seen = false;
+                pkg_source_table_seen = false;
+                pkg_source_dotted_keys.clear();
+            }
             continue;
         }
         if line.starts_with('[') {
-            if !line.contains(']') {
-                return Err(IntelError::IndexError(
-                    "unclosed TOML table header in lockfile".into(),
-                ));
-            }
+            let inner = parse_toml_header_inner(line, "[", "]")?;
+            let header_path = parse_toml_key_path(inner)?;
+            finish_pkg_source(&mut in_pkg_source, &mut pkg_source_saw_url)?;
             flush(&mut cur_name, &mut cur_ver, &mut deps);
             in_pkg = false;
+            if header_path.len() == 2 && header_path[0] == "package" && header_path[1] == "source" {
+                if pkg_source_inline_seen || pkg_source_dotted_seen || pkg_source_table_seen {
+                    return Err(IntelError::IndexError(
+                        "duplicate source definition for lockfile package".into(),
+                    ));
+                }
+                pkg_source_table_seen = true;
+                in_pkg_source = true;
+                pkg_source_saw_url = false;
+                continue;
+            }
+            if header_path.len() > 2 && header_path[0] == "package" && header_path[1] == "source" {
+                return Err(IntelError::IndexError(
+                    "lockfile forbids nested [package.source.*] table".into(),
+                ));
+            }
             continue;
         }
-        if in_pkg && let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
-            if key == "name" {
-                cur_name = unquote_toml_str(val);
-            } else if key == "version" {
-                cur_ver = unquote_toml_str(val);
+        if in_pkg {
+            let Some((raw_key, val)) = split_toml_kv_line(line)? else {
+                continue;
+            };
+            if val.starts_with('{') && !val.ends_with('}') {
+                return Err(IntelError::IndexError(
+                    "unsupported multiline or unclosed inline table in lockfile".into(),
+                ));
+            }
+            let key_path = parse_toml_key_path(raw_key)?;
+            match key_path.as_slice() {
+                [k] if k == "name" => {
+                    cur_name = unquote_toml_str(val);
+                }
+                [k] if k == "version" => {
+                    cur_ver = unquote_toml_str(val);
+                }
+                [k] if k == "source" => {
+                    if pkg_source_inline_seen || pkg_source_dotted_seen || pkg_source_table_seen {
+                        return Err(IntelError::IndexError(
+                            "duplicate source definition for lockfile package".into(),
+                        ));
+                    }
+                    pkg_source_inline_seen = true;
+                    validate_toml_inline_source(val)?;
+                }
+                [k, sub] if k == "source" => {
+                    if pkg_source_inline_seen || pkg_source_table_seen {
+                        return Err(IntelError::IndexError(
+                            "duplicate source definition for lockfile package".into(),
+                        ));
+                    }
+                    pkg_source_dotted_seen = true;
+                    if !pkg_source_dotted_keys.insert(sub.clone()) {
+                        return Err(IntelError::IndexError(format!(
+                            "duplicate dotted source.{sub} definition in lockfile"
+                        )));
+                    }
+                    if sub == "registry" {
+                        let s = unquote_toml_str(val).ok_or_else(|| {
+                            IntelError::IndexError(
+                                "lockfile source.registry must be a quoted string".into(),
+                            )
+                        })?;
+                        if !is_official_pypi_registry_url(&s) {
+                            return Err(IntelError::IndexError(format!(
+                                "lockfile source.registry uses non-PyPI URL '{s}'"
+                            )));
+                        }
+                    } else {
+                        return Err(IntelError::IndexError(format!(
+                            "lockfile package uses non-registry source '{sub}'"
+                        )));
+                    }
+                }
+                [k, ..] if k == "source" => {
+                    return Err(IntelError::IndexError(
+                        "lockfile package forbids nested source.* key".into(),
+                    ));
+                }
+                [k, ..]
+                    if matches!(
+                        k.as_str(),
+                        "git"
+                            | "path"
+                            | "directory"
+                            | "editable"
+                            | "url"
+                            | "file"
+                            | "virtual"
+                            | "hg"
+                            | "svn"
+                            | "bzr"
+                            | "vcs"
+                            | "uri"
+                    ) =>
+                {
+                    return Err(IntelError::IndexError(format!(
+                        "lockfile package uses non-registry field '{k}'"
+                    )));
+                }
+                _ => {}
+            }
+        } else if in_pkg_source {
+            let Some((raw_key, val)) = split_toml_kv_line(line)? else {
+                return Err(IntelError::IndexError(
+                    "malformed line inside lockfile [package.source]".into(),
+                ));
+            };
+            if val.starts_with('{') && !val.ends_with('}') {
+                return Err(IntelError::IndexError(
+                    "unsupported multiline or unclosed inline table in [package.source]".into(),
+                ));
+            }
+            let key_path = parse_toml_key_path(raw_key)?;
+            let [key] = key_path.as_slice() else {
+                return Err(IntelError::IndexError(
+                    "lockfile [package.source] forbids dotted or nested keys".into(),
+                ));
+            };
+            match key.as_str() {
+                "type" => {
+                    let s = unquote_toml_str(val).ok_or_else(|| {
+                        IntelError::IndexError(
+                            "lockfile [package.source].type must be a string".into(),
+                        )
+                    })?;
+                    if !s.eq_ignore_ascii_case("registry") {
+                        return Err(IntelError::IndexError(format!(
+                            "lockfile [package.source] forbids non-registry type '{s}'"
+                        )));
+                    }
+                }
+                "registry" | "url" => {
+                    let s = unquote_toml_str(val).ok_or_else(|| {
+                        IntelError::IndexError(format!(
+                            "lockfile [package.source].{key} must be a string"
+                        ))
+                    })?;
+                    if !is_official_pypi_registry_url(&s) {
+                        return Err(IntelError::IndexError(format!(
+                            "lockfile [package.source].{key} uses non-PyPI URL '{s}'"
+                        )));
+                    }
+                    pkg_source_saw_url = true;
+                }
+                _ => {
+                    return Err(IntelError::IndexError(format!(
+                        "lockfile [package.source] forbids non-registry field '{key}'"
+                    )));
+                }
             }
         }
     }
+    finish_pkg_source(&mut in_pkg_source, &mut pkg_source_saw_url)?;
     flush(&mut cur_name, &mut cur_ver, &mut deps);
     Ok(deps)
 }
@@ -1688,21 +3578,51 @@ fn decode_symbol(v: &JcsValue) -> Result<ParsedSymbol, IntelError> {
 }
 
 fn encode_import(i: &ParsedImport) -> Result<JcsValue, IntelError> {
+    let reexports: Vec<JcsValue> = i
+        .reexports
+        .iter()
+        .map(|(src, exp)| {
+            JcsValue::Array(vec![
+                JcsValue::String(src.clone()),
+                JcsValue::String(exp.clone()),
+            ])
+        })
+        .collect();
     let mut m = BTreeMap::new();
     m.insert("imported_names".into(), encode_str_vec(&i.imported_names));
     m.insert("is_dynamic".into(), JcsValue::Bool(i.is_dynamic));
     m.insert("line".into(), jcs_int(i.line)?);
     m.insert("local_alias".into(), encode_opt_str(&i.local_alias));
     m.insert("raw_module".into(), JcsValue::String(i.raw_module.clone()));
+    m.insert("reexports".into(), JcsValue::Array(reexports));
     Ok(JcsValue::Object(m))
 }
 
 fn decode_import(v: &JcsValue) -> Result<ParsedImport, IntelError> {
     let m = get_obj(v, "import")?;
+    let reexports = match m.get("reexports") {
+        None => Vec::new(),
+        Some(JcsValue::Array(arr)) => arr
+            .iter()
+            .map(|pair| match pair {
+                JcsValue::Array(items) if items.len() == 2 => match (&items[0], &items[1]) {
+                    (JcsValue::String(s), JcsValue::String(e)) => Ok((s.clone(), e.clone())),
+                    _ => Err(IntelError::IndexError(
+                        "reexport pair must be strings".into(),
+                    )),
+                },
+                _ => Err(IntelError::IndexError(
+                    "reexport entry must be 2-element array".into(),
+                )),
+            })
+            .collect::<Result<Vec<_>, IntelError>>()?,
+        _ => return Err(IntelError::IndexError("reexports must be an array".into())),
+    };
     Ok(ParsedImport {
         raw_module: get_str(m, "raw_module")?.to_owned(),
         imported_names: decode_str_vec(m, "imported_names")?,
         local_alias: get_opt_str(m, "local_alias")?,
+        reexports,
         line: get_usize(m, "line")?,
         is_dynamic: get_bool(m, "is_dynamic")?,
     })

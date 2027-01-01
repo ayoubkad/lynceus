@@ -215,6 +215,7 @@ impl<'a> PyCtx<'a> {
                             raw_module: raw,
                             imported_names: Vec::new(),
                             local_alias: None,
+                            reexports: Vec::new(),
                             line,
                             is_dynamic: false,
                         });
@@ -230,6 +231,7 @@ impl<'a> PyCtx<'a> {
                             raw_module: raw,
                             imported_names: Vec::new(),
                             local_alias: alias,
+                            reexports: Vec::new(),
                             line,
                             is_dynamic: false,
                         });
@@ -266,6 +268,7 @@ impl<'a> PyCtx<'a> {
                     raw_module,
                     imported_names,
                     local_alias: None,
+                    reexports: Vec::new(),
                     line,
                     is_dynamic: false,
                 });
@@ -478,6 +481,7 @@ impl<'a> PyCtx<'a> {
                     raw_module: callee_expr.clone(),
                     imported_names: Vec::new(),
                     local_alias: None,
+                    reexports: Vec::new(),
                     line,
                     is_dynamic: true,
                 });

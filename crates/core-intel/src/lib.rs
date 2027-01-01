@@ -17,10 +17,12 @@ pub mod mcp_pinning;
 pub mod profiles;
 pub mod sanitizer;
 pub mod snapshot;
+pub mod summaries;
 
 pub use ai_discovery::{AiFlowRecord, AiNativeDiscovery};
 pub use coverage::{
-    CoverageBuildInput, IntelCoverageBundle, StaticUnreachabilityCertificate, build_coverage_report,
+    CoverageBuildInput, IntelCoverageBundle, StaticUnreachabilityCertificate,
+    build_coverage_report, build_coverage_report_with_catalog,
 };
 pub use cve_resolution::{
     AdvisoryTargetInput, FindingCandidate, FixDiffInput, ResolutionTier, ResolvedTarget,
@@ -46,4 +48,8 @@ pub use sanitizer::{AstSanitizer, SanitizedCodeView, TamperingSignal, TamperingS
 pub use snapshot::{
     BoundedSlice, OpaqueFileHandle, RepoSession, SnapshotEntryKind, SnapshotGap, SnapshotGapKind,
     SnapshotManifestEntry, SymbolLocation, deterministic_symbol_id,
+};
+pub use summaries::{
+    DeclaredDependency, DependencySummaryCatalog, DependencySummaryEntry, ResolvedDependency,
+    is_exact_pinned_version, normalize_package_name, version_matches_constraint,
 };
