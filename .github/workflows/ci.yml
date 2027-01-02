@@ -56,3 +56,63 @@ jobs:
 
       - name: Run TypeScript test suite
         run: pnpm test
+
+  docker-sandbox:
+    name: Live Docker Sandbox Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Pull and pin minimal Python sandbox image
+        id: pin_image
+        run: |
+          docker pull python:3.12-alpine
+          DIGEST=$(docker image inspect python:3.12-alpine --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep -E '^[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$' | head -n 1)
+          test -n "$DIGEST"
+          echo "image=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Run live Rust Docker sandbox integration tests
+        env:
+          LYNCEUS_DOCKER_TEST_IMAGE: ${{ steps.pin_image.outputs.image }}
+          LYNCEUS_DOCKER_SOCKET: /run/docker.sock
+        run: |
+          cargo test -p core-sandbox --test m6c_mock_docker -- --ignored --exact unix_mock::m6c_live_docker_isolation_canary_passes_and_cleans_up
+          cargo test -p core-sandbox --test sandbox_acceptance -- --ignored --exact x_13_live_docker_daemon_ping_and_list
+
+      - name: Install JS dependencies (frozen lockfile, ignoreScripts enabled)
+        run: pnpm install --frozen-lockfile
+
+      - name: Build native core-napi addon
+        run: pnpm run build:native
+
+      - name: Build TypeScript packages
+        run: pnpm run build:ts
+
+      - name: Run live Docker E2E suite
+        env:
+          LYNCEUS_DOCKER_TEST_IMAGE: ${{ steps.pin_image.outputs.image }}
+          LYNCEUS_DOCKER_SOCKET: /run/docker.sock
+        run: pnpm run test:docker
+
+      - name: Clean up any leaked Lynceus sandbox containers
+        if: always()
+        run: |
+          IDS=$(docker ps -aq --filter label=io.lynceus.managed=true)
+          if [ -n "$IDS" ]; then
+            echo "$IDS" | xargs -r docker rm -f
+          fi
