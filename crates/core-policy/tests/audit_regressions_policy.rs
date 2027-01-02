@@ -659,18 +659,13 @@ fn f_02_verifier_rejects_dangling_artifact_refs_in_all_bundle_sections() {
     );
 
     // 4. Dangling ref in remediation[] (Tier 2 and Tier 3).
-    let (b_t2, _) = build_valid_bundle(
-        &mut cas,
-        &prefix,
-        vec![],
-        vec![],
-        vec![],
-        vec![RemediationAdvice::Tier2VerifiedPatch {
-            patch_ref: aid("missing-patch"),
-            diff_digest: d('f'),
-        }],
-        None,
-    );
+    // Construct a valid bundle first and inject the dangling Tier 2 entry post-decision
+    // so `PureDecisionEngine` preserves the M6C-04 invariant forbidding Tier2VerifiedPatch without ValidatedFix.
+    let (mut b_t2, _) = build_valid_bundle(&mut cas, &prefix, vec![], vec![], vec![], vec![], None);
+    b_t2.remediation = vec![RemediationAdvice::Tier2VerifiedPatch {
+        patch_ref: aid("missing-patch"),
+        diff_digest: d('f'),
+    }];
     let (mb, sb) = sign_bundle(&signer, &b_t2);
     assert_eq!(
         verify_bundle_offline(&mb, &sb, &cas, &tp, &exp),
@@ -2037,7 +2032,7 @@ fn d_05_verifier_cross_checks_coverage_provenance_paths_tier2_frozen_base_and_st
             d('3'),
             AssertionResult::Pass,
             "ev-1",
-            Some("ev-1"),
+            Some("obs-ctrl-d5"),
         );
         let mit_prefix = vec![
             StoredTransition {
@@ -2112,6 +2107,22 @@ fn d_05_verifier_cross_checks_coverage_provenance_paths_tier2_frozen_base_and_st
             vec![],
             Some(mit),
         );
+        let obs_bytes = br#"{"run":"ctrl-d5"}"#;
+        let obs_rec = cas
+            .put_immutable(
+                aid("obs-ctrl-d5"),
+                ArtifactKind::RunRecord,
+                obs_bytes,
+                &sha256_digest(obs_bytes),
+                Provenance::new(
+                    [TrustLevel::UntrustedSandboxOutput],
+                    Vec::<ArtifactId>::new(),
+                    ne("sandbox"),
+                    ne("1"),
+                ),
+            )
+            .unwrap();
+        b.artifacts.push(obs_rec);
         b.static_only = false;
         // Mismatched validated_path_ids length (0 != 1) MUST be rejected.
         b.validated_path_ids = vec![];
@@ -2419,4 +2430,40 @@ fn p1_policy_gate_grant_constructor_and_getters() {
     assert!(!grant.is_revoked());
     grant.revoke();
     assert!(grant.is_revoked());
+}
+
+#[test]
+fn pass2a_p2_3_verify_bundle_offline_rejects_non_run_record_observed_ref() {
+    let dir = temp_dir("pass2a-p2-3-obs");
+    let mut cas = FsArtifactStore::open(dir.join("cas")).unwrap();
+    let signer = Ed25519SealProvider::generate(ne("op-1")).unwrap();
+    let att = AttemptId::parse("att-w1").unwrap();
+    let prefix = legal_sealing_prefix(&att);
+    let run = make_run(
+        "r-obs-kind",
+        None,
+        VerdictSubject::Base,
+        d('b'),
+        None,
+        d('1'),
+        d('2'),
+        d('3'),
+        AssertionResult::Pass,
+        "ev-1",
+        Some("ev-1"), // ev-1 is ArtifactKind::StaticEvidence, NOT RunRecord
+    );
+    let (bundle, policy) =
+        build_valid_bundle(&mut cas, &prefix, vec![], vec![], vec![run], vec![], None);
+    let (mb, sb) = sign_bundle(&signer, &bundle);
+    let tp = trust_policy_for(&signer, &policy);
+    let exp = expectations_for(&att);
+    let res = verify_bundle_offline(&mb, &sb, &cas, &tp, &exp);
+    assert!(
+        matches!(
+            res,
+            VerificationResult::InvalidEvidence(InvalidEvidenceReason::DecisionMismatch(_))
+        ),
+        "observed_ref pointing to StaticEvidence must be rejected, got {res:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

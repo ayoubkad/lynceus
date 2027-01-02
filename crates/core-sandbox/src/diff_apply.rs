@@ -18,6 +18,8 @@ use crate::spec::validate_existing_snapshot_dir;
 const MAX_SNAPSHOT_FILES: usize = 10_000;
 const MAX_SINGLE_SNAPSHOT_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum permitted unified diff size (256 KiB hard ceiling, matching `PatchGeneratorOutputSchema`).
+pub const MAX_DIFF_BYTES: usize = 262_144;
 
 /// Owned ephemeral patched copy directory removed unconditionally on drop (§7.3).
 pub struct EphemeralPatchedDir {
@@ -145,9 +147,33 @@ fn collect_snapshot_dir_recursive(
 }
 
 /// Materializes an [`AppliedPatchCopy`] into a dedicated CSPRNG-named ephemeral read-only
-/// directory under the canonicalized system temp dir. Automatically removed on drop (§7.3).
+/// directory under the canonicalized system temp dir (`0o555` dirs, `0o444`/`0o555` files so
+/// non-root container UIDs such as `65532` can read `/repo-ro:ro` on native Linux Docker).
+/// Automatically restores write bits and removes on drop (§7.3).
 pub fn materialize_ephemeral_patched_dir(
     applied: &AppliedPatchCopy,
+    executable_paths: &BTreeSet<String>,
+) -> Result<EphemeralPatchedDir, SandboxError> {
+    materialize_ephemeral_readonly_dir_inner(
+        "lynceus-patched",
+        &applied.patched_files,
+        executable_paths,
+    )
+}
+
+/// Materializes an immutable read-only file map into a dedicated CSPRNG-named ephemeral
+/// directory (`0o555` dirs, `0o444`/`0o555` files) readable by non-root container `uid=65532`
+/// on native Linux Docker while allowing the source `RepoSession` snapshot dir to remain `0o700`.
+pub fn materialize_ephemeral_readonly_dir(
+    files: &BTreeMap<String, Vec<u8>>,
+    executable_paths: &BTreeSet<String>,
+) -> Result<EphemeralPatchedDir, SandboxError> {
+    materialize_ephemeral_readonly_dir_inner("lynceus-ro", files, executable_paths)
+}
+
+fn materialize_ephemeral_readonly_dir_inner(
+    prefix: &str,
+    files: &BTreeMap<String, Vec<u8>>,
     executable_paths: &BTreeSet<String>,
 ) -> Result<EphemeralPatchedDir, SandboxError> {
     let mut rand_bytes = [0u8; 16];
@@ -161,11 +187,12 @@ pub fn materialize_ephemeral_patched_dir(
     }
     let tmp_root = fs::canonicalize(std::env::temp_dir())
         .map_err(|e| SandboxError::PatchRejected(format!("cannot canonicalize temp dir: {e}")))?;
-    let dir_path = tmp_root.join(format!("lynceus-patched-{suffix}"));
+    let dir_path = tmp_root.join(format!("{prefix}-{suffix}"));
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        // Private while populating; sealed to 0o555 (non-writable, readable by uid=65532) before return.
         builder.mode(0o700);
     }
     builder.create(&dir_path).map_err(|e| {
@@ -173,7 +200,7 @@ pub fn materialize_ephemeral_patched_dir(
     })?;
     let guard = EphemeralPatchedDir { path: dir_path };
 
-    for (rel, bytes) in &applied.patched_files {
+    for (rel, bytes) in files {
         validate_rel_path(rel)?;
         if rel.split('/').any(|s| s.eq_ignore_ascii_case(".git")) {
             return Err(SandboxError::PatchRejected(
@@ -189,7 +216,7 @@ pub fn materialize_ephemeral_patched_dir(
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        {
+        let file_mode = {
             use std::os::unix::fs::OpenOptionsExt;
             let mode = if executable_paths.contains(rel) {
                 0o555
@@ -197,15 +224,48 @@ pub fn materialize_ephemeral_patched_dir(
                 0o444
             };
             opts.mode(mode);
-        }
+            mode
+        };
         let mut file = opts
             .open(&target)
             .map_err(|e| SandboxError::PatchRejected(format!("cannot write patched file: {e}")))?;
         file.write_all(bytes)
             .map_err(|e| SandboxError::PatchRejected(format!("cannot flush patched file: {e}")))?;
+        // Explicitly apply permissions so a restrictive process umask cannot strip o+r/o+x.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(file_mode)).map_err(|e| {
+                SandboxError::PatchRejected(format!("cannot chmod patched file '{rel}': {e}"))
+            })?;
+        }
     }
 
+    #[cfg(unix)]
+    set_dirs_readonly_readable_no_follow(&guard.path)?;
+
     Ok(guard)
+}
+
+#[cfg(unix)]
+fn set_dirs_readonly_readable_no_follow(dir: &Path) -> Result<(), SandboxError> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| SandboxError::PatchRejected(format!("cannot stat patched dir: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|e| SandboxError::PatchRejected(format!("cannot read patched dir: {e}")))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            SandboxError::PatchRejected(format!("cannot iterate patched dir entry: {e}"))
+        })?;
+        set_dirs_readonly_readable_no_follow(&entry.path())?;
+    }
+    // Bottom-up chmod so parent stays writable until child directories are sealed.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o555))
+        .map_err(|e| SandboxError::PatchRejected(format!("cannot chmod patched dir 0555: {e}")))
 }
 
 fn hex_nibble(v: u8) -> char {
@@ -258,6 +318,72 @@ pub struct AppliedPatchCopy {
     pub modified_paths: Vec<String>,
 }
 
+/// Strictly normalizes a repository-relative path: strips an optional leading `/repo-ro/`
+/// mount prefix, collapses repeated `/`, and lexically resolves `.` and `..` without allowing
+/// escape above repository root. Rejects empty, NUL, backslash, or non-`/repo-ro/` absolute paths.
+pub fn normalize_repo_rel_path(raw: &str) -> Result<String, SandboxError> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(SandboxError::PatchRejected(format!(
+            "unsafe repo path '{raw}'"
+        )));
+    }
+    let stripped = if let Some(rest) = raw.strip_prefix("/repo-ro/") {
+        rest
+    } else if raw.starts_with('/') {
+        return Err(SandboxError::PatchRejected(format!(
+            "absolute path outside /repo-ro/ is forbidden: '{raw}'"
+        )));
+    } else {
+        raw
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if parts.pop().is_none() {
+                return Err(SandboxError::PatchRejected(format!(
+                    "path escapes repository root: '{raw}'"
+                )));
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(SandboxError::PatchRejected(format!(
+            "repo path resolves to empty root: '{raw}'"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Returns `true` when `rel_path` targets protected Git/CI metadata or Python auto-loaded
+/// test/runner configuration that patches must never touch.
+pub fn is_protected_patch_path(rel_path: &str) -> bool {
+    let mut iter = rel_path.split('/');
+    if iter
+        .clone()
+        .any(|s| s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".github"))
+    {
+        return true;
+    }
+    iter.next_back().is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            ".gitmodules"
+                | ".gitattributes"
+                | ".gitignore"
+                | "conftest.py"
+                | "sitecustomize.py"
+                | "usercustomize.py"
+                | "pytest.ini"
+        ) || lower.ends_with(".pth")
+    })
+}
+
 /// Validates redaction integrity, scope boundaries, and exact context matching, then applies
 /// `diff` to an ephemeral copy of `base_files` (§3.3.5, §7.3).
 pub fn validate_and_apply_diff(
@@ -265,12 +391,29 @@ pub fn validate_and_apply_diff(
     diff: &AuthorizedPatchDiff,
     redactor: &SecretRedactor,
 ) -> Result<AppliedPatchCopy, SandboxError> {
+    let empty_forbidden = BTreeSet::new();
+    validate_and_apply_diff_with_forbidden(base_files, diff, &empty_forbidden, redactor)
+}
+
+/// Same as [`validate_and_apply_diff`], additionally rejecting any path listed in
+/// `forbidden_paths` (such as test/harness files referenced by `security_command` / `regression_command`).
+pub fn validate_and_apply_diff_with_forbidden(
+    base_files: &BTreeMap<String, Vec<u8>>,
+    diff: &AuthorizedPatchDiff,
+    forbidden_paths: &BTreeSet<String>,
+    redactor: &SecretRedactor,
+) -> Result<AppliedPatchCopy, SandboxError> {
     if diff.unified_diff.is_empty() {
         return Err(SandboxError::PatchRejected("patch diff is empty".into()));
     }
-    // §3.3.5: Any redaction or truncation inside a fix diff invalidates ValidatedFix.
+    if diff.unified_diff.len() > MAX_DIFF_BYTES {
+        return Err(SandboxError::PatchRejected(format!(
+            "patch diff exceeds maximum size ({MAX_DIFF_BYTES} bytes)"
+        )));
+    }
+    // §3.3.5: Any redaction or truncation (including escaped forms) invalidates ValidatedFix.
     let redact_check = redactor.redact(&diff.unified_diff, true, &[]);
-    if redact_check.required_evidence_destroyed {
+    if redact_check.required_evidence_destroyed || redact_check.redaction_count > 0 {
         return Err(SandboxError::PatchRejected(
             "fix diff altered by secret redaction or truncation (§3.3.5)".into(),
         ));
@@ -278,6 +421,11 @@ pub fn validate_and_apply_diff(
 
     let diff_text = std::str::from_utf8(&diff.unified_diff)
         .map_err(|_| SandboxError::PatchRejected("patch diff must be valid UTF-8".into()))?;
+    if diff_has_escaped_secret(diff_text, redactor) {
+        return Err(SandboxError::PatchRejected(
+            "fix diff contains escaped secret material or excessive escape nesting (§3.3.5)".into(),
+        ));
+    }
     let file_patches = parse_unified_diff(diff_text)?;
     if file_patches.is_empty() {
         return Err(SandboxError::PatchRejected(
@@ -285,16 +433,36 @@ pub fn validate_and_apply_diff(
         ));
     }
 
+    let mut forbidden_lower = BTreeSet::new();
+    for raw_forbidden in forbidden_paths {
+        let norm = normalize_repo_rel_path(raw_forbidden)?;
+        forbidden_lower.insert(norm.to_ascii_lowercase());
+    }
+
     let mut patched_files = base_files.clone();
     let base_tree_digest = compute_tree_digest(base_files)?;
     let mut modified_paths = Vec::new();
+    let mut seen_paths = BTreeSet::new();
 
     for fp in file_patches {
         validate_rel_path(&fp.path)?;
-        if fp.path.split('/').any(|s| s.eq_ignore_ascii_case(".git")) {
-            return Err(SandboxError::PatchRejected(
-                "patch diff must not touch .git/".into(),
-            ));
+        if is_protected_patch_path(&fp.path) {
+            return Err(SandboxError::PatchRejected(format!(
+                "patch diff must not touch protected metadata path '{}'",
+                fp.path
+            )));
+        }
+        if !seen_paths.insert(fp.path.clone()) {
+            return Err(SandboxError::PatchRejected(format!(
+                "duplicate diff block for file '{}'",
+                fp.path
+            )));
+        }
+        if forbidden_lower.contains(&fp.path.to_ascii_lowercase()) {
+            return Err(SandboxError::PatchRejected(format!(
+                "patch touches forbidden harness/protected file '{}'",
+                fp.path
+            )));
         }
         if !diff.allowed_paths.contains(&fp.path) {
             return Err(SandboxError::PatchRejected(format!(
@@ -333,6 +501,223 @@ pub fn validate_and_apply_diff(
     })
 }
 
+/// Verifies byte-for-byte that every repo-relative harness file present in `base_files`
+/// has the exact same SHA-256 digest in `patched_dir` before executing `after.*` checks (§7.3).
+/// Fails closed if any `harness_paths` entry cannot be lexically normalized or escapes root.
+pub fn verify_harness_dir_unchanged(
+    patched_dir: &Path,
+    base_files: &BTreeMap<String, Vec<u8>>,
+    harness_paths: &BTreeSet<String>,
+) -> Result<(), SandboxError> {
+    let mut base_by_lower: BTreeMap<String, Vec<(&str, &Vec<u8>)>> = BTreeMap::new();
+    for (k, v) in base_files {
+        base_by_lower
+            .entry(k.to_ascii_lowercase())
+            .or_default()
+            .push((k.as_str(), v));
+    }
+    for raw_rel in harness_paths {
+        let norm = normalize_repo_rel_path(raw_rel)?;
+        let Some(matches) = base_by_lower.get(&norm.to_ascii_lowercase()) else {
+            continue;
+        };
+        for &(actual_rel, base_bytes) in matches {
+            validate_rel_path(actual_rel)?;
+            let candidate = patched_dir.join(actual_rel);
+            let meta = fs::symlink_metadata(&candidate).map_err(|e| {
+                SandboxError::PatchRejected(format!(
+                    "harness file '{actual_rel}' missing or unreadable in patched copy: {e}"
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(SandboxError::PatchRejected(format!(
+                    "harness file '{actual_rel}' in patched copy is not a regular file"
+                )));
+            }
+            let patched_bytes = fs::read(&candidate).map_err(|e| {
+                SandboxError::PatchRejected(format!(
+                    "failed to read patched harness '{actual_rel}': {e}"
+                ))
+            })?;
+            if sha256_digest(&patched_bytes) != sha256_digest(base_bytes) {
+                return Err(SandboxError::PatchRejected(format!(
+                    "harness file '{actual_rel}' digest changed in patched copy (self-certification blocked)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn diff_has_escaped_secret(input: &str, redactor: &SecretRedactor) -> bool {
+    const MAX_PASSES: usize = 8;
+    if !input.contains('\\') {
+        return false;
+    }
+    let mut cur = input.to_owned();
+    for pass in 0..MAX_PASSES {
+        let Some(next) = decode_escapes_once_for_diff(&cur) else {
+            if cur.contains('\\')
+                && (input.contains("\\u") || input.contains("\\U") || input.contains("\\x"))
+            {
+                let stripped = cur.replace('\\', "");
+                let r = redactor.redact(stripped.as_bytes(), true, &[]);
+                return r.redaction_count > 0 || r.required_evidence_destroyed;
+            }
+            return false;
+        };
+        let r = redactor.redact(next.as_bytes(), true, &[]);
+        if r.redaction_count > 0 || r.required_evidence_destroyed {
+            return true;
+        }
+        cur = next;
+        if pass + 1 == MAX_PASSES && decode_escapes_once_for_diff(&cur).is_some() {
+            return true;
+        }
+    }
+    if cur.contains('\\')
+        && (input.contains("\\u") || input.contains("\\U") || input.contains("\\x"))
+    {
+        let stripped = cur.replace('\\', "");
+        let r = redactor.redact(stripped.as_bytes(), true, &[]);
+        return r.redaction_count > 0 || r.required_evidence_destroyed;
+    }
+    false
+}
+
+fn decode_hex_slice(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes).ok()?;
+    u32::from_str_radix(s, 16).ok()
+}
+
+fn decode_escapes_once_for_diff(input: &str) -> Option<String> {
+    if !input.contains('\\') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && let Some(&next) = bytes.get(i + 1)
+        {
+            if next == b'\\' {
+                out.push('\\');
+                i += 2;
+                changed = true;
+                continue;
+            }
+            if next == b'\n' {
+                i += 2;
+                changed = true;
+                continue;
+            }
+            if next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                changed = true;
+                continue;
+            }
+            if next == b'U'
+                && let Some(hex) = bytes.get(i + 2..i + 10)
+                && let Some(cp) = decode_hex_slice(hex)
+                && let Some(ch) = char::from_u32(cp)
+            {
+                out.push(ch);
+                i += 10;
+                changed = true;
+                continue;
+            }
+            if (b'0'..=b'7').contains(&next) {
+                let mut val = u32::from(next - b'0');
+                let mut len = 1usize;
+                while len < 3
+                    && let Some(&d) = bytes.get(i + 1 + len)
+                    && (b'0'..=b'7').contains(&d)
+                {
+                    let next_val = val * 8 + u32::from(d - b'0');
+                    if next_val > 0o377 {
+                        break;
+                    }
+                    val = next_val;
+                    len += 1;
+                }
+                if let Some(ch) = char::from_u32(val) {
+                    out.push(ch);
+                    i += 1 + len;
+                    changed = true;
+                    continue;
+                }
+            }
+            if next == b'x'
+                && let Some(hex) = bytes.get(i + 2..i + 4)
+                && let Some(cp) = decode_hex_slice(hex)
+                && let Some(ch) = char::from_u32(cp)
+            {
+                out.push(ch);
+                i += 4;
+                changed = true;
+                continue;
+            }
+            if next == b'u' && bytes.get(i + 2) == Some(&b'{') {
+                let mut end = i + 3;
+                while end < bytes.len() && end - (i + 3) <= 6 && bytes[end] != b'}' {
+                    end += 1;
+                }
+                if end > i + 3
+                    && end - (i + 3) <= 6
+                    && bytes.get(end) == Some(&b'}')
+                    && let Some(hex) = bytes.get(i + 3..end)
+                    && let Some(cp) = decode_hex_slice(hex)
+                    && let Some(ch) = char::from_u32(cp)
+                {
+                    out.push(ch);
+                    i = end + 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            if next == b'u'
+                && let Some(hex) = bytes.get(i + 2..i + 6)
+                && let Some(code_u32) = decode_hex_slice(hex)
+                && let Ok(code) = u16::try_from(code_u32)
+            {
+                if (0xD800..=0xDBFF).contains(&code)
+                    && bytes.get(i + 6) == Some(&b'\\')
+                    && bytes.get(i + 7) == Some(&b'u')
+                    && let Some(low_hex) = bytes.get(i + 8..i + 12)
+                    && let Some(low_u32) = decode_hex_slice(low_hex)
+                    && let Ok(low) = u16::try_from(low_u32)
+                    && (0xDC00..=0xDFFF).contains(&low)
+                {
+                    let cp = 0x10000 + (u32::from(code - 0xD800) << 10) + u32::from(low - 0xDC00);
+                    if let Some(ch) = char::from_u32(cp) {
+                        out.push(ch);
+                        i += 12;
+                        changed = true;
+                        continue;
+                    }
+                }
+                if let Some(ch) = char::from_u32(u32::from(code)) {
+                    out.push(ch);
+                    i += 6;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
 /// Computes canonical SHA-256 digest over a sorted file map `(path, sha256, size_bytes)`.
 pub fn compute_tree_digest(
     files: &BTreeMap<String, Vec<u8>>,
@@ -368,12 +753,22 @@ struct Hunk {
 }
 
 fn parse_unified_diff(text: &str) -> Result<Vec<FilePatch>, SandboxError> {
+    if text.contains('\0') {
+        return Err(SandboxError::PatchRejected(
+            "patch diff must not contain NUL bytes".into(),
+        ));
+    }
     let lines: Vec<&str> = text.lines().collect();
     let mut patches = Vec::new();
     let mut i = 0usize;
 
     while i < lines.len() {
         let line = lines[i];
+        if is_forbidden_diff_header(line) {
+            return Err(SandboxError::PatchRejected(format!(
+                "disallowed diff header line '{line}'"
+            )));
+        }
         if let Some(old_raw) = line.strip_prefix("--- ") {
             let Some(new_line) = lines.get(i + 1) else {
                 return Err(SandboxError::PatchRejected("missing '+++' header".into()));
@@ -383,6 +778,13 @@ fn parse_unified_diff(text: &str) -> Result<Vec<FilePatch>, SandboxError> {
                     "expected '+++' after '---'".into(),
                 ));
             };
+            let old_trimmed = old_raw.split('\t').next().unwrap_or(old_raw).trim();
+            let new_trimmed = new_raw.split('\t').next().unwrap_or(new_raw).trim();
+            if old_trimmed == "/dev/null" || new_trimmed == "/dev/null" {
+                return Err(SandboxError::PatchRejected(
+                    "file creation/deletion (/dev/null) is forbidden in P0 patch diff".into(),
+                ));
+            }
             let old_path = strip_diff_prefix(old_raw);
             let new_path = strip_diff_prefix(new_raw);
             if old_path != new_path {
@@ -469,6 +871,20 @@ fn parse_unified_diff(text: &str) -> Result<Vec<FilePatch>, SandboxError> {
         }
     }
     Ok(patches)
+}
+
+fn is_forbidden_diff_header(line: &str) -> bool {
+    line.starts_with("new file mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("rename from ")
+        || line.starts_with("rename to ")
+        || line.starts_with("copy from ")
+        || line.starts_with("copy to ")
+        || line == "GIT binary patch"
+        || line.starts_with("Binary files ")
+        || (line.starts_with("index ") && line.contains("120000"))
 }
 
 fn strip_diff_prefix(raw: &str) -> &str {
