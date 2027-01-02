@@ -479,7 +479,14 @@ fn verify_all_artifact_refs(
     {
         ensure_present(&run.expected_ref)?;
         if let Some(obs) = &run.observed_ref {
-            ensure_present(obs)?;
+            let rec = art_map
+                .get(obs)
+                .ok_or_else(|| InvalidEvidenceReason::ArtifactMissing(obs.clone()))?;
+            if rec.kind != ArtifactKind::RunRecord {
+                return Err(InvalidEvidenceReason::DecisionMismatch(
+                    "run observed_ref must reference ArtifactKind::RunRecord",
+                ));
+            }
         }
     }
     for rem in &bundle.remediation {

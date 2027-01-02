@@ -9,6 +9,7 @@ import path from "node:path";
 import {
   computeRoutingDiversity,
   parseJsonRejectDuplicates,
+  RepairTracker,
   runRoleWithBoundedRepair,
   type AgentRole,
   type AttemptId,
@@ -40,14 +41,28 @@ import {
 import { z } from "zod";
 import {
   assertModelsAllowedUnderLocalOnly,
+  DEFAULT_SANDBOX_CPU_CORES,
+  DEFAULT_SANDBOX_MAX_LOG_BYTES,
+  DEFAULT_SANDBOX_MAX_REPAIR_ATTEMPTS,
+  DEFAULT_SANDBOX_MEMORY_MB,
+  DEFAULT_SANDBOX_PIDS_LIMIT,
+  DEFAULT_SANDBOX_TIMEOUT_MS,
+  DEFAULT_SANDBOX_USER,
+  DEFAULT_SANDBOX_WORK_TMPFS_MB,
   loadOperatorConfig,
   LocalOnlyViolationError,
+  parseNumericSandboxUser,
   resolveModelsConfigToProvider,
   TrustPolicyFileSchema,
+  type SandboxConfig,
   type TrustPolicyFile,
 } from "./config.js";
 import { createAuthorizedIntakeHttpPort, validateIntakeDestinationUrl } from "./intake-http.js";
-import { loadCoreNapiAddon, type PolicyEngineBridgeHandle } from "./native.js";
+import {
+  loadCoreNapiAddon,
+  type PolicyEngineBridgeHandle,
+  type SandboxBridgeHandle,
+} from "./native.js";
 import {
   exportVerifiedBundleDirectory,
   renderAdvisorySarif,
@@ -979,8 +994,18 @@ async function runDynamicDualLlmForCandidate(params: {
   readonly cand: ResolvedCandidateJson;
   readonly covEval: CoverageEvalJson;
   readonly localOnly: boolean;
+  readonly deferPatchGeneratorToSandbox?: boolean;
 }): Promise<DynamicLoopResult> {
-  const { addon, session, mp, attemptId, cand, covEval, localOnly } = params;
+  const {
+    addon,
+    session,
+    mp,
+    attemptId,
+    cand,
+    covEval,
+    localOnly,
+    deferPatchGeneratorToSandbox = false,
+  } = params;
   const target = cand.target;
   if (target === null) {
     return {
@@ -1286,18 +1311,34 @@ async function runDynamicDualLlmForCandidate(params: {
       },
     };
 
+    const SECURITY_POLICY_BLOCK_CODES = [
+      "RedactionBlocked",
+      "AuthorizationDenied",
+      "LocalOnlyBlocked",
+      "ProxyBlocked",
+      "RedirectBlocked",
+    ] as const;
+
     const recordRoleFailure = (
       roleLabel: string,
-      outcome: { readonly code: string; readonly reason: string; readonly attempts_used: number },
+      outcome: {
+        readonly code: string;
+        readonly policy_block_code?: (typeof SECURITY_POLICY_BLOCK_CODES)[number];
+        readonly reason: string;
+        readonly attempts_used: number;
+      },
     ): void => {
       stopDynamic = true;
-      const isRedactionBlocked =
-        outcome.reason.startsWith("RedactionBlocked:") ||
-        outcome.reason.includes("RedactionBlocked:");
-      const caveatCode = isRedactionBlocked ? "RedactionBlocked" : outcome.code;
+      const matchedPolicyBlock =
+        outcome.policy_block_code ??
+        SECURITY_POLICY_BLOCK_CODES.find(
+          (code) => outcome.reason.startsWith(`${code}:`) || outcome.reason.includes(`${code}:`),
+        );
+      const isRedactionBlocked = matchedPolicyBlock === "RedactionBlocked";
+      const caveatCode = matchedPolicyBlock ?? outcome.code;
       const safeDetail = isRedactionBlocked
         ? `Role '${roleLabel}' output blocked by secret redactor; raw content discarded`
-        : redactor.redactSecrets(outcome.reason, false).redacted_text;
+        : redactCaveatDetail(outcome.reason, redactor);
       extraCaveats.push({
         code: caveatCode,
         subject: cand.source_id,
@@ -1594,7 +1635,14 @@ async function runDynamicDualLlmForCandidate(params: {
     }
 
     // 3. Optional bounded PatchGenerator (M6B emits unvalidated PatchProposal ONLY — NEVER ValidatedFix!).
-    if (!stopDynamic && mp.patchGeneratorConfigured === true && pgGrant !== null) {
+    // When M6C sandbox is active, patch generation runs inside the bounded RepairTracker loop AFTER
+    // canary + before.security=Fail + before.regression=Pass succeed.
+    if (
+      !stopDynamic &&
+      !deferPatchGeneratorToSandbox &&
+      mp.patchGeneratorConfigured === true &&
+      pgGrant !== null
+    ) {
       const pgPrompt =
         "ROLE:patch_generator Propose a minimal unvalidated unified diff for human review and future sandbox validation. Never emit verdicts. Return strict JSON matching PatchGeneratorOutputSchema.";
       const pgPayload = toCanonicalJcsJson({
@@ -1728,6 +1776,371 @@ async function runDynamicDualLlmForCandidate(params: {
   };
 }
 
+interface SandboxCheckOutputJson {
+  readonly applied_tree_digest: string | null;
+  readonly exit_code: number | null;
+  readonly inconclusive_reason: string | null;
+  readonly oom_killed: boolean;
+  readonly output_truncated: boolean;
+  readonly purpose: string;
+  readonly redacted_stderr: string;
+  readonly redacted_stdout: string;
+  readonly run_record: Record<string, unknown>;
+  readonly stderr_redaction_count: number;
+  readonly stdout_redaction_count: number;
+  readonly test_status: "Pass" | "Fail" | "Inconclusive";
+  readonly timed_out: boolean;
+}
+
+interface Verified2x2Series {
+  readonly comparison_id: string;
+  readonly diff_digest: string;
+  readonly applied_tree_digest: string;
+  readonly patch_ref: string;
+  readonly patch_diff_utf8: string;
+  readonly application_ref: string;
+  readonly regression_scope_ref: string;
+  readonly before_security: Record<string, unknown>;
+  readonly before_regression: Record<string, unknown>;
+  readonly after_security: Record<string, unknown>;
+  readonly after_regression: Record<string, unknown>;
+  readonly runs: readonly Record<string, unknown>[];
+  readonly winner_artifacts: ReadonlyArray<{
+    readonly id: string;
+    readonly kind: string;
+    readonly content_utf8: string;
+    readonly origins: readonly string[];
+  }>;
+}
+
+async function runPatchProposalForRepair(params: {
+  readonly addon: ReturnType<typeof loadCoreNapiAddon>;
+  readonly session: ReturnType<ReturnType<typeof loadCoreNapiAddon>["RepoSessionBridge"]["openTrustedRepo"]>;
+  readonly mp: PipelineModelProviderConfig;
+  readonly attemptId: string;
+  readonly cand: ResolvedCandidateJson;
+  readonly hypothesisSummary: string;
+  readonly verifiedCitationIds: readonly string[];
+  readonly repairFeedback: string | undefined;
+  readonly remainingSteps: number;
+  readonly remainingTokens: number;
+  readonly localOnly: boolean;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly rationale: string;
+      readonly unified_diff: string;
+      readonly target_paths: readonly string[];
+      readonly attempts_used: number;
+      readonly tokens_used: number;
+      readonly origins: readonly string[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly reason: string;
+      readonly attempts_used: number;
+      readonly tokens_used: number;
+    }
+> {
+  const {
+    addon,
+    session,
+    mp,
+    attemptId,
+    cand,
+    hypothesisSummary,
+    verifiedCitationIds,
+    repairFeedback,
+    remainingSteps,
+    remainingTokens,
+    localOnly,
+  } = params;
+  const target = cand.target;
+  if (target === null) {
+    return {
+      ok: false,
+      code: "UnresolvedTarget",
+      reason: "Candidate target is null",
+      attempts_used: 0,
+      tokens_used: 0,
+    };
+  }
+  if (remainingSteps < 1 || remainingTokens < 1) {
+    return {
+      ok: false,
+      code: "BudgetExhausted",
+      reason: "Insufficient remaining step or token budget for patch repair",
+      attempts_used: 0,
+      tokens_used: 0,
+    };
+  }
+
+  const attemptPolicy = new addon.PolicyEngineBridge();
+  const clockMs = mp.clockMs ?? (() => Date.now());
+  const redactor: PayloadRedactor = {
+    redactSecrets: (raw, isFix) =>
+      JSON.parse(attemptPolicy.redactSecrets(raw, isFix)) as ReturnType<
+        PayloadRedactor["redactSecrets"]
+      >,
+  };
+  let closingEntered = false;
+  const transport = new AuthorizedModelTransport({
+    destinations: mp.destinations,
+    authConsumer: {
+      consumeSingleUseAuth: (p) =>
+        attemptPolicy.authorizeSingleUseNetwork(
+          p.operation,
+          p.destination,
+          p.method,
+          p.session_id,
+          p.payload_digest_hex,
+          p.nonce,
+          p.now_ms,
+          p.local_only,
+        ),
+    },
+    redactor,
+    localOnly,
+    clockMs,
+    ...(mp.maxResponseBytes !== undefined ? { maxResponseBytes: mp.maxResponseBytes } : {}),
+    ...(mp.fetchImpl !== undefined ? { fetchImpl: mp.fetchImpl } : {}),
+    ...(mp.env !== undefined ? { env: mp.env } : {}),
+  });
+  const modelAdapter = makeRedactingModelAdapter(transport, redactor, () => closingEntered);
+  const timeoutMs = mp.timeoutMs ?? 15_000;
+  const maxOutputTokens = Math.max(mp.maxOutputTokens ?? 512, 512);
+  const stepCap = Math.min(remainingSteps, 4);
+  const tokCap = Math.min(remainingTokens, MAX_U32_TOKENS);
+  const reserved = Math.min(mp.reservedTokensPerAttempt ?? 1024, Math.max(1, tokCap));
+  attemptPolicy.initBudget(stepCap, tokCap, clockMs() + Math.max(60_000, timeoutMs * 4), 1);
+
+  let accountedTokens = 0;
+  const grantId = `gr-${attemptId}-pg-${randomUUID().slice(0, 8)}`;
+  const grantExpiry = clockMs() + Math.max(60_000, timeoutMs * 4);
+  attemptPolicy.issueToolCapability(
+    JSON.stringify({
+      grant_id: grantId,
+      session_id: session.sessionId,
+      role: "PatchGenerator",
+      attempt_id: attemptId,
+      revision_hex: session.repoRevision,
+      operation: "ProposePatch",
+      max_read_limit: 262_144,
+      expires_at_ms: grantExpiry,
+    }),
+  );
+
+  const budgetPort = {
+    reserveStepAndTokens: async (bound: number, now: number) => {
+      if (closingEntered) {
+        return {
+          ok: false as const,
+          code: "BudgetExhausted" as const,
+          reason: "Closing step already entered",
+        };
+      }
+      try {
+        const r = JSON.parse(attemptPolicy.reserveBudgetTokens(bound, now)) as {
+          ticket_id: string;
+          reserved_tokens: number;
+          used_steps: number;
+          accounted_tokens: number;
+        };
+        accountedTokens = r.accounted_tokens;
+        return { ok: true as const, ...r };
+      } catch (err: unknown) {
+        return {
+          ok: false as const,
+          code: "BudgetExhausted" as const,
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    settleTokens: async (ticketId: string, attested: number | null) => {
+      const safe =
+        attested !== null && Number.isInteger(attested) && attested >= 0 && attested <= MAX_U32_TOKENS
+          ? attested
+          : null;
+      const settled = JSON.parse(attemptPolicy.settleBudgetTokens(ticketId, safe)) as {
+        accounted_tokens: number;
+      };
+      accountedTokens = settled.accounted_tokens;
+    },
+  };
+
+  const toolsPort = {
+    executeAuthorizedTool: async () => ({
+      ok: false as const,
+      code: "CapabilityDenied" as const,
+      reason: "Return PatchGeneratorOutputSchema JSON directly during repair loop",
+    }),
+  };
+
+  try {
+    const pgPrompt =
+      "ROLE:patch_generator Propose a minimal unified diff to fix the reproduced vulnerability without breaking regressions. Never emit verdicts or secrets. Return strict JSON matching PatchGeneratorOutputSchema.";
+    const payloadObj: Record<string, unknown> = {
+      candidate_id: cand.candidate_id,
+      end_line: target.end_line,
+      hypothesis_summary: hypothesisSummary,
+      source_id: cand.source_id,
+      start_line: target.start_line,
+      target_symbol_id: target.opaque_symbol_id,
+      verified_citations: verifiedCitationIds,
+    };
+    if (repairFeedback !== undefined) {
+      payloadObj["repair_feedback"] = repairFeedback;
+    }
+    const pgOut = await runRoleWithBoundedRepair(
+      {
+        route: mp.routing.patch_generator,
+        session_id: session.sessionId as SessionId,
+        attempt_id: attemptId as AttemptId,
+        revision: session.repoRevision as GitCommitSha,
+        grant_id: grantId,
+        obligation_name: `patch_generator:${cand.source_id}`,
+        system_prompt: pgPrompt,
+        user_payload: toCanonicalJcsJson(payloadObj),
+        input_origins: ["UntrustedIntel", "UntrustedRepo", "UntrustedSandboxOutput", "UntrustedModel"],
+        reserved_tokens_per_attempt: reserved,
+        max_output_tokens: maxOutputTokens,
+        timeout_ms: timeoutMs,
+        clock_ms: clockMs,
+      },
+      {
+        model: modelAdapter,
+        tools: toolsPort,
+        budget: budgetPort,
+        auth_issuer: createRoleAuthIssuer({
+          policy: attemptPolicy,
+          mp,
+          route: mp.routing.patch_generator,
+          redactor,
+          sessionId: session.sessionId,
+          systemPrompt: pgPrompt,
+          maxOutputTokens,
+          timeoutMs,
+        }),
+      },
+    );
+    closingEntered = true;
+    attemptPolicy.consumeClosingStep();
+    if (!pgOut.ok || pgOut.output.role !== "patch_generator") {
+      return {
+        ok: false,
+        code: pgOut.ok ? "ModelOutputInvalid" : pgOut.code,
+        reason: pgOut.ok ? "Unexpected role output" : pgOut.reason,
+        attempts_used: pgOut.attempts_used,
+        tokens_used: accountedTokens,
+      };
+    }
+    return {
+      ok: true,
+      rationale: pgOut.output.rationale,
+      unified_diff: pgOut.output.unified_diff,
+      target_paths: pgOut.output.target_paths,
+      attempts_used: pgOut.attempts_used,
+      tokens_used: accountedTokens,
+      origins: pgOut.provenance_origins,
+    };
+  } finally {
+    closingEntered = true;
+    try {
+      attemptPolicy.revokeCapabilityGrant(grantId);
+    } catch {
+      // Best-effort revocation.
+    }
+  }
+}
+
+function classifyCanaryErrorCode(message: string): "SandboxUnavailable" | "IsolationCanaryFailed" {
+  const lower = message.toLowerCase();
+  if (
+    lower.includes("unavailable") ||
+    lower.includes("connect") ||
+    lower.includes("no such file") ||
+    lower.includes("docker_host") ||
+    lower.includes("not a unix domain socket") ||
+    lower.includes("daemon error") ||
+    lower.includes("docker unix socket path")
+  ) {
+    return "SandboxUnavailable";
+  }
+  return "IsolationCanaryFailed";
+}
+
+function canonicalizeDiffForDedup(rawDiff: string): string {
+  const lines = rawDiff.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n");
+  const normalized = lines.map((line) => {
+    const base =
+      line.startsWith("--- ") || line.startsWith("+++ ")
+        ? (line.split("\t")[0] ?? line)
+        : line;
+    return base.replace(/[ \t]+$/g, "");
+  });
+  while (normalized.length > 0 && normalized[normalized.length - 1] === "") {
+    normalized.pop();
+  }
+  return normalized.join("\n");
+}
+
+const FORBIDDEN_PATCH_DIRS = new Set([".git", ".github", "tests", "test", "__tests__"]);
+const FORBIDDEN_PATCH_FILES = new Set([
+  "conftest.py",
+  "pytest.ini",
+  "pyproject.toml",
+  "package.json",
+  "tsconfig.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "cargo.toml",
+  "cargo.lock",
+]);
+
+function isForbiddenPatchPath(relPath: string, harnessPaths: ReadonlySet<string>): boolean {
+  if (harnessPaths.has(relPath)) return true;
+  const parts = relPath.split("/");
+  for (const part of parts) {
+    if (FORBIDDEN_PATCH_DIRS.has(part.toLowerCase())) return true;
+  }
+  const base = (parts[parts.length - 1] ?? "").toLowerCase();
+  if (
+    base.startsWith(".git") ||
+    base.startsWith("test_") ||
+    base.startsWith("sec_check") ||
+    base.startsWith("reg_check") ||
+    FORBIDDEN_PATCH_FILES.has(base) ||
+    /(?:^|\.)(?:test|spec)\.[^.]+$/.test(base) ||
+    /_test\.[^.]+$/.test(base)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildSandboxQuotas(sc: SandboxConfig): {
+  readonly cpu_quota_us: number;
+  readonly cpu_period_us: number;
+  readonly memory_bytes: number;
+  readonly pids_limit: number;
+  readonly work_tmpfs_bytes: number;
+  readonly work_tmpfs_noexec: boolean;
+  readonly max_output_bytes: number;
+  readonly timeout_ms: number;
+} {
+  return {
+    cpu_quota_us: Math.round((sc.cpu_cores ?? DEFAULT_SANDBOX_CPU_CORES) * 100_000),
+    cpu_period_us: 100_000,
+    memory_bytes: (sc.memory_mb ?? DEFAULT_SANDBOX_MEMORY_MB) * 1024 * 1024,
+    pids_limit: sc.pids_limit ?? DEFAULT_SANDBOX_PIDS_LIMIT,
+    work_tmpfs_bytes: (sc.work_tmpfs_mb ?? DEFAULT_SANDBOX_WORK_TMPFS_MB) * 1024 * 1024,
+    work_tmpfs_noexec: true,
+    max_output_bytes: sc.max_log_bytes ?? DEFAULT_SANDBOX_MAX_LOG_BYTES,
+    timeout_ms: sc.timeout_ms ?? DEFAULT_SANDBOX_TIMEOUT_MS,
+  };
+}
+
 async function executeCandidatePipeline(params: {
   readonly addon: ReturnType<typeof loadCoreNapiAddon>;
   readonly policy: PolicyEngineBridgeHandle;
@@ -1747,7 +2160,12 @@ async function executeCandidatePipeline(params: {
   readonly indexDigest: string;
   readonly mcpIncidents: readonly string[];
   readonly modelProvider: PipelineModelProviderConfig | null;
-}): Promise<{ readonly result: ExportedCandidateResult; readonly model_calls_made: number }> {
+  readonly sandboxConfig: SandboxConfig | null;
+}): Promise<{
+  readonly result: ExportedCandidateResult;
+  readonly model_calls_made: number;
+  readonly docker_calls_made: number;
+}> {
   const {
     addon,
     policy,
@@ -1767,6 +2185,7 @@ async function executeCandidatePipeline(params: {
     indexDigest,
     mcpIncidents,
     modelProvider,
+    sandboxConfig,
   } = params;
   const cand = item.candidate;
   const attemptId = `att-${cand.candidate_id}-${randomUUID().slice(0, 8)}`;
@@ -1804,6 +2223,10 @@ async function executeCandidatePipeline(params: {
 
   // 2. Create admitted attempt in `Queued` inside SQLite WAL ledger.
   policy.createAttempt(ledgerPath, attemptId, config.policy.max_seal_retries);
+  const caveatRedactor: PayloadRedactor = {
+    redactSecrets: (raw, isFix) =>
+      JSON.parse(policy.redactSecrets(raw, isFix)) as ReturnType<PayloadRedactor["redactSecrets"]>,
+  };
 
   try {
   // 3. Queued -> Analyzing
@@ -1828,6 +2251,12 @@ async function executeCandidatePipeline(params: {
   }
 
   // 4b. Run dynamic Dual-LLM loop ONLY when FSM entered Investigating (never on Zero-Token short-circuit!).
+  const sandboxActive =
+    !staticOnly &&
+    !absenceProven &&
+    cand.target_resolution === "Resolved" &&
+    sandboxConfig !== null &&
+    modelProvider !== null;
   let dynamicOutcome: DynamicLoopResult = {
     model_calls_made: 0,
     budget_stats: { max_steps: 0, used_steps: 0, model_tokens_used: 0 },
@@ -1839,6 +2268,7 @@ async function executeCandidatePipeline(params: {
     investigator_verified: false,
     patch_status: "NotRequested",
   };
+  let sandboxAttempted = false;
   if (ctx.state === "Investigating" && modelProvider !== null) {
     dynamicOutcome = await runDynamicDualLlmForCandidate({
       addon,
@@ -1848,7 +2278,17 @@ async function executeCandidatePipeline(params: {
       cand,
       covEval,
       localOnly,
+      deferPatchGeneratorToSandbox: sandboxActive && modelProvider.patchGeneratorConfigured === true,
     });
+    const dynamicPolicyBlocked = dynamicOutcome.extra_caveats.some(
+      (c) =>
+        c.code === "RedactionBlocked" ||
+        c.code === "AuthorizationDenied" ||
+        c.code === "LocalOnlyBlocked" ||
+        c.code === "ProxyBlocked" ||
+        c.code === "RedirectBlocked",
+    );
+    const allowSandboxAfterDynamic = sandboxActive && !dynamicPolicyBlocked;
     if (dynamicOutcome.grounded_mitigation_symbol_id !== null) {
       ctx = submitFsm(policy, ledgerPath, attemptId, ctx.seq, ctx.state, "MitigationInvoked", {});
       ctx = submitFsm(
@@ -1860,10 +2300,10 @@ async function executeCandidatePipeline(params: {
         "EvaluateMitigationPlan",
         {
           mitigation_check_authorized: false,
-          reachability_sandbox_authorized: false,
+          reachability_sandbox_authorized: allowSandboxAfterDynamic,
         },
       );
-    } else if (dynamicOutcome.investigator_verified) {
+    } else if (dynamicOutcome.investigator_verified || allowSandboxAfterDynamic) {
       ctx = submitFsm(
         policy,
         ledgerPath,
@@ -1881,7 +2321,7 @@ async function executeCandidatePipeline(params: {
         ctx.state,
         "EvaluateReachabilityPlan",
         {
-          reachability_sandbox_authorized: false,
+          reachability_sandbox_authorized: allowSandboxAfterDynamic,
         },
       );
     } else {
@@ -1979,14 +2419,7 @@ async function executeCandidatePipeline(params: {
   const covRef = `cov-${cand.candidate_id}`;
   const budgetsRef = `budgets-${cand.candidate_id}`;
   const routingRef = dynamicOutcome.routing_record !== null ? `routing-${cand.candidate_id}` : null;
-  const budgetsObj = {
-    max_steps: staticOnly ? 0 : dynamicOutcome.budget_stats.max_steps,
-    model_tokens_used: staticOnly ? 0 : dynamicOutcome.budget_stats.model_tokens_used,
-    static_only: staticOnly,
-    used_steps: staticOnly ? 0 : dynamicOutcome.budget_stats.used_steps,
-  };
   linkPreSeal(covRef, "CoverageReport", toCanonicalJcsJson(covEval.coverage_report), ["UntrustedRepo"]);
-  linkPreSeal(budgetsRef, "StaticEvidence", toCanonicalJcsJson(budgetsObj), []);
   if (routingRef !== null && dynamicOutcome.routing_record !== null) {
     linkPreSeal(routingRef, "StaticEvidence", toCanonicalJcsJson(dynamicOutcome.routing_record), []);
   }
@@ -2027,10 +2460,751 @@ async function executeCandidatePipeline(params: {
     });
   }
 
-  const caveatRedactor: PayloadRedactor = {
-    redactSecrets: (raw, isFix) =>
-      JSON.parse(policy.redactSecrets(raw, isFix)) as ReturnType<PayloadRedactor["redactSecrets"]>,
+  const sandboxCaveats: DynamicCaveatEntry[] = [];
+  const sandboxIncidents: string[] = [];
+  let effectivePatchStatus: string = dynamicOutcome.patch_status;
+  let verified2x2: Verified2x2Series | null = null;
+  let totalModelCallsMade = dynamicOutcome.model_calls_made;
+  let totalUsedSteps = dynamicOutcome.budget_stats.used_steps;
+  let totalTokensUsed = dynamicOutcome.budget_stats.model_tokens_used;
+  let dockerCallsMade = 0;
+
+  // 5b. M6C Live Docker Sandbox Execution: Isolation Canary -> before.security -> before.regression
+  //     -> bounded RepairTracker loop -> after.security -> after.regression.
+  //     NEVER falls back to host execution; fails closed on every check!
+  if (ctx.state === "SandboxPending(Reachability)" && sandboxConfig !== null && modelProvider !== null) {
+    sandboxAttempted = true;
+    const sandbox: SandboxBridgeHandle = new addon.SandboxBridge(3, 5000);
+    sandbox.bindSession(session);
+    const quotas = buildSandboxQuotas(sandboxConfig);
+    const { uid, gid } = parseNumericSandboxUser(sandboxConfig.user ?? DEFAULT_SANDBOX_USER);
+    const passSig = sha256Hex("lynceus:operator-exit:0");
+    const failSig = sha256Hex("lynceus:operator-exit:nonzero");
+    // Hash argv AND immutable baseline snapshot harness file contents into test_digest (M6C-01).
+    const secDigestInfo = JSON.parse(
+      sandbox.computeTestCommandDigest(JSON.stringify(sandboxConfig.security_command)),
+    ) as { test_digest: string; referenced_paths: string[] };
+    const regDigestInfo = JSON.parse(
+      sandbox.computeTestCommandDigest(JSON.stringify(sandboxConfig.regression_command)),
+    ) as { test_digest: string; referenced_paths: string[] };
+    const secTestDigest = secDigestInfo.test_digest;
+    const regTestDigest = regDigestInfo.test_digest;
+    const harnessPaths = new Set<string>([
+      ...secDigestInfo.referenced_paths,
+      ...regDigestInfo.referenced_paths,
+    ]);
+    const manifestRaw = JSON.parse(session.listManifestEntries()) as ReadonlyArray<{
+      path?: string;
+    }>;
+    const forbiddenPathSet = new Set<string>(harnessPaths);
+    for (const entry of manifestRaw) {
+      const lp = entry.path;
+      if (typeof lp === "string" && isForbiddenPatchPath(lp, harnessPaths)) {
+        forbiddenPathSet.add(lp);
+      }
+    }
+    const authoritativeAllowedPaths: readonly string[] =
+      cand.target !== null && !isForbiddenPatchPath(cand.target.logical_path, forbiddenPathSet)
+        ? [cand.target.logical_path]
+        : [];
+    const authoritativeForbiddenPaths: readonly string[] = [...forbiddenPathSet].sort();
+    const secStimDigest = sha256Hex(
+      toCanonicalJcsJson({ candidate_id: cand.candidate_id, kind: "security_stimulus" }),
+    );
+    const regStimDigest = sha256Hex(
+      toCanonicalJcsJson({ candidate_id: cand.candidate_id, kind: "regression_stimulus" }),
+    );
+    const comparisonId = `cmp-${cand.candidate_id}-${randomUUID().slice(0, 8)}`;
+
+    const canaryArtId = `canary-${cand.candidate_id}`;
+    let canaryOk = false;
+    let canaryProfileDigest = "";
+    try {
+      const canaryArgv = JSON.parse(sandbox.defaultCanaryArgv()) as string[];
+      dockerCallsMade += 1;
+      const canaryRaw = sandbox.runIsolationCanary(
+        JSON.stringify({
+          attempt_id: attemptId,
+          canary_name: `ly-can-${attemptId.slice(-12)}`,
+          now_ms: Date.now(),
+          ledger_path: ledgerPath,
+          ...(sandboxConfig.docker_socket !== undefined
+            ? { docker_socket: sandboxConfig.docker_socket }
+            : {}),
+          spec: {
+            image_digest_ref: sandboxConfig.image,
+            argv: canaryArgv,
+            uid,
+            gid,
+            quotas,
+            session_id: session.sessionId,
+            attempt_id: attemptId,
+            purpose: "canary",
+          },
+        }),
+      );
+      const canaryParsed = JSON.parse(canaryRaw) as {
+        verified: boolean;
+        profile_digest: string;
+        daemon_id: string;
+        image_digest_ref: string;
+        report: Record<string, unknown>;
+      };
+      canaryOk = canaryParsed.verified === true;
+      canaryProfileDigest = canaryParsed.profile_digest;
+      addExtraArtifact(
+        canaryArtId,
+        "StaticEvidence",
+        toCanonicalJcsJson(canaryParsed),
+        ["UntrustedSandboxOutput"],
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const code = classifyCanaryErrorCode(msg);
+      const safeDetail = redactCaveatDetail(msg, caveatRedactor).slice(0, 512);
+      addExtraArtifact(
+        canaryArtId,
+        "StaticEvidence",
+        toCanonicalJcsJson({ code, detail: safeDetail, verified: false }),
+        ["UntrustedSandboxOutput"],
+      );
+      sandboxCaveats.push({ code, subject: cand.source_id, detail: safeDetail });
+      sandboxIncidents.push("InfraError");
+    }
+
+    let beforeSecOut: SandboxCheckOutputJson | null = null;
+    let beforeRegOut: SandboxCheckOutputJson | null = null;
+    let envDigest = "";
+    const oracleSecRef = `oracle-sec-${cand.candidate_id}`;
+    const oracleRegRef = `oracle-reg-${cand.candidate_id}`;
+    const beforeSecLogId = `sandbox-log-bsec-${cand.candidate_id}`;
+    const beforeRegLogId = `sandbox-log-breg-${cand.candidate_id}`;
+    let beforeSecArtifact: { id: string; kind: string; content_utf8: string; origins: string[] } | null = null;
+    let beforeRegArtifact: { id: string; kind: string; content_utf8: string; origins: string[] } | null = null;
+
+    if (canaryOk) {
+      envDigest = sha256Hex(
+        toCanonicalJcsJson({
+          image: sandboxConfig.image,
+          profile_digest: canaryProfileDigest,
+          quotas,
+          user: `${uid}:${gid}`,
+        }),
+      );
+      const oracleSecObj = {
+        oracle_id: `orc-sec-${cand.candidate_id}`,
+        property_name: "security",
+        stimulus_digest: secStimDigest,
+        expected_pass_signal_digest: passSig,
+        expected_fail_signal_digest: failSig,
+        require_liveness: true,
+        expected_ref: oracleSecRef,
+      };
+      const oracleRegObj = {
+        oracle_id: `orc-reg-${cand.candidate_id}`,
+        property_name: "regression",
+        stimulus_digest: regStimDigest,
+        expected_pass_signal_digest: passSig,
+        expected_fail_signal_digest: failSig,
+        require_liveness: true,
+        expected_ref: oracleRegRef,
+      };
+      addExtraArtifact(oracleSecRef, "StaticEvidence", toCanonicalJcsJson(oracleSecObj), []);
+      addExtraArtifact(oracleRegRef, "StaticEvidence", toCanonicalJcsJson(oracleRegObj), []);
+
+      const formatSandboxLog = (slot: string, out: SandboxCheckOutputJson): string =>
+        toCanonicalJcsJson({
+          collector_id: "lynceus-operator-command-oracle",
+          exit_code: out.exit_code,
+          oom_killed: out.oom_killed,
+          output_truncated: out.output_truncated,
+          redacted_stderr: out.output_truncated
+            ? "[sandbox output truncated — omitted for secret safety]"
+            : out.redacted_stderr,
+          redacted_stdout: out.output_truncated
+            ? "[sandbox output truncated — omitted for secret safety]"
+            : out.redacted_stdout,
+          run_id: String(out.run_record["run_id"] ?? ""),
+          slot,
+          test_status: out.test_status,
+          timed_out: out.timed_out,
+        });
+
+      const invokeCheck = (args: {
+        readonly cname: string;
+        readonly specPurpose: "fix_before" | "fix_after";
+        readonly argv: readonly string[];
+        readonly runId: string;
+        readonly subject: "Base" | "Patched";
+        readonly treeDigest: string;
+        readonly patchDigest: string | null;
+        readonly testDigest: string;
+        readonly oracle: Record<string, unknown>;
+        readonly observedRef: string;
+        readonly patchDiff?: {
+          readonly unified_diff: string;
+          readonly allowed_paths: readonly string[];
+          readonly forbidden_paths: readonly string[];
+        };
+      }): SandboxCheckOutputJson => {
+        dockerCallsMade += 1;
+        const raw = sandbox.runSandboxCheck(
+          JSON.stringify({
+            purpose: "fix",
+            attempt_id: attemptId,
+            container_name: args.cname,
+            now_ms: Date.now(),
+            ledger_path: ledgerPath,
+            ...(sandboxConfig.docker_socket !== undefined
+              ? { docker_socket: sandboxConfig.docker_socket }
+              : {}),
+            spec: {
+              image_digest_ref: sandboxConfig.image,
+              argv: [...args.argv],
+              uid,
+              gid,
+              quotas,
+              session_id: session.sessionId,
+              attempt_id: attemptId,
+              purpose: args.specPurpose,
+            },
+            eval_ctx: {
+              run_id: args.runId,
+              comparison_id: comparisonId,
+              subject: args.subject,
+              tree_digest: args.treeDigest,
+              patch_digest: args.patchDigest,
+              test_digest: args.testDigest,
+              environment_digest: envDigest,
+              reproducible: true,
+            },
+            oracle: args.oracle,
+            observation: null,
+            controller_oracle: {
+              mode: "operator_exit_code",
+              collector_id: "lynceus-operator-command-oracle",
+              observed_ref: args.observedRef,
+            },
+            ...(args.patchDiff !== undefined ? { patch_diff: args.patchDiff } : {}),
+          }),
+        );
+        return JSON.parse(raw) as SandboxCheckOutputJson;
+      };
+
+      // Run before.security against immutable snapshot.
+      try {
+        beforeSecOut = invokeCheck({
+          cname: `ly-bsec-${attemptId.slice(-10)}`,
+          specPurpose: "fix_before",
+          argv: sandboxConfig.security_command,
+          runId: `run-bsec-${cand.candidate_id}`,
+          subject: "Base",
+          treeDigest: cand.base_tree_digest,
+          patchDigest: null,
+          testDigest: secTestDigest,
+          oracle: oracleSecObj,
+          observedRef: beforeSecLogId,
+        });
+        const bsecLogJson = formatSandboxLog("before.security", beforeSecOut);
+        beforeSecArtifact = {
+          id: beforeSecLogId,
+          kind: "RunRecord",
+          content_utf8: bsecLogJson,
+          origins: ["UntrustedSandboxOutput"],
+        };
+        linkPreSeal(beforeSecLogId, "RunRecord", bsecLogJson, ["UntrustedSandboxOutput"]);
+        addExtraArtifact(beforeSecLogId, "RunRecord", bsecLogJson, ["UntrustedSandboxOutput"]);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        sandboxCaveats.push({
+          code: "SandboxUnavailable",
+          subject: cand.source_id,
+          detail: redactCaveatDetail(msg, caveatRedactor).slice(0, 512),
+        });
+        sandboxIncidents.push("InfraError");
+      }
+
+      if (beforeSecOut !== null) {
+        if (beforeSecOut.test_status === "Pass") {
+          sandboxCaveats.push({
+            code: "SecurityOracleNotReproduced",
+            subject: cand.source_id,
+            detail: "before.security exited 0; vulnerability was not reproduced on unmodified base",
+          });
+        } else if (beforeSecOut.test_status !== "Fail") {
+          sandboxCaveats.push({
+            code: "PatchValidationFailed",
+            subject: cand.source_id,
+            detail: redactCaveatDetail(
+              beforeSecOut.inconclusive_reason ?? "before.security was inconclusive",
+              caveatRedactor,
+            ),
+          });
+          sandboxIncidents.push(beforeSecOut.timed_out ? "Timeout" : "InfraError");
+        } else {
+          // Vulnerability reproduced on base: record RuntimeImpact fact (R-Impact)!
+          facts.push({
+            attempt_id: attemptId,
+            candidate_id: cand.candidate_id,
+            repo_revision: cand.repo_revision,
+            base_tree_digest: cand.base_tree_digest,
+            scope_digest: cand.base_tree_digest,
+            claim: "RuntimeImpact",
+            subject: "Base",
+            origin: "RuntimeObserved",
+            status: "Admissible",
+            evidence_refs: [beforeSecLogId],
+          });
+          // Run before.regression against immutable snapshot.
+          try {
+            beforeRegOut = invokeCheck({
+              cname: `ly-breg-${attemptId.slice(-10)}`,
+              specPurpose: "fix_before",
+              argv: sandboxConfig.regression_command,
+              runId: `run-breg-${cand.candidate_id}`,
+              subject: "Base",
+              treeDigest: cand.base_tree_digest,
+              patchDigest: null,
+              testDigest: regTestDigest,
+              oracle: oracleRegObj,
+              observedRef: beforeRegLogId,
+            });
+            const bregLogJson = formatSandboxLog("before.regression", beforeRegOut);
+            beforeRegArtifact = {
+              id: beforeRegLogId,
+              kind: "RunRecord",
+              content_utf8: bregLogJson,
+              origins: ["UntrustedSandboxOutput"],
+            };
+            linkPreSeal(beforeRegLogId, "RunRecord", bregLogJson, ["UntrustedSandboxOutput"]);
+            addExtraArtifact(beforeRegLogId, "RunRecord", bregLogJson, ["UntrustedSandboxOutput"]);
+            if (beforeRegOut.test_status !== "Pass") {
+              sandboxCaveats.push({
+                code: "BaselineRegressionFailed",
+                subject: cand.source_id,
+                detail: "before.regression failed on unmodified base; refusing ValidatedFix",
+              });
+            }
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            sandboxCaveats.push({
+              code: "SandboxUnavailable",
+              subject: cand.source_id,
+              detail: redactCaveatDetail(msg, caveatRedactor).slice(0, 512),
+            });
+            sandboxIncidents.push("InfraError");
+          }
+        }
+      }
+
+      // Close SandboxPending(Reachability) -> Deciding.
+      ctx = submitFsm(policy, ledgerPath, attemptId, ctx.seq, ctx.state, "ReachabilityCheckFinished", {});
+
+      // Enter SandboxPending(Fix) ONLY when canary passed + before.security=Fail + before.regression=Pass!
+      const baseReadyForFix =
+        canaryOk &&
+        beforeSecOut?.test_status === "Fail" &&
+        beforeRegOut?.test_status === "Pass" &&
+        beforeSecArtifact !== null &&
+        beforeRegArtifact !== null &&
+        modelProvider.patchGeneratorConfigured === true;
+
+      if (baseReadyForFix && beforeSecOut !== null && beforeRegOut !== null) {
+        const bsecArt = beforeSecArtifact;
+        const bregArt = beforeRegArtifact;
+        if (bsecArt === null || bregArt === null) {
+          throw new Error("Internal invariant error: missing baseline sandbox artifacts");
+        }
+        // Compute authoritative R-Impact base_assessment via Rust evaluateDecision before FixStarted.
+        const preFixBaseDec = JSON.parse(
+          policy.evaluateDecision(
+            JSON.stringify({
+              attempt_id: attemptId,
+              candidate_id: cand.candidate_id,
+              repo_revision: cand.repo_revision,
+              base_tree_digest: cand.base_tree_digest,
+              scope_digest: cand.base_tree_digest,
+              target_resolution: cand.target_resolution,
+              target_symbol_id: cand.target?.opaque_symbol_id ?? null,
+              policy: config.policy,
+              coverage: covEval.coverage_report,
+              facts,
+              obligations: [],
+              incidents: [...new Set([...mcpIncidents, ...dynamicOutcome.extra_incidents, ...sandboxIncidents])].sort(),
+              static_only: staticOnly,
+              mitigation:
+                dynamicOutcome.grounded_mitigation_symbol_id !== null
+                  ? {
+                      status: "Incomplete",
+                      invoked_and_anchored: true,
+                      validated_path_count: 0,
+                      dominance_ref: null,
+                      all_paths_ref: null,
+                      control_run_ref: null,
+                    }
+                  : null,
+              frozen_base_assessment: null,
+              patch_status: "NotRequested",
+              fix_comparison: null,
+              remediation: [],
+              caveats: [],
+              uncertainty_reasons: [],
+            }),
+            ledgerPath,
+            casRoot,
+          ),
+        ) as DecisionOutputJson;
+
+        if (
+          preFixBaseDec.verdict === "DemonstratedImpact" &&
+          preFixBaseDec.decision_rule_id === "R-Impact"
+        ) {
+          ctx = submitFsm(policy, ledgerPath, attemptId, ctx.seq, ctx.state, "DecideNext", {
+            fix_check_eligible: true,
+            base_assessment: {
+              rule_id: preFixBaseDec.base_assessment["rule_id"],
+              verdict: preFixBaseDec.base_assessment["verdict"],
+              proof_origin: preFixBaseDec.base_assessment["proof_origin"],
+            },
+          });
+
+          const tracker = new RepairTracker(
+            sandboxConfig.max_repair_attempts ?? DEFAULT_SANDBOX_MAX_REPAIR_ATTEMPTS,
+          );
+          const maxStepsTotal = modelProvider.maxSteps ?? 16;
+          const maxTokensTotal = modelProvider.maxTotalTokens ?? 64_000;
+          effectivePatchStatus = "AttemptedUnvalidated";
+          let lastFailureWasRedaction = false;
+
+          while (tracker.canAttempt()) {
+            const iter = tracker.attemptsUsed;
+            const pgRes = await runPatchProposalForRepair({
+              addon,
+              session,
+              mp: modelProvider,
+              attemptId,
+              cand,
+              hypothesisSummary: "Vulnerability reproduced by before.security",
+              verifiedCitationIds: cand.target !== null ? [cand.target.opaque_symbol_id] : [],
+              repairFeedback: tracker.formatRepairFeedback(),
+              remainingSteps: Math.max(0, maxStepsTotal - totalUsedSteps),
+              remainingTokens: Math.max(0, maxTokensTotal - totalTokensUsed),
+              localOnly,
+            });
+            totalModelCallsMade += pgRes.attempts_used;
+            totalUsedSteps += pgRes.attempts_used;
+            totalTokensUsed += pgRes.tokens_used;
+
+            if (!pgRes.ok) {
+              if (pgRes.reason.includes("RedactionBlocked")) {
+                lastFailureWasRedaction = true;
+                sandboxCaveats.push({
+                  code: "RedactionBlocked",
+                  subject: cand.source_id,
+                  detail: "Patch proposal contained secret material and was blocked",
+                });
+                break;
+              }
+              tracker.recordFailure(
+                null,
+                pgRes.code,
+                redactCaveatDetail(pgRes.reason, caveatRedactor),
+              );
+              continue;
+            }
+
+            // Fixed-point secret guard BEFORE persisting or applying any PatchDiff!
+            const diffRed = caveatRedactor.redactSecrets(pgRes.unified_diff, true);
+            const ratRed = caveatRedactor.redactSecrets(pgRes.rationale, false);
+            if (
+              diffRed.redaction_count > 0 ||
+              diffRed.required_evidence_destroyed ||
+              diffRed.truncated ||
+              ratRed.redaction_count > 0 ||
+              ratRed.truncated ||
+              batchHasSecret([pgRes.unified_diff], caveatRedactor, true)
+            ) {
+              lastFailureWasRedaction = true;
+              sandboxCaveats.push({
+                code: "RedactionBlocked",
+                subject: cand.source_id,
+                detail: "PatchDiff contained secret material (raw or escaped) and was blocked",
+              });
+              break;
+            }
+
+            const canonicalDiffDigest = sha256Hex(canonicalizeDiffForDedup(pgRes.unified_diff));
+            const propCheck = tracker.checkProposal(canonicalDiffDigest);
+            if (!propCheck.accepted) {
+              continue;
+            }
+
+            if (authoritativeAllowedPaths.length === 0) {
+              tracker.recordFailure(
+                canonicalDiffDigest,
+                "PatchRejected",
+                "Target file is protected/forbidden for automated patching (M6C-01)",
+              );
+              continue;
+            }
+
+            let preview: {
+              readonly valid: boolean;
+              readonly diff_digest: string;
+              readonly applied_tree_digest: string;
+              readonly modified_paths: readonly string[];
+            };
+            try {
+              preview = JSON.parse(
+                sandbox.validateAndApplyPatchPreview(
+                  JSON.stringify({
+                    unified_diff: pgRes.unified_diff,
+                    allowed_paths: authoritativeAllowedPaths,
+                    forbidden_paths: authoritativeForbiddenPaths,
+                  }),
+                ),
+              ) as typeof preview;
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (msg.includes("RedactionBlocked")) {
+                lastFailureWasRedaction = true;
+                sandboxCaveats.push({
+                  code: "RedactionBlocked",
+                  subject: cand.source_id,
+                  detail: "PatchDiff rejected by Rust fixed-point redactor",
+                });
+                break;
+              }
+              tracker.recordFailure(
+                canonicalDiffDigest,
+                "PatchRejected",
+                redactCaveatDetail(msg, caveatRedactor),
+              );
+              continue;
+            }
+
+            const patchDiffArtId = `patch-diff-${cand.candidate_id}-a${iter}`;
+            linkPreSeal(patchDiffArtId, "PatchDiff", pgRes.unified_diff, pgRes.origins);
+
+            const afterSecLogId = `sandbox-log-asec-${cand.candidate_id}-a${iter}`;
+            const afterRegLogId = `sandbox-log-areg-${cand.candidate_id}-a${iter}`;
+            const patchDiffArg = {
+              unified_diff: pgRes.unified_diff,
+              allowed_paths: authoritativeAllowedPaths,
+              forbidden_paths: authoritativeForbiddenPaths,
+            };
+
+            let afterSecOut: SandboxCheckOutputJson | null = null;
+            let afterRegOut: SandboxCheckOutputJson | null = null;
+            try {
+              afterSecOut = invokeCheck({
+                cname: `ly-asec-${attemptId.slice(-8)}-${iter}`,
+                specPurpose: "fix_after",
+                argv: sandboxConfig.security_command,
+                runId: `run-asec-${cand.candidate_id}-a${iter}`,
+                subject: "Patched",
+                treeDigest: preview.applied_tree_digest,
+                patchDigest: preview.diff_digest,
+                testDigest: secTestDigest,
+                oracle: oracleSecObj,
+                observedRef: afterSecLogId,
+                patchDiff: patchDiffArg,
+              });
+              linkPreSeal(
+                afterSecLogId,
+                "RunRecord",
+                formatSandboxLog("after.security", afterSecOut),
+                ["UntrustedSandboxOutput"],
+              );
+
+              afterRegOut = invokeCheck({
+                cname: `ly-areg-${attemptId.slice(-8)}-${iter}`,
+                specPurpose: "fix_after",
+                argv: sandboxConfig.regression_command,
+                runId: `run-areg-${cand.candidate_id}-a${iter}`,
+                subject: "Patched",
+                treeDigest: preview.applied_tree_digest,
+                patchDigest: preview.diff_digest,
+                testDigest: regTestDigest,
+                oracle: oracleRegObj,
+                observedRef: afterRegLogId,
+                patchDiff: patchDiffArg,
+              });
+              linkPreSeal(
+                afterRegLogId,
+                "RunRecord",
+                formatSandboxLog("after.regression", afterRegOut),
+                ["UntrustedSandboxOutput"],
+              );
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : String(err);
+              tracker.recordFailure(
+                canonicalDiffDigest,
+                "SandboxUnavailable",
+                redactCaveatDetail(msg, caveatRedactor),
+              );
+              sandboxIncidents.push("InfraError");
+              break;
+            }
+
+            if (afterSecOut.test_status === "Pass" && afterRegOut.test_status === "Pass") {
+              tracker.recordSuccess(canonicalDiffDigest);
+              const appRef = `patch-app-${cand.candidate_id}`;
+              const regScopeRef = `reg-scope-${cand.candidate_id}`;
+              const appContent = toCanonicalJcsJson({
+                applied_tree_digest: preview.applied_tree_digest,
+                attempt_index: iter,
+                comparison_id: comparisonId,
+                diff_digest: preview.diff_digest,
+                modified_paths: preview.modified_paths,
+                rationale: ratRed.redacted_text,
+              });
+              const regScopeContent = toCanonicalJcsJson({
+                command: sandboxConfig.regression_command,
+                comparison_id: comparisonId,
+                environment_digest: envDigest,
+                test_count: 1,
+                test_digest: regTestDigest,
+              });
+              const asecLogJson = formatSandboxLog("after.security", afterSecOut);
+              const aregLogJson = formatSandboxLog("after.regression", afterRegOut);
+              linkPreSeal(appRef, "StaticEvidence", appContent, ["UntrustedModel"]);
+              linkPreSeal(regScopeRef, "StaticEvidence", regScopeContent, []);
+
+              verified2x2 = {
+                comparison_id: comparisonId,
+                diff_digest: preview.diff_digest,
+                applied_tree_digest: preview.applied_tree_digest,
+                patch_ref: patchDiffArtId,
+                patch_diff_utf8: pgRes.unified_diff,
+                application_ref: appRef,
+                regression_scope_ref: regScopeRef,
+                before_security: {
+                  test_digest: secTestDigest,
+                  oracle_digest: String(beforeSecOut.run_record["oracle_digest"] ?? ""),
+                  status: "Fail",
+                  run_refs: [String(beforeSecOut.run_record["run_id"] ?? "")],
+                  test_count: 1,
+                  reason: null,
+                },
+                before_regression: {
+                  test_digest: regTestDigest,
+                  oracle_digest: String(beforeRegOut.run_record["oracle_digest"] ?? ""),
+                  status: "Pass",
+                  run_refs: [String(beforeRegOut.run_record["run_id"] ?? "")],
+                  test_count: 1,
+                  reason: null,
+                },
+                after_security: {
+                  test_digest: secTestDigest,
+                  oracle_digest: String(afterSecOut.run_record["oracle_digest"] ?? ""),
+                  status: "Pass",
+                  run_refs: [String(afterSecOut.run_record["run_id"] ?? "")],
+                  test_count: 1,
+                  reason: null,
+                },
+                after_regression: {
+                  test_digest: regTestDigest,
+                  oracle_digest: String(afterRegOut.run_record["oracle_digest"] ?? ""),
+                  status: "Pass",
+                  run_refs: [String(afterRegOut.run_record["run_id"] ?? "")],
+                  test_count: 1,
+                  reason: null,
+                },
+                runs: [
+                  beforeSecOut.run_record,
+                  beforeRegOut.run_record,
+                  afterSecOut.run_record,
+                  afterRegOut.run_record,
+                ],
+                winner_artifacts: [
+                  bsecArt,
+                  bregArt,
+                  {
+                    id: afterSecLogId,
+                    kind: "RunRecord",
+                    content_utf8: asecLogJson,
+                    origins: ["UntrustedSandboxOutput"],
+                  },
+                  {
+                    id: afterRegLogId,
+                    kind: "RunRecord",
+                    content_utf8: aregLogJson,
+                    origins: ["UntrustedSandboxOutput"],
+                  },
+                  {
+                    id: patchDiffArtId,
+                    kind: "PatchDiff",
+                    content_utf8: pgRes.unified_diff,
+                    origins: pgRes.origins,
+                  },
+                  {
+                    id: appRef,
+                    kind: "StaticEvidence",
+                    content_utf8: appContent,
+                    origins: ["UntrustedModel"],
+                  },
+                  {
+                    id: regScopeRef,
+                    kind: "StaticEvidence",
+                    content_utf8: regScopeContent,
+                    origins: [],
+                  },
+                ],
+              };
+              effectivePatchStatus = "Validated";
+              break;
+            }
+
+            const failCode =
+              afterSecOut.test_status !== "Pass"
+                ? "AfterSecurityFailed"
+                : "AfterRegressionFailed";
+            const failedOut = afterSecOut.test_status !== "Pass" ? afterSecOut : afterRegOut;
+            const feedbackSummary = failedOut.output_truncated
+              ? "[sandbox output truncated — omitted for secret safety]"
+              : redactCaveatDetail(
+                  `${failedOut.redacted_stdout}\n${failedOut.redacted_stderr}`,
+                  caveatRedactor,
+                ).slice(0, 800);
+            tracker.recordFailure(canonicalDiffDigest, failCode, feedbackSummary);
+          }
+
+          if (verified2x2 === null && !lastFailureWasRedaction) {
+            sandboxCaveats.push({
+              code: "PatchValidationFailed",
+              subject: cand.source_id,
+              detail: redactCaveatDetail(
+                `Patch failed 2x2 verification after ${tracker.attemptsUsed} attempt(s)`,
+                caveatRedactor,
+              ),
+            });
+          }
+
+          // Close SandboxPending(Fix) -> Deciding.
+          ctx = submitFsm(policy, ledgerPath, attemptId, ctx.seq, ctx.state, "FixCheckFinished", {});
+        }
+      }
+    } else {
+      // Canary failed -> close SandboxPending(Reachability) -> Deciding immediately.
+      ctx = submitFsm(policy, ledgerPath, attemptId, ctx.seq, ctx.state, "ReachabilityCheckFinished", {});
+    }
+  }
+
+  // Register winning 2x2 artifacts into seal extraArtifacts (already pre-linked above via linkPreSeal).
+  if (verified2x2 !== null) {
+    for (const wa of verified2x2.winner_artifacts) {
+      addExtraArtifact(wa.id, wa.kind, wa.content_utf8, wa.origins);
+    }
+  }
+  const budgetsObj = {
+    max_steps: staticOnly ? 0 : dynamicOutcome.budget_stats.max_steps,
+    model_tokens_used: staticOnly ? 0 : totalTokensUsed,
+    static_only: staticOnly,
+    used_steps: staticOnly ? 0 : totalUsedSteps,
   };
+  linkPreSeal(budgetsRef, "StaticEvidence", toCanonicalJcsJson(budgetsObj), []);
+
   const baseCaveatEntries: DynamicCaveatEntry[] = [
     ...item.extra_caveats.map((c) => ({
       code: c.code,
@@ -2038,6 +3212,11 @@ async function executeCandidatePipeline(params: {
       detail: redactCaveatDetail(c.detail, caveatRedactor),
     })),
     ...dynamicOutcome.extra_caveats.map((c) => ({
+      code: c.code,
+      subject: redactCaveatDetail(c.subject, caveatRedactor),
+      detail: redactCaveatDetail(c.detail, caveatRedactor),
+    })),
+    ...sandboxCaveats.map((c) => ({
       code: c.code,
       subject: redactCaveatDetail(c.subject, caveatRedactor),
       detail: redactCaveatDetail(c.detail, caveatRedactor),
@@ -2057,7 +3236,7 @@ async function executeCandidatePipeline(params: {
     }
   }
 
-  const incidents = [...new Set([...mcpIncidents, ...dynamicOutcome.extra_incidents])].sort();
+  const incidents = [...new Set([...mcpIncidents, ...dynamicOutcome.extra_incidents, ...sandboxIncidents])].sort();
   const obligations =
     item.force_blocked_reason !== undefined
       ? [
@@ -2083,6 +3262,28 @@ async function executeCandidatePipeline(params: {
       : null;
 
   // 6. Run real ledger/CAS-verified `core-policy::PureDecisionEngine` via `core-napi` (§8.1–§8.2).
+  const activeFixComparison =
+    verified2x2 !== null
+      ? {
+          comparison_id: verified2x2.comparison_id,
+          diff_digest: verified2x2.diff_digest,
+          applied_tree_digest: verified2x2.applied_tree_digest,
+          before_security: verified2x2.before_security,
+          before_regression: verified2x2.before_regression,
+          after_security: verified2x2.after_security,
+          after_regression: verified2x2.after_regression,
+        }
+      : null;
+  const baseTier2Remediation: readonly Record<string, unknown>[] =
+    verified2x2 !== null
+      ? [
+          {
+            tier: 2,
+            patch_ref: verified2x2.patch_ref,
+            diff_digest: verified2x2.diff_digest,
+          },
+        ]
+      : [];
   const makeDecisionInput = (
     curRemediation: readonly Record<string, unknown>[],
     curCaveats: readonly { code: string; subject: string; evidence_id: string; detail: string }[],
@@ -2103,15 +3304,20 @@ async function executeCandidatePipeline(params: {
       static_only: staticOnly,
       mitigation: mitigationInput,
       frozen_base_assessment: null,
-      patch_status: dynamicOutcome.patch_status,
-      fix_comparison: null,
+      patch_status: effectivePatchStatus,
+      fix_comparison: activeFixComparison,
+      ...(verified2x2 !== null ? { runs: verified2x2.runs } : {}),
       remediation: curRemediation,
       caveats: curCaveats,
       uncertainty_reasons: [],
     });
 
   let decision = JSON.parse(
-    policy.evaluateDecision(makeDecisionInput([], initialCaveatsPayload), ledgerPath, casRoot),
+    policy.evaluateDecision(
+      makeDecisionInput(baseTier2Remediation, initialCaveatsPayload),
+      ledgerPath,
+      casRoot,
+    ),
   ) as DecisionOutputJson;
 
   // 6b. Construct signed Tier 1 & opt-in Tier 3 remediation[] for non-Dismissed* advisories (D8, W-C).
@@ -2295,13 +3501,14 @@ async function executeCandidatePipeline(params: {
     }
   }
 
-  // M6B Soundness Guarantee: without M6C live sandbox 2x2 verification, NEVER emit ValidatedFix or Tier 2.
+  // M6C Soundness Guarantee: NEVER emit ValidatedFix or Tier2VerifiedPatch unless full 2x2 proof passed!
   if (
-    decision.verdict === "ValidatedFix" ||
-    decision.remediation.some((r) => r["tier"] === 2)
+    verified2x2 === null &&
+    (decision.verdict === "ValidatedFix" ||
+      decision.remediation.some((r) => r["tier"] === 2))
   ) {
     throw new Error(
-      "M6B SoundnessViolation: ValidatedFix and Tier2VerifiedPatch are strictly forbidden without M6C sandbox 2x2 validation",
+      "M6C SoundnessViolation: ValidatedFix and Tier2VerifiedPatch are strictly forbidden without full verified 2x2 sandbox comparison",
     );
   }
 
@@ -2312,7 +3519,20 @@ async function executeCandidatePipeline(params: {
   const frozenSeq = ctx.frozen_seq ?? ctx.seq;
 
   const transitionsRef = `transitions-${cand.candidate_id}`;
-  const notRunReason = staticOnly ? "static-only" : "m6b-no-sandbox";
+  const notRunReason = staticOnly
+    ? "static-only"
+    : sandboxAttempted
+      ? "sandbox-incomplete"
+      : "no-sandbox";
+
+  const emptyTestSlot = {
+    test_digest: null,
+    oracle_digest: null,
+    status: "NotRun",
+    run_refs: [],
+    test_count: 0,
+    reason: notRunReason,
+  };
 
   const bundleDraft = {
     schema_version: "lynceus-bundle/v3.1",
@@ -2329,7 +3549,7 @@ async function executeCandidatePipeline(params: {
     policy_version: config.policy.version,
     policy_digest: config.policy.digest,
     decision_rule_id: decision.decision_rule_id,
-    isolation_profile: "core-napi",
+    isolation_profile: sandboxAttempted ? "docker-hardened" : "core-napi",
     static_only: staticOnly,
     verdict: decision.verdict,
     subject: decision.subject,
@@ -2356,22 +3576,22 @@ async function executeCandidatePipeline(params: {
     },
     patch: {
       status: decision.patch_status,
-      diff_digest: null,
-      applied_tree_digest: null,
-      application_ref: null,
+      diff_digest: verified2x2?.diff_digest ?? null,
+      applied_tree_digest: verified2x2?.applied_tree_digest ?? null,
+      application_ref: verified2x2?.application_ref ?? null,
     },
     remediation: decision.remediation,
-    comparison_id: null,
-    regression_scope_ref: null,
+    comparison_id: verified2x2?.comparison_id ?? null,
+    regression_scope_ref: verified2x2?.regression_scope_ref ?? null,
     before: {
-      security: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: notRunReason },
-      regression: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: notRunReason },
+      security: verified2x2?.before_security ?? emptyTestSlot,
+      regression: verified2x2?.before_regression ?? emptyTestSlot,
     },
     after: {
-      security: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: notRunReason },
-      regression: { test_digest: null, oracle_digest: null, status: "NotRun", run_refs: [], test_count: 0, reason: notRunReason },
+      security: verified2x2?.after_security ?? emptyTestSlot,
+      regression: verified2x2?.after_regression ?? emptyTestSlot,
     },
-    runs: [],
+    runs: verified2x2?.runs ?? [],
     incidents,
     obligations,
     budgets_ref: budgetsRef,
@@ -2402,7 +3622,8 @@ async function executeCandidatePipeline(params: {
   try {
     policy.sealAndPublish(JSON.stringify(sealReq));
   } catch (err: unknown) {
-    const safeErrReason = err instanceof Error ? err.message : String(err);
+    const rawErrReason = err instanceof Error ? err.message : String(err);
+    const safeErrReason = redactCaveatDetail(rawErrReason, caveatRedactor);
     let stateObj = JSON.parse(policy.loadAttemptState(ledgerPath, attemptId)) as { state: string };
     // M6B-P2-08: Ensure pre-publish sealAndPublish rejections never strand an attempt in Sealing.
     if (stateObj.state === "Sealing") {
@@ -2415,7 +3636,8 @@ async function executeCandidatePipeline(params: {
     }
     const techStatus = stateObj.state === "Aborted" ? "Aborted" : "PublicationBlocked";
     return {
-      model_calls_made: dynamicOutcome.model_calls_made,
+      model_calls_made: totalModelCallsMade,
+      docker_calls_made: dockerCallsMade,
       result: {
         attempt_id: attemptId,
         candidate_id: cand.candidate_id,
@@ -2470,7 +3692,8 @@ async function executeCandidatePipeline(params: {
 
   if (!verified.valid) {
     return {
-      model_calls_made: dynamicOutcome.model_calls_made,
+      model_calls_made: totalModelCallsMade,
+      docker_calls_made: dockerCallsMade,
       result: {
         attempt_id: attemptId,
         candidate_id: cand.candidate_id,
@@ -2508,7 +3731,8 @@ async function executeCandidatePipeline(params: {
   );
 
   return {
-    model_calls_made: dynamicOutcome.model_calls_made,
+    model_calls_made: totalModelCallsMade,
+    docker_calls_made: dockerCallsMade,
     result: {
       attempt_id: attemptId,
       candidate_id: cand.candidate_id,
@@ -2533,7 +3757,8 @@ async function executeCandidatePipeline(params: {
   };
   } catch (err: unknown) {
     try {
-      const safeReason = err instanceof Error ? err.message : String(err);
+      const rawReason = err instanceof Error ? err.message : String(err);
+      const safeReason = redactCaveatDetail(rawReason, caveatRedactor);
       policy.abortAttempt(ledgerPath, attemptId, safeReason.slice(0, 256));
     } catch {
       // Best-effort abort: never mask the original error or mutate terminal states.
@@ -2638,9 +3863,24 @@ export async function runVerifyOrScanAiPipeline(
       }),
     );
   }
-  if (opts.sandboxEnabled === true) {
+  const activeSandboxConfig: SandboxConfig | null =
+    !opts.staticOnly && opts.sandboxEnabled !== false && config.sandbox?.enabled === true
+      ? config.sandbox
+      : null;
+  if (opts.sandboxEnabled === true || activeSandboxConfig !== null) {
     const sandbox = new addon.SandboxBridge(3, 5000);
-    sandbox.reconcileAbandonedContainers(ledgerPath, Date.now());
+    try {
+      sandbox.reconcileAbandonedContainers(
+        ledgerPath,
+        Date.now(),
+        activeSandboxConfig?.docker_socket ?? null,
+      );
+    } catch {
+      // Fail closed later during per-candidate isolation canary without host fallback.
+      if (opts.sandboxEnabled === true && activeSandboxConfig === null) {
+        throw new Error("Sandbox reconciliation failed while sandboxEnabled was explicitly true");
+      }
+    }
   }
 
   const session = addon.RepoSessionBridge.openTrustedRepo(opts.repoPath, opts.rev, snapshotRoot);
@@ -2655,6 +3895,7 @@ export async function runVerifyOrScanAiPipeline(
     const mcpIncidents: string[] = [];
     let sourceSarif: NormalizedSarifDocument | null = null;
     let modelCallsMade = 0;
+    let dockerCallsMade = 0;
 
     const allowedFixOrigins = new Set<string>(opts.allowedFixOrigins ?? []);
     const buildIntakeHttp = (origins?: ReadonlySet<string>) =>
@@ -2956,8 +4197,10 @@ export async function runVerifyOrScanAiPipeline(
         indexDigest,
         mcpIncidents,
         modelProvider: activeModelProvider,
+        sandboxConfig: activeSandboxConfig,
       });
       modelCallsMade += out.model_calls_made;
+      dockerCallsMade += out.docker_calls_made;
       results.push(out.result);
       if (item.sarif_key !== undefined) {
         resultsBySarifKey.set(item.sarif_key, out.result);
@@ -2982,7 +4225,7 @@ export async function runVerifyOrScanAiPipeline(
           static_only: opts.staticOnly,
           local_only: opts.localOnly,
           model_calls_made: modelCallsMade,
-          docker_calls_made: 0,
+          docker_calls_made: dockerCallsMade,
           mcp_pin_checks: mcpPinChecks,
           results,
         },
@@ -3005,7 +4248,7 @@ export async function runVerifyOrScanAiPipeline(
       static_only: opts.staticOnly,
       local_only: opts.localOnly,
       model_calls_made: modelCallsMade,
-      docker_calls_made: 0,
+      docker_calls_made: dockerCallsMade,
       mcp_pin_checks: mcpPinChecks,
       results,
       rendered_output: rendered,

@@ -581,15 +581,34 @@ impl SandboxBridge {
         self.inner.run_sandbox_check(request_json)
     }
 
+    /// Returns the shell-free canonical Python 3 isolation canary argv vector as JSON (§7.1).
+    #[napi]
+    pub fn default_canary_argv(&self) -> Result<String> {
+        self.inner.default_canary_argv()
+    }
+
+    /// Validates and previews a unified diff strictly against the bound immutable snapshot.
+    #[napi]
+    pub fn validate_and_apply_patch_preview(&self, request_json: String) -> Result<String> {
+        self.inner.validate_and_apply_patch_preview(request_json)
+    }
+
+    /// Computes canonical SHA-256 test digest over argv AND referenced snapshot harness files (§7.3).
+    #[napi]
+    pub fn compute_test_command_digest(&self, argv_json: String) -> Result<String> {
+        self.inner.compute_test_command_digest(argv_json)
+    }
+
     /// Reconciles abandoned containers across process restarts using durable `sandbox_containers` (X-09).
     #[napi]
     pub fn reconcile_abandoned_containers(
         &mut self,
         ledger_path: String,
         now_ms: f64,
+        docker_socket: Option<String>,
     ) -> Result<String> {
         self.inner
-            .reconcile_abandoned_containers(ledger_path, now_ms)
+            .reconcile_abandoned_containers(ledger_path, now_ms, docker_socket)
     }
 }
 

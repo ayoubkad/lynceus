@@ -458,20 +458,17 @@ impl<E: ContainerEngine> SandboxRunner<E> {
         )
     }
 
-    /// Variant of [`Self::execute_verified_run`] invoking `hook` before container start
-    /// and after confirmed teardown so active container IDs are persisted durably (X-09).
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_verified_run_with_hook(
+    /// Executes a hardened ephemeral container run guarded by the verified startup canary,
+    /// in-memory Circuit Breaker, spec validation, and guaranteed forced teardown, returning
+    /// raw bounded diagnostic output for trusted out-of-band oracle evaluation (§7.1–§7.2).
+    pub fn execute_ephemeral_with_hook(
         &mut self,
         now_ms: u64,
         attempt_id: &AttemptId,
         container_name: &str,
         spec: &HardenedContainerSpec,
-        eval_ctx: &EvaluationContext<'_>,
-        oracle: &OracleSpec,
-        observation: Option<&TrustedObservation>,
         hook: &mut dyn ContainerLifecycleHook,
-    ) -> Result<OracleEvaluation, SandboxError> {
+    ) -> Result<RawContainerExecution, SandboxError> {
         spec.validate()?;
 
         // Check Circuit Breaker & permanent isolation-failure override BEFORE daemon calls.
@@ -499,18 +496,34 @@ impl<E: ContainerEngine> SandboxRunner<E> {
             }
         }
 
-        let exec_res = self.run_ephemeral_container(attempt_id, container_name, spec, hook);
-        let raw_exec: RawContainerExecution = match exec_res {
+        match self.run_ephemeral_container(attempt_id, container_name, spec, hook) {
             Ok(r) => {
                 self.breaker.record_success();
-                r
+                Ok(r)
             }
             Err(err) => {
                 self.breaker.record_error(&err, now_ms);
-                return Err(err);
+                Err(err)
             }
-        };
+        }
+    }
 
+    /// Variant of [`Self::execute_verified_run`] invoking `hook` before container start
+    /// and after confirmed teardown so active container IDs are persisted durably (X-09).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_verified_run_with_hook(
+        &mut self,
+        now_ms: u64,
+        attempt_id: &AttemptId,
+        container_name: &str,
+        spec: &HardenedContainerSpec,
+        eval_ctx: &EvaluationContext<'_>,
+        oracle: &OracleSpec,
+        observation: Option<&TrustedObservation>,
+        hook: &mut dyn ContainerLifecycleHook,
+    ) -> Result<OracleEvaluation, SandboxError> {
+        let raw_exec =
+            self.execute_ephemeral_with_hook(now_ms, attempt_id, container_name, spec, hook)?;
         // Note: functional test failures or Inconclusive oracle evaluations NEVER trip the breaker.
         evaluate_observation(eval_ctx, oracle, &raw_exec, observation, &self.redactor)
     }

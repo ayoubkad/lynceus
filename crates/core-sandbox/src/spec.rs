@@ -164,6 +164,11 @@ impl HardenedContainerSpec {
                 "argv must be non-empty".into(),
             ));
         }
+        if self.argv.iter().any(|arg| arg.contains('\0')) {
+            return Err(SandboxError::InvalidContainerSpec(
+                "argv must not contain NUL bytes (§7.1)".into(),
+            ));
+        }
         if is_shell_wrapper(&self.argv) {
             return Err(SandboxError::InvalidContainerSpec(
                 "shell-wrapped argv (sh -c / bash -c) is forbidden in sandbox (§7.1)".into(),
@@ -249,17 +254,46 @@ impl HardenedContainerSpec {
     }
 }
 
-/// Validates that `image_ref` carries a strict `@sha256:<64-lowercase-hex>` digest pin.
+/// Validates that `image_ref` carries a strict `@sha256:<64-lowercase-hex>` digest pin
+/// and a clean lowercase repository path without traversal (`..`), empty segments (`//`),
+/// leading/trailing `/`, tags (`:`), or control characters.
 pub fn validate_pinned_image_ref(image_ref: &str) -> Result<(), SandboxError> {
+    if image_ref.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(SandboxError::InvalidContainerSpec(format!(
+            "image '{image_ref}' must not contain whitespace or control characters (§7.1)"
+        )));
+    }
     let Some((repo, digest)) = image_ref.split_once("@sha256:") else {
         return Err(SandboxError::InvalidContainerSpec(format!(
             "image '{image_ref}' must be pinned by @sha256:<64-hex-digest> (§7.1)"
         )));
     };
-    if repo.trim().is_empty() {
-        return Err(SandboxError::InvalidContainerSpec(
-            "image name before @sha256: must be non-empty".into(),
-        ));
+    if repo.is_empty()
+        || repo.starts_with('/')
+        || repo.ends_with('/')
+        || repo.contains("//")
+        || repo.contains(':')
+        || repo.contains('@')
+        || repo.contains('\\')
+    {
+        return Err(SandboxError::InvalidContainerSpec(format!(
+            "image repository '{repo}' is malformed (§7.1)"
+        )));
+    }
+    for seg in repo.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.starts_with('.')
+            || seg.ends_with('.')
+            || !seg.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return Err(SandboxError::InvalidContainerSpec(format!(
+                "image repository '{repo}' contains invalid segment '{seg}' (§7.1)"
+            )));
+        }
     }
     Sha256Digest::parse(digest).map_err(|_| {
         SandboxError::InvalidContainerSpec(format!("image '{image_ref}' has invalid sha256 digest"))

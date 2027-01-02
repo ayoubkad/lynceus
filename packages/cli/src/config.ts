@@ -334,6 +334,258 @@ export const OperatorPolicySpecSchema = z.strictObject({
   is_watch_mode: z.boolean(),
 });
 
+export const DEFAULT_SANDBOX_USER = "65532:65532";
+export const DEFAULT_SANDBOX_CPU_CORES = 1;
+export const DEFAULT_SANDBOX_MEMORY_MB = 512;
+export const DEFAULT_SANDBOX_PIDS_LIMIT = 128;
+export const DEFAULT_SANDBOX_WORK_TMPFS_MB = 128;
+export const DEFAULT_SANDBOX_TIMEOUT_MS = 30_000;
+export const DEFAULT_SANDBOX_MAX_LOG_BYTES = 65_536;
+export const DEFAULT_SANDBOX_MAX_REPAIR_ATTEMPTS = 2;
+
+const DIGEST_PINNED_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$/;
+const NUMERIC_UID_GID_RE = /^[1-9][0-9]*:[1-9][0-9]*$/;
+const SHELL_BINARIES = new Set([
+  "sh",
+  "bash",
+  "ash",
+  "dash",
+  "zsh",
+  "ksh",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+]);
+const EXEC_WRAPPERS = new Set([
+  "env",
+  "nohup",
+  "timeout",
+  "stdbuf",
+  "nice",
+  "command",
+  "exec",
+  "setsid",
+  "busybox",
+]);
+
+function isValidPinnedImageRef(raw: string): boolean {
+  if (!DIGEST_PINNED_IMAGE_RE.test(raw)) return false;
+  const atIdx = raw.indexOf("@sha256:");
+  if (atIdx <= 0) return false;
+  const repo = raw.slice(0, atIdx);
+  if (
+    repo.startsWith("/") ||
+    repo.endsWith("/") ||
+    repo.includes("//") ||
+    repo.includes("\\")
+  ) {
+    return false;
+  }
+  for (const seg of repo.split("/")) {
+    if (
+      seg.length === 0 ||
+      seg === "." ||
+      seg === ".." ||
+      seg.startsWith(".") ||
+      seg.endsWith(".")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isTimeoutDurationToken(tok: string): boolean {
+  const num = /[smhd]$/.test(tok) ? tok.slice(0, -1) : tok;
+  return num.length > 0 && /[0-9]/.test(num) && /^[0-9.]+$/.test(num);
+}
+
+function isShellExecFlagToken(arg: string, prog: string): boolean {
+  const low = arg.toLowerCase();
+  if (low === "/c" || arg === "-c") return true;
+  if (
+    prog === "powershell" ||
+    prog === "powershell.exe" ||
+    prog === "pwsh" ||
+    prog === "pwsh.exe"
+  ) {
+    if (low === "-command" || low === "-encodedcommand" || low === "-enc" || low === "-c") {
+      return true;
+    }
+  }
+  return /^-[A-Za-z]+$/.test(arg) && arg.includes("c");
+}
+
+type ShortFlagOutcome = "continue" | "consumes_next_arg" | "forbidden_split_string";
+
+function classifyWrapperShortFlags(prog: string, tok: string): ShortFlagOutcome {
+  if (!tok.startsWith("-") || tok.startsWith("--") || tok.length <= 1) {
+    return "continue";
+  }
+  const flags = tok.slice(1);
+  for (let i = 0; i < flags.length; i += 1) {
+    const ch = flags[i];
+    if (prog === "env" && ch === "S") {
+      return "forbidden_split_string";
+    }
+    const takesValue =
+      (prog === "env" && (ch === "u" || ch === "C" || ch === "a")) ||
+      (prog === "timeout" && (ch === "s" || ch === "k")) ||
+      (prog === "nice" && ch === "n") ||
+      (prog === "exec" && ch === "a") ||
+      (prog === "stdbuf" && (ch === "i" || ch === "o" || ch === "e"));
+    if (takesValue) {
+      return i + 1 === flags.length ? "consumes_next_arg" : "continue";
+    }
+  }
+  return "continue";
+}
+
+function isShellWrapperArgv(argv: readonly string[]): boolean {
+  let idx = 0;
+  while (idx < argv.length) {
+    const raw = argv[idx];
+    if (raw === undefined) return false;
+    const prog = raw.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+    if (EXEC_WRAPPERS.has(prog)) {
+      idx += 1;
+      while (idx < argv.length) {
+        const tok = argv[idx];
+        if (tok === undefined) return false;
+        if (tok === "--") {
+          idx += 1;
+          break;
+        }
+        if (prog === "env" && tok.includes("=") && !tok.startsWith("-")) {
+          idx += 1;
+          continue;
+        }
+        if (prog === "env" && (tok === "--split-string" || tok.startsWith("--split-string="))) {
+          return true;
+        }
+        if (prog === "timeout" && isTimeoutDurationToken(tok)) {
+          idx += 1;
+          continue;
+        }
+        if (tok.startsWith("-") && tok.length > 1) {
+          const longTakesValue =
+            tok === "--unset" ||
+            tok === "--chdir" ||
+            tok === "--argv0" ||
+            tok === "--signal" ||
+            tok === "--kill-after" ||
+            tok === "--adjustment" ||
+            tok === "--input" ||
+            tok === "--output" ||
+            tok === "--error";
+          if (longTakesValue) {
+            idx += 2;
+            continue;
+          }
+          const outcome = classifyWrapperShortFlags(prog, tok);
+          if (outcome === "forbidden_split_string") {
+            return true;
+          }
+          idx += outcome === "consumes_next_arg" && idx + 1 < argv.length ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (SHELL_BINARIES.has(prog)) {
+      return argv.slice(idx + 1).some((arg) => isShellExecFlagToken(arg, prog));
+    }
+    return false;
+  }
+  return false;
+}
+
+export function parseNumericSandboxUser(user: string): { readonly uid: number; readonly gid: number } {
+  if (!NUMERIC_UID_GID_RE.test(user)) {
+    throw new Error(`Invalid sandbox user '${user}': must be non-root numeric '<uid>:<gid>' with uid>0 and gid>0`);
+  }
+  const [uidStr, gidStr] = user.split(":");
+  const uid = Number(uidStr);
+  const gid = Number(gidStr);
+  if (
+    !Number.isSafeInteger(uid) ||
+    !Number.isSafeInteger(gid) ||
+    uid <= 0 ||
+    gid <= 0 ||
+    uid > 4_294_967_294 ||
+    gid > 4_294_967_294
+  ) {
+    throw new Error(`Invalid sandbox user '${user}': uid/gid out of range [1, 4294967294]`);
+  }
+  return { uid, gid };
+}
+
+const SandboxCommandArgvSchema = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .max(4_096)
+      .refine((s) => !s.includes("\0"), "sandbox command argument must not contain NUL bytes"),
+  )
+  .min(1)
+  .max(64)
+  .refine((argv) => (argv[0] ?? "").trim().length > 0, "sandbox argv[0] must be non-empty")
+  .refine((argv) => !isShellWrapperArgv(argv), "shell-wrapped sandbox commands (sh -c / bash -c) are forbidden");
+
+const SandboxDockerSocketSchema = z
+  .string()
+  .min(1)
+  .max(1_024)
+  .refine((s) => s.startsWith("/"), "docker_socket must be an absolute local Unix socket path")
+  .refine((s) => !s.includes("://") && !s.includes("?") && !s.includes("#"), "docker_socket must not be a URL")
+  .refine((s) => !/[\u0000-\u001f\u007f]/.test(s), "docker_socket must not contain control or NUL characters")
+  .refine((s) => !s.split("/").includes(".."), "docker_socket must not contain '..' path traversal");
+
+const SandboxUserSchema = z
+  .string()
+  .min(3)
+  .max(32)
+  .superRefine((raw, ctx) => {
+    try {
+      parseNumericSandboxUser(raw);
+    } catch (err: unknown) {
+      ctx.addIssue({
+        code: "custom",
+        message: err instanceof Error ? err.message : "invalid sandbox user",
+      });
+    }
+  });
+
+export const SandboxConfigSchema = z.strictObject({
+  enabled: z.boolean(),
+  image: z
+    .string()
+    .refine(
+      isValidPinnedImageRef,
+      "sandbox.image must be digest-pinned without traversal or empty segments (e.g. 'python@sha256:<64-lowercase-hex>')",
+    ),
+  docker_socket: SandboxDockerSocketSchema.optional(),
+  user: SandboxUserSchema.optional(),
+  security_command: SandboxCommandArgvSchema,
+  regression_command: SandboxCommandArgvSchema,
+  cpu_cores: z
+    .number()
+    .refine((n) => Number.isFinite(n) && n >= 0.25 && n <= 8, "cpu_cores must be finite in [0.25, 8]")
+    .optional(),
+  memory_mb: safePositiveInt(64, 4_096).optional(),
+  pids_limit: safePositiveInt(16, 512).optional(),
+  work_tmpfs_mb: safePositiveInt(16, 1_024).optional(),
+  timeout_ms: safePositiveInt(1_000, 120_000).optional(),
+  max_log_bytes: safePositiveInt(1_024, 262_144).optional(),
+  max_repair_attempts: safePositiveInt(0, 2).optional(),
+});
+export type SandboxConfig = z.infer<typeof SandboxConfigSchema>;
+
 export const OperatorConfigSchema = z.strictObject({
   key_id: z.string().min(1),
   key_path: z.string().min(1),
@@ -342,6 +594,7 @@ export const OperatorConfigSchema = z.strictObject({
   policy: OperatorPolicySpecSchema,
   approved_markdown_hosts: z.array(z.string()),
   models: ModelsConfigSchema.optional(),
+  sandbox: SandboxConfigSchema.optional(),
 });
 export type OperatorConfig = z.infer<typeof OperatorConfigSchema>;
 

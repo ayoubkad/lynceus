@@ -19,12 +19,14 @@ pub use comparison::{
     ComparisonSeries, ComparisonSlot, MAX_REPAIRS_AFTER_INITIAL, RepairTracker, SandboxRunner,
 };
 pub use diff_apply::{
-    AppliedPatchCopy, AuthorizedPatchDiff, EphemeralPatchedDir, compute_tree_digest,
-    materialize_ephemeral_patched_dir, read_snapshot_files, validate_and_apply_diff,
+    AppliedPatchCopy, AuthorizedPatchDiff, EphemeralPatchedDir, MAX_DIFF_BYTES,
+    compute_tree_digest, is_protected_patch_path, materialize_ephemeral_patched_dir,
+    materialize_ephemeral_readonly_dir, normalize_repo_rel_path, read_snapshot_files,
+    validate_and_apply_diff, validate_and_apply_diff_with_forbidden, verify_harness_dir_unchanged,
 };
 pub use engine::{
     BollardContainerEngine, CanaryProbeReport, ContainerEngine, ContainerInfo,
-    RawContainerExecution, parse_local_docker_host,
+    RawContainerExecution, default_python_canary_argv, parse_local_docker_host,
 };
 pub use error::SandboxError;
 pub use isolation::{

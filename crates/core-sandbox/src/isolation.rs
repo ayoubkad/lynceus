@@ -115,6 +115,11 @@ pub fn run_isolation_canary_with_hook(
     };
     let profile_digest = canary_spec.profile_digest(&daemon_id);
 
+    if let Err(err) = engine.verify_image_available(&canary_spec.image_digest_ref) {
+        breaker.disable_session_permanently(format!("canary image check failed: {err}"));
+        return Err(SandboxError::IsolationCheckFailed(err.to_string()));
+    }
+
     let container_id = match engine.create_container(canary_name, canary_spec) {
         Ok(id) => id,
         Err(err) => {
@@ -132,7 +137,7 @@ pub fn run_isolation_canary_with_hook(
 
     let probe_res = engine
         .start_container(&container_id)
-        .and_then(|()| engine.execute_canary_probe(&container_id, canary_spec.quotas.timeout_ms));
+        .and_then(|()| engine.execute_canary_probe_with_quotas(&container_id, &canary_spec.quotas));
 
     // Always execute guaranteed teardown before evaluating probe results.
     let teardown_res = registry.teardown_container(engine, canary_attempt_id, &container_id);

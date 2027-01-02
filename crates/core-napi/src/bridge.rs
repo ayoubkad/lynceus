@@ -39,8 +39,10 @@ use core_sandbox::{
     AuthorizedPatchDiff, BollardContainerEngine, BreakerState, CircuitBreaker, ContainerEngine,
     ContainerLifecycleHook, EphemeralPatchedDir, EvaluationContext, HardenedContainerSpec,
     NoopLifecycleHook, OracleSpec, ResourceQuotas, SandboxError, SandboxRunner, TrustedObservation,
-    VerifiedCanary, materialize_ephemeral_patched_dir, read_snapshot_files,
-    run_isolation_canary_with_hook, validate_and_apply_diff, validate_existing_snapshot_dir,
+    VerifiedCanary, evaluate_observation, materialize_ephemeral_patched_dir,
+    materialize_ephemeral_readonly_dir, normalize_repo_rel_path, read_snapshot_files,
+    run_isolation_canary_with_hook, validate_and_apply_diff_with_forbidden,
+    validate_existing_snapshot_dir, verify_harness_dir_unchanged,
 };
 use napi::bindgen_prelude::{Error as NapiError, Result, Status};
 
@@ -1807,6 +1809,86 @@ impl PolicyEngineState {
                         required_refs.extend(fact.evidence_refs.iter().cloned());
                     }
                 }
+                if let Some(fc) = &input.fix_comparison {
+                    for run in fc
+                        .before_security
+                        .runs
+                        .iter()
+                        .chain(&fc.before_regression.runs)
+                        .chain(&fc.after_security.runs)
+                        .chain(&fc.after_regression.runs)
+                    {
+                        required_refs.insert(run.expected_ref.clone());
+                        if let Some(obs) = &run.observed_ref {
+                            let (_, obs_kind, _) = ledger
+                                .lookup_artifact_meta(&input.attempt_id, obs)
+                                .map_err(to_napi_err)?
+                                .ok_or_else(|| {
+                                    NapiError::new(
+                                        Status::InvalidArg,
+                                        format!(
+                                            "ComparisonSeries observed_ref '{}' is not linked to attempt in ledger",
+                                            obs.as_str()
+                                        ),
+                                    )
+                                })?;
+                            if obs_kind != "RunRecord" {
+                                return Err(NapiError::new(
+                                    Status::InvalidArg,
+                                    format!(
+                                        "ComparisonSeries observed_ref '{}' must have kind RunRecord, got '{obs_kind}'",
+                                        obs.as_str()
+                                    ),
+                                ));
+                            }
+                            required_refs.insert(obs.clone());
+                        }
+                    }
+                }
+                for rem in &output.remediation {
+                    if let RemediationAdvice::Tier2VerifiedPatch {
+                        patch_ref,
+                        diff_digest,
+                    } = rem
+                    {
+                        let (linked_digest, linked_kind, _) = ledger
+                            .lookup_artifact_meta(&input.attempt_id, patch_ref)
+                            .map_err(to_napi_err)?
+                            .ok_or_else(|| {
+                                NapiError::new(
+                                    Status::InvalidArg,
+                                    format!(
+                                        "Tier2VerifiedPatch patch_ref '{}' is not linked to attempt in ledger",
+                                        patch_ref.as_str()
+                                    ),
+                                )
+                            })?;
+                        if linked_kind != "PatchDiff" {
+                            return Err(NapiError::new(
+                                Status::InvalidArg,
+                                format!(
+                                    "Tier2VerifiedPatch patch_ref '{}' must have kind PatchDiff, got '{linked_kind}'",
+                                    patch_ref.as_str()
+                                ),
+                            ));
+                        }
+                        if &linked_digest != diff_digest {
+                            return Err(NapiError::new(
+                                Status::InvalidArg,
+                                "Tier2VerifiedPatch diff_digest does not match linked PatchDiff artifact digest",
+                            ));
+                        }
+                        if input.fix_comparison.as_ref().map(|c| &c.diff_digest)
+                            != Some(diff_digest)
+                        {
+                            return Err(NapiError::new(
+                                Status::InvalidArg,
+                                "Tier2VerifiedPatch diff_digest does not match fix_comparison.diff_digest",
+                            ));
+                        }
+                        required_refs.insert(patch_ref.clone());
+                    }
+                }
                 for art_id in &required_refs {
                     let digest = ledger
                         .lookup_artifact_digest(&input.attempt_id, art_id)
@@ -2198,13 +2280,49 @@ impl PolicyEngineState {
         };
         let trust_policy = tp;
 
-        // A-03: Recompute and verify coverage, references, frozen base, and pure decision matrix
-        // BEFORE writing any artifact to CAS, recording seal_intent, signing, or committing.
+        // A-03: Recompute and verify coverage, references (incl. ArtifactKind & Tier2VerifiedPatch),
+        // frozen base, and pure decision matrix BEFORE writing any artifact to CAS, recording
+        // seal_intent, signing, or committing.
+        let prefix = ledger
+            .load_transitions_prefix(&bundle.attempt_id, frozen_seq)
+            .map_err(to_napi_err)?;
+        let prefix_bytes = encode_transitions_prefix(&prefix).map_err(to_napi_err)?;
+        let mut planned_meta: BTreeMap<ArtifactId, (ArtifactKind, Sha256Digest)> = BTreeMap::new();
+        planned_meta.insert(
+            bundle.coverage_report_ref.clone(),
+            (ArtifactKind::CoverageReport, sha256_digest(&cov_bytes)),
+        );
+        planned_meta.insert(
+            bundle.budgets_ref.clone(),
+            (
+                ArtifactKind::StaticEvidence,
+                sha256_digest(&budgets_red.redacted_bytes),
+            ),
+        );
+        if let Some((routing_id, bytes)) = &routing_bytes {
+            planned_meta.insert(
+                routing_id.clone(),
+                (ArtifactKind::StaticEvidence, sha256_digest(bytes)),
+            );
+        }
+        if let Some((cert_id, bytes)) = &cert_bytes {
+            planned_meta.insert(
+                cert_id.clone(),
+                (ArtifactKind::StaticEvidence, sha256_digest(bytes)),
+            );
+        }
+        for extra in &prepared_extras {
+            planned_meta.insert(extra.id.clone(), (extra.kind, sha256_digest(&extra.bytes)));
+        }
+        planned_meta.insert(
+            bundle.transitions_ref.clone(),
+            (ArtifactKind::TransitionPrefix, sha256_digest(&prefix_bytes)),
+        );
         precheck_bundle_before_seal(
             &bundle,
             &cov_report,
             &policy_spec,
-            &planned_ids,
+            &planned_meta,
             ctx.frozen_base_assessment.as_ref(),
         )?;
 
@@ -2311,10 +2429,6 @@ impl PolicyEngineState {
                 "seal-artifact",
             )?);
         }
-        let prefix = ledger
-            .load_transitions_prefix(&bundle.attempt_id, frozen_seq)
-            .map_err(to_napi_err)?;
-        let prefix_bytes = encode_transitions_prefix(&prefix).map_err(to_napi_err)?;
         preview_artifacts.push(make_preview_rec(
             bundle.transitions_ref.clone(),
             ArtifactKind::TransitionPrefix,
@@ -2843,6 +2957,170 @@ impl SandboxState {
         Ok(true)
     }
 
+    /// Returns the shell-free canonical Python 3 isolation canary argv vector (§7.1).
+    pub(crate) fn default_canary_argv(&self) -> Result<String> {
+        let argv = core_sandbox::default_python_canary_argv()
+            .into_iter()
+            .map(JcsValue::String)
+            .collect();
+        to_jcs_string(&JcsValue::Array(argv))
+    }
+
+    /// Computes canonical SHA-256 test digest over argv and every repo-relative file
+    /// referenced by argv in the bound immutable snapshot (never the host working tree).
+    pub(crate) fn compute_test_command_digest(&self, argv_json: String) -> Result<String> {
+        let root = self.bound_snapshot_root.as_deref().ok_or_else(|| {
+            NapiError::new(
+                Status::InvalidArg,
+                "compute_test_command_digest requires bind_session first",
+            )
+        })?;
+        let val =
+            parse_strict_json(argv_json.as_bytes(), MAX_FFI_JSON_BYTES).map_err(to_napi_err)?;
+        let JcsValue::Array(arr) = val else {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "argv_json must be a JSON array of strings",
+            ));
+        };
+        let mut argv = Vec::with_capacity(arr.len());
+        for item in arr {
+            let JcsValue::String(s) = item else {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "argv_json entries must be strings",
+                ));
+            };
+            argv.push(s);
+        }
+        if argv.is_empty() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "argv_json must be non-empty",
+            ));
+        }
+        let (snapshot_files, _) = read_snapshot_files(root, Some(root)).map_err(to_napi_err)?;
+        let harness_paths = extract_harness_paths_from_argv(&argv, &snapshot_files);
+        let mut files_json = Vec::with_capacity(harness_paths.len());
+        let mut path_list = Vec::with_capacity(harness_paths.len());
+        for rel in &harness_paths {
+            if let Some(bytes) = snapshot_files.get(rel) {
+                let mut fo = BTreeMap::new();
+                fo.insert("path".into(), JcsValue::String(rel.clone()));
+                fo.insert(
+                    "sha256".into(),
+                    JcsValue::String(sha256_digest(bytes).as_str().to_owned()),
+                );
+                files_json.push(JcsValue::Object(fo));
+                path_list.push(JcsValue::String(rel.clone()));
+            }
+        }
+        let mut digest_input = BTreeMap::new();
+        digest_input.insert(
+            "argv".into(),
+            JcsValue::Array(argv.into_iter().map(JcsValue::String).collect()),
+        );
+        digest_input.insert("files".into(), JcsValue::Array(files_json));
+        let test_digest = sha256_digest(&to_jcs_bytes(&JcsValue::Object(digest_input)));
+
+        let mut out = BTreeMap::new();
+        out.insert("referenced_paths".into(), JcsValue::Array(path_list));
+        out.insert(
+            "test_digest".into(),
+            JcsValue::String(test_digest.as_str().to_owned()),
+        );
+        to_jcs_string(&JcsValue::Object(out))
+    }
+
+    /// Validates and previews a unified diff strictly against the bound immutable snapshot
+    /// directory (rejecting secrets, traversal, `.git*`, `.github/`, forbidden harness paths,
+    /// symlinks, binary patches, mode changes, duplicates, and caller `base_files`) without mutating disk.
+    pub(crate) fn validate_and_apply_patch_preview(&self, request_json: String) -> Result<String> {
+        let root = self.bound_snapshot_root.as_deref().ok_or_else(|| {
+            NapiError::new(
+                Status::InvalidArg,
+                "validate_and_apply_patch_preview requires bind_session first",
+            )
+        })?;
+        let val =
+            parse_strict_json(request_json.as_bytes(), MAX_FFI_JSON_BYTES).map_err(to_napi_err)?;
+        let JcsValue::Object(map) = val else {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "validate_and_apply_patch_preview request must be a JSON object",
+            ));
+        };
+        expect_allowed_keys(
+            &map,
+            &["unified_diff", "allowed_paths"],
+            &["forbidden_paths"],
+        )?;
+        let unified_diff_str = req_json_str(&map, "unified_diff")?;
+        let diff_red = redact_artifact_payload(unified_diff_str.as_bytes(), true);
+        if diff_red.redaction_count > 0
+            || diff_red.required_evidence_destroyed
+            || diff_red.truncated
+        {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "RedactionBlocked: patch diff contains secret material or required truncation (§3.3.5)",
+            ));
+        }
+        let allowed_paths: BTreeSet<String> = opt_json_str_vec(&map, "allowed_paths")?
+            .into_iter()
+            .collect();
+        if allowed_paths.is_empty() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "allowed_paths must be non-empty",
+            ));
+        }
+        let mut forbidden_paths: BTreeSet<String> = BTreeSet::new();
+        if map.contains_key("forbidden_paths") {
+            for raw in opt_json_str_vec(&map, "forbidden_paths")? {
+                let norm = normalize_repo_rel_path(&raw).map_err(|e| {
+                    NapiError::new(
+                        Status::InvalidArg,
+                        format!("invalid forbidden_paths entry '{raw}': {e}"),
+                    )
+                })?;
+                forbidden_paths.insert(norm);
+            }
+        }
+        let (snapshot_files, _) = read_snapshot_files(root, Some(root)).map_err(to_napi_err)?;
+        let applied = validate_and_apply_diff_with_forbidden(
+            &snapshot_files,
+            &AuthorizedPatchDiff {
+                unified_diff: unified_diff_str.as_bytes().to_vec(),
+                allowed_paths,
+            },
+            &forbidden_paths,
+            &SecretRedactor::default(),
+        )
+        .map_err(to_napi_err)?;
+        let mut out = BTreeMap::new();
+        out.insert(
+            "applied_tree_digest".into(),
+            JcsValue::String(applied.applied_tree_digest.as_str().to_owned()),
+        );
+        out.insert(
+            "diff_digest".into(),
+            JcsValue::String(applied.diff_digest.as_str().to_owned()),
+        );
+        out.insert(
+            "modified_paths".into(),
+            JcsValue::Array(
+                applied
+                    .modified_paths
+                    .into_iter()
+                    .map(JcsValue::String)
+                    .collect(),
+            ),
+        );
+        out.insert("valid".into(), JcsValue::Bool(true));
+        to_jcs_string(&JcsValue::Object(out))
+    }
+
     /// Runs the hardened startup isolation canary against the local Docker socket (X-09).
     pub(crate) fn run_isolation_canary(&mut self, request_json: String) -> Result<String> {
         let val =
@@ -2853,8 +3131,14 @@ impl SandboxState {
                 "run_isolation_canary request must be a JSON object",
             ));
         };
+        expect_allowed_keys(
+            &map,
+            &["attempt_id", "canary_name", "now_ms", "spec"],
+            &["ledger_path", "docker_socket"],
+        )?;
         let now_ms = req_json_u64(&map, "now_ms")?;
-        let engine = match BollardContainerEngine::connect_local() {
+        let docker_socket = opt_json_str(&map, "docker_socket")?;
+        let engine = match BollardContainerEngine::connect_local_or_socket(docker_socket) {
             Ok(e) => e,
             Err(err) => {
                 self.verified_canary = None;
@@ -2877,7 +3161,10 @@ impl SandboxState {
         let spec_val = map
             .get("spec")
             .ok_or_else(|| NapiError::new(Status::InvalidArg, "missing required field 'spec'"))?;
-        let spec = parse_container_spec_value(spec_val)?;
+        let spec = parse_container_spec_value_with_default_root(
+            spec_val,
+            self.bound_snapshot_root.as_deref(),
+        )?;
         let _ = validate_existing_snapshot_dir(
             Path::new(&spec.repo_ro_host_path),
             self.bound_snapshot_root.as_deref(),
@@ -3000,7 +3287,15 @@ impl SandboxState {
                 .map(JcsValue::String)
                 .unwrap_or(JcsValue::Null),
         );
+        let daemon_id_str = engine
+            .daemon_id()
+            .unwrap_or_else(|_| "unknown-daemon".into());
         let mut out = BTreeMap::new();
+        out.insert("daemon_id".into(), JcsValue::String(daemon_id_str));
+        out.insert(
+            "image_digest_ref".into(),
+            JcsValue::String(spec.image_digest_ref),
+        );
         out.insert(
             "profile_digest".into(),
             JcsValue::String(verified.profile_digest.as_str().into()),
@@ -3020,8 +3315,28 @@ impl SandboxState {
                 "run_sandbox_check request must be a JSON object",
             ));
         };
+        expect_allowed_keys(
+            &map,
+            &[
+                "purpose",
+                "attempt_id",
+                "container_name",
+                "now_ms",
+                "spec",
+                "eval_ctx",
+                "oracle",
+            ],
+            &[
+                "ledger_path",
+                "docker_socket",
+                "patch_diff",
+                "observation",
+                "controller_oracle",
+            ],
+        )?;
         let now_ms = req_json_u64(&map, "now_ms")?;
-        let engine = match BollardContainerEngine::connect_local() {
+        let docker_socket = opt_json_str(&map, "docker_socket")?;
+        let engine = match BollardContainerEngine::connect_local_or_socket(docker_socket) {
             Ok(e) => e,
             Err(err) => {
                 self.breaker.record_error(&err, now_ms);
@@ -3050,7 +3365,10 @@ impl SandboxState {
         let spec_val = map
             .get("spec")
             .ok_or_else(|| NapiError::new(Status::InvalidArg, "missing required field 'spec'"))?;
-        let spec = parse_container_spec_value(spec_val)?;
+        let spec = parse_container_spec_value_with_default_root(
+            spec_val,
+            self.bound_snapshot_root.as_deref(),
+        )?;
         spec.validate().map_err(to_napi_err)?;
         let _ = validate_existing_snapshot_dir(
             Path::new(&spec.repo_ro_host_path),
@@ -3131,22 +3449,52 @@ impl SandboxState {
                 ));
             };
             // Strictly reject caller-supplied base_files or unknown fields.
-            expect_exact_keys(pd, &["unified_diff", "allowed_paths"])?;
+            expect_allowed_keys(pd, &["unified_diff", "allowed_paths"], &["forbidden_paths"])?;
             let unified_diff = req_json_str(pd, "unified_diff")?.as_bytes().to_vec();
+            let diff_red = redact_artifact_payload(&unified_diff, true);
+            if diff_red.redaction_count > 0
+                || diff_red.required_evidence_destroyed
+                || diff_red.truncated
+            {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "RedactionBlocked: patch diff contains secret material or required truncation (§3.3.5)",
+                ));
+            }
             let allowed_paths: BTreeSet<String> =
                 opt_json_str_vec(pd, "allowed_paths")?.into_iter().collect();
+            let mut forbidden_paths: BTreeSet<String> = BTreeSet::new();
+            if pd.contains_key("forbidden_paths") {
+                for raw in opt_json_str_vec(pd, "forbidden_paths")? {
+                    let norm = normalize_repo_rel_path(&raw).map_err(|e| {
+                        NapiError::new(
+                            Status::InvalidArg,
+                            format!("invalid forbidden_paths entry '{raw}': {e}"),
+                        )
+                    })?;
+                    forbidden_paths.insert(norm);
+                }
+            }
             let (snapshot_files, executable_paths) = read_snapshot_files(
                 Path::new(&spec.repo_ro_host_path),
                 self.bound_snapshot_root.as_deref(),
             )
             .map_err(to_napi_err)?;
+            // ALWAYS auto-lock every repo-relative harness file referenced in spec.argv whenever
+            // a patch is applied (regardless of controller_oracle or caller forbidden_paths; M6C-01).
+            let argv_harness_paths = extract_harness_paths_from_argv(&spec.argv, &snapshot_files);
+            forbidden_paths.extend(argv_harness_paths.iter().cloned());
             let diff = AuthorizedPatchDiff {
                 unified_diff,
                 allowed_paths,
             };
-            let applied =
-                validate_and_apply_diff(&snapshot_files, &diff, &SecretRedactor::default())
-                    .map_err(to_napi_err)?;
+            let applied = validate_and_apply_diff_with_forbidden(
+                &snapshot_files,
+                &diff,
+                &forbidden_paths,
+                &SecretRedactor::default(),
+            )
+            .map_err(to_napi_err)?;
             if tree_digest != applied.applied_tree_digest {
                 return Err(NapiError::new(
                     Status::InvalidArg,
@@ -3161,10 +3509,36 @@ impl SandboxState {
             }
             let patched_dir = materialize_ephemeral_patched_dir(&applied, &executable_paths)
                 .map_err(to_napi_err)?;
+            if !forbidden_paths.is_empty() {
+                verify_harness_dir_unchanged(patched_dir.path(), &snapshot_files, &forbidden_paths)
+                    .map_err(to_napi_err)?;
+            }
             effective_spec.repo_ro_host_path = patched_dir.path().to_string_lossy().into_owned();
             effective_spec.validate().map_err(to_napi_err)?;
             applied_patch_digest = Some(applied.applied_tree_digest.as_str().to_owned());
             _patched_dir_guard = Some(patched_dir);
+        } else {
+            // On native Linux Docker (host uid != container uid=65532), RepoSession's 0o700
+            // snapshot_dir causes EACCES on /repo-ro:ro. Materialize a 0o555/0o444 ephemeral
+            // read-only copy when the mount root is not world-readable/traversable.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let snap_path = Path::new(&spec.repo_ro_host_path);
+                let needs_ro_copy = std::fs::symlink_metadata(snap_path)
+                    .is_ok_and(|m| m.permissions().mode() & 0o005 != 0o005);
+                if needs_ro_copy {
+                    let (snapshot_files, executable_paths) =
+                        read_snapshot_files(snap_path, self.bound_snapshot_root.as_deref())
+                            .map_err(to_napi_err)?;
+                    let ro_dir =
+                        materialize_ephemeral_readonly_dir(&snapshot_files, &executable_paths)
+                            .map_err(to_napi_err)?;
+                    effective_spec.repo_ro_host_path = ro_dir.path().to_string_lossy().into_owned();
+                    effective_spec.validate().map_err(to_napi_err)?;
+                    _patched_dir_guard = Some(ro_dir);
+                }
+            }
         }
 
         let oracle_val = match map.get("oracle") {
@@ -3233,40 +3607,154 @@ impl SandboxState {
             reproducible,
         };
 
+        // Optional explicit operator-command oracle controller (ONLY when `observation` is null).
+        // Leaves default `observation: null` strictly `Inconclusive` per §7.2 (E-D).
+        let controller_oracle = match map.get("controller_oracle") {
+            None | Some(JcsValue::Null) => None,
+            Some(JcsValue::Object(cm)) => {
+                if observation.is_some() {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "controller_oracle and observation are mutually exclusive",
+                    ));
+                }
+                expect_exact_keys(cm, &["mode", "collector_id", "observed_ref"])?;
+                let mode = req_json_str(cm, "mode")?;
+                if mode != "operator_exit_code" {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "controller_oracle.mode must be 'operator_exit_code'",
+                    ));
+                }
+                let collector_id = req_json_str(cm, "collector_id")?.to_owned();
+                if collector_id.trim().is_empty() {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "controller_oracle.collector_id must be non-empty",
+                    ));
+                }
+                let raw_obs_ref = req_json_str(cm, "observed_ref")?;
+                if !is_valid_artifact_id(raw_obs_ref) {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "invalid controller_oracle.observed_ref artifact_id",
+                    ));
+                }
+                let observed_ref = ArtifactId::parse(raw_obs_ref).map_err(to_napi_err)?;
+                Some((collector_id, observed_ref))
+            }
+            _ => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "controller_oracle must be an object or null",
+                ));
+            }
+        };
+
         // A-01: Reuse stored VerifiedCanary and invalidate if profile_digest changes.
         let mut runner = SandboxRunner::new(engine, self.breaker.clone())
             .with_verified_canary(self.verified_canary.clone());
-        let eval_res = if let Some(lp) = ledger_path {
+        let raw_res = if let Some(lp) = ledger_path {
             let mut hook = LedgerContainerHook {
                 ledger_path: PathBuf::from(lp),
                 now_ms,
             };
-            runner.execute_verified_run_with_hook(
+            runner.execute_ephemeral_with_hook(
                 now_ms,
                 &attempt_id,
                 container_name,
                 &effective_spec,
-                &eval_ctx,
-                &oracle,
-                observation.as_ref(),
                 &mut hook,
             )
         } else {
             let mut hook = NoopLifecycleHook;
-            runner.execute_verified_run_with_hook(
+            runner.execute_ephemeral_with_hook(
                 now_ms,
                 &attempt_id,
                 container_name,
                 &effective_spec,
-                &eval_ctx,
-                &oracle,
-                observation.as_ref(),
                 &mut hook,
             )
         };
         self.breaker = runner.circuit_breaker().clone();
         self.verified_canary = runner.verified_canary().cloned();
-        let eval = eval_res.map_err(to_napi_err)?;
+        let raw_exec = raw_res.map_err(to_napi_err)?;
+
+        // Fixed-point redaction across both raw and JSON-escaped secret forms on stdout/stderr.
+        let redactor = SecretRedactor::default();
+        let raw_out_red = redactor.redact(&raw_exec.stdout, false, &[]);
+        let raw_err_red = redactor.redact(&raw_exec.stderr, false, &[]);
+        let out_red = redact_artifact_payload(&raw_out_red.redacted_bytes, false);
+        let err_red = redact_artifact_payload(&raw_err_red.redacted_bytes, false);
+        let out_truncated = raw_out_red.truncated || out_red.truncated;
+        let err_truncated = raw_err_red.truncated || err_red.truncated;
+        let effective_truncated = raw_exec.output_truncated || out_truncated || err_truncated;
+        let effective_raw_exec = core_sandbox::RawContainerExecution {
+            exit_code: raw_exec.exit_code,
+            stdout: raw_exec.stdout.clone(),
+            stderr: raw_exec.stderr.clone(),
+            output_truncated: effective_truncated,
+            timed_out: raw_exec.timed_out,
+            oom_killed: raw_exec.oom_killed,
+        };
+
+        let derived_observation = if let Some((collector_id, observed_ref)) = controller_oracle {
+            if effective_raw_exec.timed_out || effective_raw_exec.oom_killed || effective_truncated
+            {
+                None
+            } else {
+                match effective_raw_exec.exit_code {
+                    Some(0) => Some(TrustedObservation {
+                        run_id: run_id.to_owned(),
+                        collector_id,
+                        property_name: oracle.property_name.clone(),
+                        stimulus_digest: oracle.stimulus_digest.clone(),
+                        observed_signal_digest: oracle.expected_pass_signal_digest.clone(),
+                        attribution_verified: true,
+                        liveness_confirmed: true,
+                        reproducible,
+                        observed_ref,
+                    }),
+                    Some(1..=125) => Some(TrustedObservation {
+                        run_id: run_id.to_owned(),
+                        collector_id,
+                        property_name: oracle.property_name.clone(),
+                        stimulus_digest: oracle.stimulus_digest.clone(),
+                        observed_signal_digest: oracle.expected_fail_signal_digest.clone(),
+                        attribution_verified: true,
+                        liveness_confirmed: true,
+                        reproducible,
+                        observed_ref,
+                    }),
+                    Some(_) | None => None,
+                }
+            }
+        } else {
+            None
+        };
+
+        let effective_obs = observation.as_ref().or(derived_observation.as_ref());
+        let eval = evaluate_observation(
+            &eval_ctx,
+            &oracle,
+            &effective_raw_exec,
+            effective_obs,
+            &redactor,
+        )
+        .map_err(to_napi_err)?;
+
+        let redacted_stdout = if out_truncated || raw_exec.output_truncated {
+            "[REDACTED_TRUNCATED]".to_owned()
+        } else {
+            String::from_utf8_lossy(&out_red.redacted_bytes).into_owned()
+        };
+        let redacted_stderr = if err_truncated || raw_exec.output_truncated {
+            "[REDACTED_TRUNCATED]".to_owned()
+        } else {
+            String::from_utf8_lossy(&err_red.redacted_bytes).into_owned()
+        };
+        let stdout_redaction_count = raw_out_red.redaction_count.max(out_red.redaction_count);
+        let stderr_redaction_count = raw_err_red.redaction_count.max(err_red.redaction_count);
 
         let mut out = BTreeMap::new();
         out.insert(
@@ -3276,20 +3764,43 @@ impl SandboxState {
                 .unwrap_or(JcsValue::Null),
         );
         out.insert(
+            "exit_code".into(),
+            match eval.exit_code {
+                Some(c) => safe_int(c)?,
+                None => JcsValue::Null,
+            },
+        );
+        out.insert(
             "inconclusive_reason".into(),
             eval.inconclusive_reason
                 .map(JcsValue::String)
                 .unwrap_or(JcsValue::Null),
         );
+        out.insert("oom_killed".into(), JcsValue::Bool(eval.oom_killed));
+        out.insert(
+            "output_truncated".into(),
+            JcsValue::Bool(eval.output_truncated),
+        );
         out.insert("purpose".into(), JcsValue::String(purpose.to_owned()));
+        out.insert("redacted_stderr".into(), JcsValue::String(redacted_stderr));
+        out.insert("redacted_stdout".into(), JcsValue::String(redacted_stdout));
         out.insert(
             "run_record".into(),
             core_policy::run_record_to_jcs(&eval.run_record),
         );
         out.insert(
+            "stderr_redaction_count".into(),
+            safe_int(i64::try_from(stderr_redaction_count).unwrap_or(i64::MAX))?,
+        );
+        out.insert(
+            "stdout_redaction_count".into(),
+            safe_int(i64::try_from(stdout_redaction_count).unwrap_or(i64::MAX))?,
+        );
+        out.insert(
             "test_status".into(),
             JcsValue::String(format!("{:?}", eval.test_status)),
         );
+        out.insert("timed_out".into(), JcsValue::Bool(eval.timed_out));
         to_jcs_string(&JcsValue::Object(out))
     }
 
@@ -3299,6 +3810,7 @@ impl SandboxState {
         &mut self,
         ledger_path: String,
         now_ms: f64,
+        docker_socket: Option<String>,
     ) -> Result<String> {
         let now = validate_safe_u64(now_ms)?;
         let mut ledger = SqliteLedgerStore::open(Path::new(&ledger_path)).map_err(to_napi_err)?;
@@ -3309,7 +3821,8 @@ impl SandboxState {
             .into_iter()
             .map(|(aid, cid, _, _)| (aid, cid))
             .collect();
-        let engine = match BollardContainerEngine::connect_local() {
+        let engine = match BollardContainerEngine::connect_local_or_socket(docker_socket.as_deref())
+        {
             Ok(e) => e,
             Err(err) => {
                 self.breaker.record_error(&err, now);
@@ -3396,6 +3909,153 @@ impl SandboxState {
             }
         }
     }
+}
+
+fn is_python_test_harness_path(rel_path: &str) -> bool {
+    let mut parts = rel_path.split('/').peekable();
+    let mut file_name = "";
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            file_name = seg;
+        } else if seg.eq_ignore_ascii_case("tests") || seg.eq_ignore_ascii_case("test") {
+            return true;
+        }
+    }
+    let lower = file_name.to_ascii_lowercase();
+    (lower.starts_with("test_") && lower.ends_with(".py"))
+        || lower.ends_with("_test.py")
+        || lower == "conftest.py"
+}
+
+fn record_harness_candidate(
+    candidate: &str,
+    snap_by_lower: &BTreeMap<String, Vec<&str>>,
+    out: &mut BTreeSet<String>,
+) -> bool {
+    let Ok(norm) = normalize_repo_rel_path(candidate) else {
+        return false;
+    };
+    let lower = norm.to_ascii_lowercase();
+    let mut matched = false;
+    if let Some(actuals) = snap_by_lower.get(&lower) {
+        for &actual in actuals {
+            out.insert(actual.to_owned());
+            matched = true;
+        }
+    }
+    // Also cover direct Python package execution (`python3 pkg.py` or `pkg/__init__.py`).
+    if let Some(mod_rel) = lower.strip_suffix(".py") {
+        let init_lower = format!("{mod_rel}/__init__.py");
+        if let Some(actuals) = snap_by_lower.get(&init_lower) {
+            for &actual in actuals {
+                out.insert(actual.to_owned());
+                matched = true;
+            }
+        }
+    }
+    matched
+}
+
+fn record_python_module(
+    mod_spec: &str,
+    snap_by_lower: &BTreeMap<String, Vec<&str>>,
+    out: &mut BTreeSet<String>,
+    saw_pytest_or_unittest: &mut bool,
+) {
+    if mod_spec.is_empty() {
+        return;
+    }
+    let top_mod = mod_spec
+        .split('.')
+        .next()
+        .unwrap_or(mod_spec)
+        .to_ascii_lowercase();
+    if matches!(top_mod.as_str(), "pytest" | "unittest") {
+        *saw_pytest_or_unittest = true;
+    }
+    let as_path = mod_spec.replace('.', "/");
+    let _ = record_harness_candidate(&format!("{as_path}.py"), snap_by_lower, out);
+    let _ = record_harness_candidate(&format!("{as_path}/__main__.py"), snap_by_lower, out);
+    let _ = record_harness_candidate(&format!("{as_path}/__init__.py"), snap_by_lower, out);
+}
+
+fn extract_harness_paths_from_argv(
+    argv: &[String],
+    snapshot_files: &BTreeMap<String, Vec<u8>>,
+) -> BTreeSet<String> {
+    let mut snap_by_lower: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for k in snapshot_files.keys() {
+        snap_by_lower
+            .entry(k.to_ascii_lowercase())
+            .or_default()
+            .push(k.as_str());
+    }
+    let mut out = BTreeSet::new();
+    let mut saw_pytest_or_unittest = false;
+    let mut explicit_file_matched = false;
+
+    let mut prev_was_m = false;
+    let mut prev_was_f = false;
+    for arg in argv {
+        if prev_was_m {
+            prev_was_m = false;
+            record_python_module(arg, &snap_by_lower, &mut out, &mut saw_pytest_or_unittest);
+            continue;
+        }
+        if prev_was_f {
+            prev_was_f = false;
+            if record_harness_candidate(arg, &snap_by_lower, &mut out) {
+                explicit_file_matched = true;
+            }
+            continue;
+        }
+        if arg == "-m" {
+            prev_was_m = true;
+            continue;
+        }
+        if arg == "-f" {
+            prev_was_f = true;
+            continue;
+        }
+        if !arg.starts_with("--")
+            && let Some(mod_spec) = arg.strip_prefix("-m")
+            && !mod_spec.is_empty()
+        {
+            record_python_module(
+                mod_spec,
+                &snap_by_lower,
+                &mut out,
+                &mut saw_pytest_or_unittest,
+            );
+            continue;
+        }
+        if !arg.starts_with("--")
+            && let Some(file_arg) = arg.strip_prefix("-f")
+            && !file_arg.is_empty()
+        {
+            if record_harness_candidate(file_arg, &snap_by_lower, &mut out) {
+                explicit_file_matched = true;
+            }
+            continue;
+        }
+        if record_harness_candidate(arg, &snap_by_lower, &mut out) {
+            explicit_file_matched = true;
+        }
+        if let Some((_, rhs)) = arg.split_once('=')
+            && record_harness_candidate(rhs, &snap_by_lower, &mut out)
+        {
+            explicit_file_matched = true;
+        }
+    }
+
+    if saw_pytest_or_unittest && !explicit_file_matched {
+        for path in snapshot_files.keys() {
+            if is_python_test_harness_path(path) {
+                out.insert(path.clone());
+            }
+        }
+    }
+    out
 }
 
 fn is_valid_artifact_id(raw: &str) -> bool {
@@ -3608,6 +4268,47 @@ fn decode_unicode_escapes_once(input: &str) -> Option<String> {
                 changed = true;
                 continue;
             }
+            if next == b'\n' {
+                i += 2;
+                changed = true;
+                continue;
+            }
+            if next == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                changed = true;
+                continue;
+            }
+            if next == b'U'
+                && let Some(hex) = bytes.get(i + 2..i + 10)
+                && let Some(cp) = decode_hex_bytes(hex)
+                && let Some(ch) = char::from_u32(cp)
+            {
+                out.push(ch);
+                i += 10;
+                changed = true;
+                continue;
+            }
+            if (b'0'..=b'7').contains(&next) {
+                let mut val = u32::from(next - b'0');
+                let mut len = 1usize;
+                while len < 3
+                    && let Some(&d) = bytes.get(i + 1 + len)
+                    && (b'0'..=b'7').contains(&d)
+                {
+                    let next_val = val * 8 + u32::from(d - b'0');
+                    if next_val > 0o377 {
+                        break;
+                    }
+                    val = next_val;
+                    len += 1;
+                }
+                if let Some(ch) = char::from_u32(val) {
+                    out.push(ch);
+                    i += 1 + len;
+                    changed = true;
+                    continue;
+                }
+            }
             if next == b'x'
                 && let Some(hex) = bytes.get(i + 2..i + 4)
                 && let Some(cp) = decode_hex_bytes(hex)
@@ -3724,7 +4425,7 @@ fn redact_string_with_unicode_escapes(
     if depth_exceeded {
         return ("[REDACTED]".to_owned(), count.max(1), true, truncated);
     }
-    if cur.contains('\\') && (s.contains("\\u") || s.contains("\\x")) {
+    if cur.contains('\\') && (s.contains("\\u") || s.contains("\\U") || s.contains("\\x")) {
         let stripped = cur.replace('\\', "");
         let strip_red = redactor.redact(stripped.as_bytes(), is_fix_diff, &[]);
         if strip_red.redaction_count > count {
@@ -3998,11 +4699,11 @@ fn precheck_bundle_before_seal(
     bundle: &EvidenceBundle,
     coverage_report: &core_policy::CoverageReport,
     policy_spec: &PolicySpec,
-    planned_artifact_ids: &BTreeSet<ArtifactId>,
+    planned_meta: &BTreeMap<ArtifactId, (ArtifactKind, Sha256Digest)>,
     frozen_base: Option<&BaseAssessmentSnapshot>,
 ) -> Result<()> {
     let ensure_present = |id: &ArtifactId| -> Result<()> {
-        if planned_artifact_ids.contains(id) {
+        if planned_meta.contains_key(id) {
             Ok(())
         } else {
             Err(NapiError::new(
@@ -4051,14 +4752,63 @@ fn precheck_bundle_before_seal(
     {
         ensure_present(&run.expected_ref)?;
         if let Some(obs) = &run.observed_ref {
-            ensure_present(obs)?;
+            let (obs_kind, _) = planned_meta.get(obs).ok_or_else(|| {
+                NapiError::new(
+                    Status::InvalidArg,
+                    format!("bundle references missing artifact '{}'", obs.as_str()),
+                )
+            })?;
+            if *obs_kind != ArtifactKind::RunRecord {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    format!(
+                        "run observed_ref '{}' must have kind RunRecord, got '{obs_kind:?}'",
+                        obs.as_str()
+                    ),
+                ));
+            }
         }
     }
     for rem in &bundle.remediation {
         match rem {
             RemediationAdvice::Tier1Upgrade(_) => {}
-            RemediationAdvice::Tier2VerifiedPatch { patch_ref, .. } => {
-                ensure_present(patch_ref)?;
+            RemediationAdvice::Tier2VerifiedPatch {
+                patch_ref,
+                diff_digest,
+            } => {
+                let (patch_kind, patch_digest) = planned_meta.get(patch_ref).ok_or_else(|| {
+                    NapiError::new(
+                        Status::InvalidArg,
+                        format!(
+                            "bundle references missing artifact '{}'",
+                            patch_ref.as_str()
+                        ),
+                    )
+                })?;
+                if *patch_kind != ArtifactKind::PatchDiff {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        format!(
+                            "Tier2VerifiedPatch patch_ref '{}' must have kind PatchDiff, got '{patch_kind:?}'",
+                            patch_ref.as_str()
+                        ),
+                    ));
+                }
+                if patch_digest != diff_digest {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "Tier2VerifiedPatch diff_digest does not match referenced artifact digest",
+                    ));
+                }
+                if bundle.verdict != FinalVerdict::ValidatedFix
+                    || bundle.patch.status != PatchStatus::Validated
+                    || bundle.patch.diff_digest.as_ref() != Some(diff_digest)
+                {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        "Tier2VerifiedPatch requires ValidatedFix verdict and matching patch.diff_digest",
+                    ));
+                }
             }
             RemediationAdvice::Tier3UnverifiedGuidance { guidance_ref } => {
                 ensure_present(guidance_ref)?;
@@ -4481,6 +5231,13 @@ fn parse_container_spec_str(spec_json: &str) -> Result<HardenedContainerSpec> {
 }
 
 fn parse_container_spec_value(val: &JcsValue) -> Result<HardenedContainerSpec> {
+    parse_container_spec_value_with_default_root(val, None)
+}
+
+fn parse_container_spec_value_with_default_root(
+    val: &JcsValue,
+    default_root: Option<&Path>,
+) -> Result<HardenedContainerSpec> {
     let JcsValue::Object(map) = val else {
         return Err(NapiError::new(
             Status::InvalidArg,
@@ -4494,12 +5251,11 @@ fn parse_container_spec_value(val: &JcsValue) -> Result<HardenedContainerSpec> {
             "argv",
             "uid",
             "gid",
-            "repo_ro_host_path",
             "session_id",
             "attempt_id",
             "purpose",
         ],
-        &["quotas", "env"],
+        &["repo_ro_host_path", "quotas", "env"],
     )?;
     let image = req_json_str(map, "image_digest_ref")?;
     let argv_arr = opt_json_str_vec(map, "argv")?;
@@ -4513,7 +5269,15 @@ fn parse_container_spec_value(val: &JcsValue) -> Result<HardenedContainerSpec> {
         .map_err(|_| NapiError::new(Status::InvalidArg, "invalid uid"))?;
     let gid = u32::try_from(req_json_int(map, "gid")?)
         .map_err(|_| NapiError::new(Status::InvalidArg, "invalid gid"))?;
-    let repo_ro = req_json_str(map, "repo_ro_host_path")?;
+    let repo_ro_path: PathBuf = match opt_json_str(map, "repo_ro_host_path")? {
+        Some(p) => PathBuf::from(p),
+        None => default_root.map(Path::to_path_buf).ok_or_else(|| {
+            NapiError::new(
+                Status::InvalidArg,
+                "missing 'repo_ro_host_path' (call bind_session or pass an explicit snapshot path)",
+            )
+        })?,
+    };
     let sess_id = SessionId::parse(req_json_str(map, "session_id")?).map_err(to_napi_err)?;
     let att_id = AttemptId::parse(req_json_str(map, "attempt_id")?).map_err(to_napi_err)?;
     let purpose = req_json_str(map, "purpose")?;
@@ -4596,7 +5360,7 @@ fn parse_container_spec_value(val: &JcsValue) -> Result<HardenedContainerSpec> {
         argv_arr,
         uid,
         gid,
-        Path::new(repo_ro),
+        Path::new(&repo_ro_path),
         quotas,
         env,
         &sess_id,
@@ -6316,6 +7080,7 @@ mod tests {
         let snap = dir.join("snap");
         std::fs::create_dir_all(&snap).unwrap();
         std::fs::write(snap.join("app.py"), b"def f():\n    return 1\n").unwrap();
+        std::fs::write(snap.join("check.py"), b"import app\nassert app.f() == 2\n").unwrap();
         let snap_str = snap.to_string_lossy().into_owned();
         let lp = dir.join("ledger.sqlite");
         let lp_str = lp.to_string_lossy().into_owned();
@@ -6348,7 +7113,7 @@ mod tests {
 
         let diff = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n";
         let (snap_files, _) = read_snapshot_files(&snap, None).unwrap();
-        let applied = validate_and_apply_diff(
+        let applied = core_sandbox::validate_and_apply_diff(
             &snap_files,
             &AuthorizedPatchDiff {
                 unified_diff: diff.as_bytes().to_vec(),
@@ -6403,7 +7168,7 @@ mod tests {
                 "purpose":"fix","attempt_id":"att-a07","container_name":"fix-ok","now_ms":210,"ledger_path":"{lp_str}",
                 "spec":{{
                     "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                    "argv":["python3","/repo-ro/app.py"],
+                    "argv":["python3","/repo-ro/check.py"],
                     "uid":65532,"gid":65532,"repo_ro_host_path":"{snap_str}",
                     "session_id":"sess-1","attempt_id":"att-a07","purpose":"fix_after"
                 }},
@@ -8061,6 +8826,869 @@ mod tests {
                 .status,
             Status::InvalidArg
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone)]
+    struct ScriptedBridgeEngine {
+        daemon: String,
+        exit_code: Option<i64>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        timed_out: bool,
+        output_truncated: bool,
+    }
+
+    impl ContainerEngine for ScriptedBridgeEngine {
+        fn daemon_id(&self) -> std::result::Result<String, SandboxError> {
+            Ok(self.daemon.clone())
+        }
+        fn create_container(
+            &self,
+            _name: &str,
+            _spec: &HardenedContainerSpec,
+        ) -> std::result::Result<String, SandboxError> {
+            Ok("cid-scripted".into())
+        }
+        fn start_container(&self, _id: &str) -> std::result::Result<(), SandboxError> {
+            Ok(())
+        }
+        fn wait_and_collect(
+            &self,
+            _id: &str,
+            _timeout_ms: u64,
+            _max_output_bytes: usize,
+        ) -> std::result::Result<core_sandbox::RawContainerExecution, SandboxError> {
+            Ok(core_sandbox::RawContainerExecution {
+                exit_code: self.exit_code,
+                stdout: self.stdout.clone(),
+                stderr: self.stderr.clone(),
+                output_truncated: self.output_truncated,
+                timed_out: self.timed_out,
+                oom_killed: false,
+            })
+        }
+        fn execute_canary_probe(
+            &self,
+            _id: &str,
+            _timeout_ms: u64,
+        ) -> std::result::Result<core_sandbox::CanaryProbeReport, SandboxError> {
+            Ok(core_sandbox::CanaryProbeReport {
+                effective_uid: 65532,
+                effective_gid: 65532,
+                repo_ro_write_errno: Some("EROFS".into()),
+                has_default_route: false,
+                egress_blocked: true,
+                dns_failure_only: false,
+                readonly_rootfs_enforced: true,
+                cap_drop_all_enforced: true,
+                no_new_privs_enforced: true,
+                memory_limit_enforced: true,
+                pids_limit_enforced: true,
+            })
+        }
+        fn kill_container(&self, _id: &str) -> std::result::Result<(), SandboxError> {
+            Ok(())
+        }
+        fn remove_container(&self, _id: &str) -> std::result::Result<(), SandboxError> {
+            Ok(())
+        }
+        fn list_managed_containers(
+            &self,
+        ) -> std::result::Result<Vec<core_sandbox::ContainerInfo>, SandboxError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn m6c_bridge_patch_preview_redaction_and_controller_oracle() {
+        let dir = temp_bridge_dir("m6c-bridge");
+        let snap = dir.join("snap");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("app.py"), b"def f():\n    return 1\n").unwrap();
+        let mut sb = SandboxState::new(3, 5000.0).unwrap();
+        sb.bound_snapshot_root = Some(std::fs::canonicalize(&snap).unwrap());
+
+        let valid_diff = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n";
+        let preview_raw = sb
+            .validate_and_apply_patch_preview(format!(
+                r#"{{"unified_diff":{},"allowed_paths":["app.py"]}}"#,
+                serde_escape_json_str(valid_diff)
+            ))
+            .unwrap();
+        assert!(preview_raw.contains(r#""valid":true"#));
+        assert!(preview_raw.contains(r#""modified_paths":["app.py"]"#));
+
+        // Escaped secret in patch diff rejected.
+        let escaped_sec_diff = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return \"ghp_\\u0041BCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\"\n";
+        assert!(
+            sb.validate_and_apply_patch_preview(format!(
+                r#"{{"unified_diff":{},"allowed_paths":["app.py"]}}"#,
+                serde_escape_json_str(escaped_sec_diff)
+            ))
+            .is_err()
+        );
+        // Caller-supplied base_files rejected.
+        assert!(
+            sb.validate_and_apply_patch_preview(format!(
+                r#"{{"unified_diff":{},"allowed_paths":["app.py"],"base_files":{{}}}}"#,
+                serde_escape_json_str(valid_diff)
+            ))
+            .is_err()
+        );
+
+        let engine = ScriptedBridgeEngine {
+            daemon: "d-m6c".into(),
+            exit_code: Some(0),
+            stdout: br#"tok=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"#.to_vec(),
+            stderr: br#"{"k":"ghp_\u0041BCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"}"#.to_vec(),
+            timed_out: false,
+            output_truncated: false,
+        };
+        let canary_req = r#"{
+            "attempt_id":"att-m6c","canary_name":"can-m6c","now_ms":100,
+            "spec":{
+                "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "argv":["python3","-c","pass"],
+                "uid":65532,"gid":65532,
+                "session_id":"sess-1","attempt_id":"att-m6c","purpose":"canary"
+            }
+        }"#;
+        let JcsValue::Object(cmap) =
+            parse_strict_json(canary_req.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        let can_out = sb.run_isolation_canary_with_engine(&engine, &cmap).unwrap();
+        assert!(can_out.contains(r#""daemon_id":"d-m6c""#));
+
+        let dg = "3".repeat(64);
+        // Default observation: null without controller_oracle MUST stay Inconclusive (E-D).
+        let ed_req = format!(
+            r#"{{
+                "purpose":"reachability","attempt_id":"att-m6c","container_name":"c-ed","now_ms":150,
+                "spec":{{
+                    "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "argv":["python3","-c","pass"],"uid":65532,"gid":65532,
+                    "session_id":"sess-1","attempt_id":"att-m6c","purpose":"reachability"
+                }},
+                "eval_ctx":{{
+                    "run_id":"r-ed","comparison_id":null,"subject":"Base",
+                    "tree_digest":"{dg}","patch_digest":null,"test_digest":"{dg}",
+                    "environment_digest":"{dg}","reproducible":true
+                }},
+                "oracle":{{
+                    "oracle_id":"o-1","property_name":"p","stimulus_digest":"{dg}",
+                    "expected_pass_signal_digest":"{}","expected_fail_signal_digest":"{}",
+                    "require_liveness":true,"expected_ref":"exp-1"
+                }},
+                "observation":null
+            }}"#,
+            "4".repeat(64),
+            "5".repeat(64),
+        );
+        let JcsValue::Object(ed_map) =
+            parse_strict_json(ed_req.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        let ed_out = sb
+            .run_sandbox_check_with_engine(engine.clone(), &ed_map)
+            .unwrap();
+        assert!(ed_out.contains(r#""test_status":"Inconclusive""#));
+        assert!(!ed_out.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"));
+        assert!(!ed_out.contains(r"ghp_\u0041"));
+
+        // Explicit controller_oracle maps completed exit_code=0 to Pass cleanly.
+        let ctl_req = format!(
+            r#"{{
+                "purpose":"fix","attempt_id":"att-m6c","container_name":"c-ctl","now_ms":160,
+                "spec":{{
+                    "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "argv":["python3","-c","pass"],"uid":65532,"gid":65532,
+                    "session_id":"sess-1","attempt_id":"att-m6c","purpose":"fix_before"
+                }},
+                "eval_ctx":{{
+                    "run_id":"r-ctl","comparison_id":"cmp-1","subject":"Base",
+                    "tree_digest":"{dg}","patch_digest":null,"test_digest":"{dg}",
+                    "environment_digest":"{dg}","reproducible":true
+                }},
+                "oracle":{{
+                    "oracle_id":"o-1","property_name":"p","stimulus_digest":"{dg}",
+                    "expected_pass_signal_digest":"{}","expected_fail_signal_digest":"{}",
+                    "require_liveness":true,"expected_ref":"exp-1"
+                }},
+                "observation":null,
+                "controller_oracle":{{
+                    "mode":"operator_exit_code","collector_id":"lynceus-op","observed_ref":"log-1"
+                }}
+            }}"#,
+            "4".repeat(64),
+            "5".repeat(64),
+        );
+        let JcsValue::Object(ctl_map) =
+            parse_strict_json(ctl_req.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        let ctl_out = sb.run_sandbox_check_with_engine(engine, &ctl_map).unwrap();
+        assert!(ctl_out.contains(r#""test_status":"Pass""#));
+        assert!(ctl_out.contains(r#""exit_code":0"#));
+        assert!(ctl_out.contains(r#""observed_ref":"log-1""#));
+
+        // Timed-out container MUST stay Inconclusive even with controller_oracle.
+        let to_engine = ScriptedBridgeEngine {
+            daemon: "d-m6c".into(),
+            exit_code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: true,
+            output_truncated: false,
+        };
+        let to_out = sb
+            .run_sandbox_check_with_engine(to_engine, &ctl_map)
+            .unwrap();
+        assert!(to_out.contains(r#""test_status":"Inconclusive""#));
+        assert!(to_out.contains(r#""timed_out":true"#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m6c_red_m6c03_m6c07_controller_oracle_signals_and_redaction_truncation() {
+        let dir = temp_bridge_dir("m6c-red-03-07");
+        let snap = dir.join("snap");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("app.py"), b"x = 1\n").unwrap();
+        let mut sb = SandboxState::new(3, 5000.0).unwrap();
+        sb.bound_snapshot_root = Some(std::fs::canonicalize(&snap).unwrap());
+        let ok_engine = ScriptedBridgeEngine {
+            daemon: "d-red".into(),
+            exit_code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+            output_truncated: false,
+        };
+        let canary_req = r#"{
+            "attempt_id":"att-red","canary_name":"can-red","now_ms":100,
+            "spec":{
+                "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "argv":["python3","-c","pass"],"uid":65532,"gid":65532,
+                "session_id":"sess-1","attempt_id":"att-red","purpose":"canary"
+            }
+        }"#;
+        let JcsValue::Object(cmap) =
+            parse_strict_json(canary_req.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+        sb.run_isolation_canary_with_engine(&ok_engine, &cmap)
+            .unwrap();
+
+        let dg = "3".repeat(64);
+        let req_str = format!(
+            r#"{{
+                "purpose":"fix","attempt_id":"att-red","container_name":"c-red","now_ms":160,
+                "spec":{{
+                    "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "argv":["python3","-c","pass"],"uid":65532,"gid":65532,
+                    "session_id":"sess-1","attempt_id":"att-red","purpose":"fix_before"
+                }},
+                "eval_ctx":{{
+                    "run_id":"r-red","comparison_id":"cmp-1","subject":"Base",
+                    "tree_digest":"{dg}","patch_digest":null,"test_digest":"{dg}",
+                    "environment_digest":"{dg}","reproducible":true
+                }},
+                "oracle":{{
+                    "oracle_id":"o-1","property_name":"p","stimulus_digest":"{dg}",
+                    "expected_pass_signal_digest":"{}","expected_fail_signal_digest":"{}",
+                    "require_liveness":true,"expected_ref":"exp-1"
+                }},
+                "observation":null,
+                "controller_oracle":{{
+                    "mode":"operator_exit_code","collector_id":"lynceus-op","observed_ref":"log-1"
+                }}
+            }}"#,
+            "4".repeat(64),
+            "5".repeat(64),
+        );
+        let JcsValue::Object(req_map) =
+            parse_strict_json(req_str.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected object");
+        };
+
+        // 126 (exec error), 127 (command not found), 137 (SIGKILL), 143 (SIGTERM) -> Inconclusive.
+        for code in [126i64, 127, 137, 139, 143] {
+            let eng = ScriptedBridgeEngine {
+                daemon: "d-red".into(),
+                exit_code: Some(code),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                output_truncated: false,
+            };
+            let out = sb.run_sandbox_check_with_engine(eng, &req_map).unwrap();
+            assert!(
+                out.contains(r#""test_status":"Inconclusive""#),
+                "exit_code={code} must be Inconclusive, got: {out}"
+            );
+        }
+
+        // Valid exit 1..=125 clean completion -> Fail.
+        let fail_eng = ScriptedBridgeEngine {
+            daemon: "d-red".into(),
+            exit_code: Some(1),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+            output_truncated: false,
+        };
+        let fail_out = sb
+            .run_sandbox_check_with_engine(fail_eng, &req_map)
+            .unwrap();
+        assert!(fail_out.contains(r#""test_status":"Fail""#));
+
+        // Truncated stdout/stderr (exit 0 and exit 1) -> Inconclusive.
+        for code in [0i64, 1] {
+            let eng = ScriptedBridgeEngine {
+                daemon: "d-red".into(),
+                exit_code: Some(code),
+                stdout: b"truncated".to_vec(),
+                stderr: Vec::new(),
+                timed_out: false,
+                output_truncated: true,
+            };
+            let out = sb.run_sandbox_check_with_engine(eng, &req_map).unwrap();
+            assert!(
+                out.contains(r#""test_status":"Inconclusive""#)
+                    && out.contains(r#""output_truncated":true"#),
+                "truncated exit_code={code} must be Inconclusive + output_truncated=true, got: {out}"
+            );
+        }
+
+        // 262 KiB invalid UTF-8 (0xff -> 786 KiB replacement chars) triggers SecretRedactor truncation
+        // -> MUST set output_truncated=true, redacted_stdout="[REDACTED_TRUNCATED]", and Inconclusive!
+        let exp_eng = ScriptedBridgeEngine {
+            daemon: "d-red".into(),
+            exit_code: Some(0),
+            stdout: vec![0xff; 262_144],
+            stderr: Vec::new(),
+            timed_out: false,
+            output_truncated: false,
+        };
+        let exp_out = sb.run_sandbox_check_with_engine(exp_eng, &req_map).unwrap();
+        assert!(
+            exp_out.contains(r#""output_truncated":true"#)
+                && exp_out.contains(r#""redacted_stdout":"[REDACTED_TRUNCATED]""#)
+                && exp_out.contains(r#""test_status":"Inconclusive""#),
+            "redaction expansion truncation must fail closed, got: {}",
+            &exp_out[..exp_out.len().min(300)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m6c_red_m6c04_evaluate_decision_binds_tier2_digest_and_artifact_kinds() {
+        let dir = temp_bridge_dir("m6c-red-04");
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let cas = dir.join("cas").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&cas).unwrap();
+        let key_path = dir.join("op.key").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+        let km = policy.init_operator_key(key_path, "op-k".into()).unwrap();
+        let JcsValue::Object(kobj) = parse_strict_json(km.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected key obj");
+        };
+        let JcsValue::String(pub_hex) = kobj.get("public_key_hex").unwrap() else {
+            panic!("expected pub");
+        };
+        let pol_digest = policy
+            .canonical_jcs_sha256(
+                r#"{"version":"v3.1","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}"#.into(),
+            )
+            .unwrap();
+        let tp_json = format!(
+            r#"{{"allowed_keys":{{"op-k":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_digest}","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":67108864,"revocation_state_fresh":true}}"#
+        );
+        let att = "att-m6c04";
+        policy.create_attempt(lp.clone(), att.into(), 2).unwrap();
+        let link = |id: &str, kind: &str, payload: &str| -> String {
+            let raw = policy
+                .put_and_link_artifact(format!(
+                    r#"{{"ledger_path":{},"cas_root":{},"attempt_id":"{att}","artifact_id":"{id}","kind":"{kind}","payload_utf8":{},"trust_policy_json":{},"origins":[]}}"#,
+                    serde_escape_json_str(&lp),
+                    serde_escape_json_str(&cas),
+                    serde_escape_json_str(payload),
+                    serde_escape_json_str(&tp_json),
+                ))
+                .unwrap();
+            let JcsValue::Object(m) =
+                parse_strict_json(raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+            else {
+                panic!("expected object");
+            };
+            let JcsValue::String(d) = m.get("sha256").unwrap() else {
+                panic!("expected sha256");
+            };
+            d.clone()
+        };
+        let d_static_patch = link("wrong-kind", "StaticEvidence", "not a patch");
+        let d_other_patch = link("other-patch", "PatchDiff", "--- a/x\n+++ b/x\n");
+        let d_actual_patch = link("actual-patch", "PatchDiff", "--- a/y\n+++ b/y\n");
+        link("exp-sec", "StaticEvidence", "exp");
+        link("obs-static", "StaticEvidence", "obs-s");
+        link("obs-bsec", "RunRecord", "r1");
+        link("obs-breg", "RunRecord", "r2");
+        link("obs-asec", "RunRecord", "r3");
+        link("obs-areg", "RunRecord", "r4");
+
+        let base_tree = "1".repeat(64);
+        let patched_tree = "2".repeat(64);
+        let env_dg = "3".repeat(64);
+        let st = "4".repeat(64);
+        let rt = "5".repeat(64);
+        let so = "6".repeat(64);
+        let ro = "7".repeat(64);
+        let ss = "8".repeat(64);
+        let rs = "9".repeat(64);
+
+        let make_input = |obs_bsec: &str, rem_json: &str| {
+            format!(
+                r#"{{
+                    "attempt_id":"{att}","candidate_id":"cand-1","repo_revision":"{}","base_tree_digest":"{base_tree}","scope_digest":"{base_tree}",
+                    "target_resolution":"Resolved","target_symbol_id":"sym-1",
+                    "policy":{{"version":"v3.1","digest":"{pol_digest}","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}},
+                    "coverage":{{"report_id":"cov-1","entry_inventory_verified":false,"checks":[],"dependencies":[],"issues":[],"partial":false}},
+                    "facts":[{{"attempt_id":"{att}","candidate_id":"cand-1","repo_revision":"{}","base_tree_digest":"{base_tree}","scope_digest":"{base_tree}","claim":"RuntimeImpact","subject":"Base","origin":"RuntimeObserved","status":"Admissible","evidence_refs":["{obs_bsec}"]}}],
+                    "obligations":[],"incidents":[],"static_only":false,"mitigation":null,"frozen_base_assessment":null,"patch_status":"Validated",
+                    "fix_comparison":{{"comparison_id":"cmp-1","diff_digest":"{d_actual_patch}","applied_tree_digest":"{patched_tree}",
+                        "before_security":{{"test_digest":"{st}","oracle_digest":"{so}","status":"Fail","run_refs":["r1"],"test_count":1,"reason":null}},
+                        "before_regression":{{"test_digest":"{rt}","oracle_digest":"{ro}","status":"Pass","run_refs":["r2"],"test_count":1,"reason":null}},
+                        "after_security":{{"test_digest":"{st}","oracle_digest":"{so}","status":"Pass","run_refs":["r3"],"test_count":1,"reason":null}},
+                        "after_regression":{{"test_digest":"{rt}","oracle_digest":"{ro}","status":"Pass","run_refs":["r4"],"test_count":1,"reason":null}}
+                    }},
+                    "runs":[
+                        {{"run_id":"r1","comparison_id":"cmp-1","subject":"Base","tree_digest":"{base_tree}","patch_digest":null,"test_digest":"{st}","stimulus_digest":"{ss}","oracle_digest":"{so}","environment_digest":"{env_dg}","reproducibility":"Reproducible","completion":"Completed","assertion_result":"Fail","availability_control_passed":true,"expected_ref":"exp-sec","observed_ref":"{obs_bsec}"}},
+                        {{"run_id":"r2","comparison_id":"cmp-1","subject":"Base","tree_digest":"{base_tree}","patch_digest":null,"test_digest":"{rt}","stimulus_digest":"{rs}","oracle_digest":"{ro}","environment_digest":"{env_dg}","reproducibility":"Reproducible","completion":"Completed","assertion_result":"Pass","availability_control_passed":true,"expected_ref":"exp-sec","observed_ref":"obs-breg"}},
+                        {{"run_id":"r3","comparison_id":"cmp-1","subject":"Patched","tree_digest":"{patched_tree}","patch_digest":"{d_actual_patch}","test_digest":"{st}","stimulus_digest":"{ss}","oracle_digest":"{so}","environment_digest":"{env_dg}","reproducibility":"Reproducible","completion":"Completed","assertion_result":"Pass","availability_control_passed":true,"expected_ref":"exp-sec","observed_ref":"obs-asec"}},
+                        {{"run_id":"r4","comparison_id":"cmp-1","subject":"Patched","tree_digest":"{patched_tree}","patch_digest":"{d_actual_patch}","test_digest":"{rt}","stimulus_digest":"{rs}","oracle_digest":"{ro}","environment_digest":"{env_dg}","reproducibility":"Reproducible","completion":"Completed","assertion_result":"Pass","availability_control_passed":true,"expected_ref":"exp-sec","observed_ref":"obs-areg"}}
+                    ],
+                    "remediation":[{rem_json}],
+                    "caveats":[],"uncertainty_reasons":[]
+                }}"#,
+                "a".repeat(40),
+                "a".repeat(40),
+            )
+        };
+
+        // Wrong ArtifactKind for Tier2VerifiedPatch (StaticEvidence instead of PatchDiff).
+        let bad_kind_patch =
+            format!(r#"{{"tier":2,"patch_ref":"wrong-kind","diff_digest":"{d_static_patch}"}}"#);
+        assert!(
+            policy
+                .evaluate_decision(
+                    make_input("obs-bsec", &bad_kind_patch),
+                    Some(lp.clone()),
+                    Some(cas.clone()),
+                )
+                .is_err(),
+            "Tier2VerifiedPatch referencing StaticEvidence must fail"
+        );
+
+        // Mismatched diff_digest != fix_comparison.diff_digest.
+        let bad_digest_patch =
+            format!(r#"{{"tier":2,"patch_ref":"other-patch","diff_digest":"{d_other_patch}"}}"#);
+        assert!(
+            policy
+                .evaluate_decision(
+                    make_input("obs-bsec", &bad_digest_patch),
+                    Some(lp.clone()),
+                    Some(cas.clone()),
+                )
+                .is_err(),
+            "Tier2VerifiedPatch with diff_digest != fix_comparison.diff_digest must fail"
+        );
+
+        // Wrong ArtifactKind for observed_ref (StaticEvidence instead of RunRecord).
+        let ok_patch =
+            format!(r#"{{"tier":2,"patch_ref":"actual-patch","diff_digest":"{d_actual_patch}"}}"#);
+        assert!(
+            policy
+                .evaluate_decision(
+                    make_input("obs-static", &ok_patch),
+                    Some(lp.clone()),
+                    Some(cas.clone()),
+                )
+                .is_err(),
+            "ComparisonSeries observed_ref with StaticEvidence kind must fail"
+        );
+
+        // Positive case passes cleanly.
+        let ok_out = policy
+            .evaluate_decision(make_input("obs-bsec", &ok_patch), Some(lp), Some(cas))
+            .unwrap();
+        assert!(ok_out.contains(r#""verdict":"ValidatedFix""#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass2a_p1_3_extract_harness_paths_and_autolock_and_normalizer() {
+        let dir = temp_bridge_dir("pass2a-p1-3");
+        let snap = dir.join("snap");
+        std::fs::create_dir_all(snap.join("pkg")).unwrap();
+        std::fs::create_dir_all(snap.join("tests")).unwrap();
+        std::fs::write(snap.join("sec_check.py"), b"assert False\n").unwrap();
+        std::fs::write(snap.join("app.py"), b"x = 1\n").unwrap();
+        std::fs::write(snap.join("pkg/__init__.py"), b"").unwrap();
+        std::fs::write(snap.join("pkg/__main__.py"), b"assert False\n").unwrap();
+        std::fs::write(
+            snap.join("tests/test_a.py"),
+            b"def test_a(): assert False\n",
+        )
+        .unwrap();
+        std::fs::write(snap.join("conftest.py"), b"").unwrap();
+
+        let mut sb = SandboxState::new(3, 5000.0).unwrap();
+        sb.bound_snapshot_root = Some(std::fs::canonicalize(&snap).unwrap());
+
+        let refs_of = |argv_json: &str| -> BTreeSet<String> {
+            let raw = sb
+                .compute_test_command_digest(argv_json.to_owned())
+                .unwrap();
+            let JcsValue::Object(m) =
+                parse_strict_json(raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+            else {
+                panic!("expected obj");
+            };
+            let JcsValue::Array(arr) = m.get("referenced_paths").unwrap() else {
+                panic!("expected array");
+            };
+            arr.iter()
+                .map(|v| match v {
+                    JcsValue::String(s) => s.clone(),
+                    _ => panic!("expected str"),
+                })
+                .collect()
+        };
+
+        // Attached short flags, module __main__.py, lexical traversal within root, double slashes, case variant.
+        assert!(refs_of(r#"["tool","-fsec_check.py"]"#).contains("sec_check.py"));
+        assert!(refs_of(r#"["python3","-msec_check"]"#).contains("sec_check.py"));
+        let pkg_refs = refs_of(r#"["python3","-m","pkg"]"#);
+        assert!(pkg_refs.contains("pkg/__main__.py"), "{pkg_refs:?}");
+        assert!(pkg_refs.contains("pkg/__init__.py"), "{pkg_refs:?}");
+        assert!(refs_of(r#"["python3","/repo-ro/sub/../sec_check.py"]"#).contains("sec_check.py"));
+        assert!(refs_of(r#"["python3","/repo-ro//sec_check.py"]"#).contains("sec_check.py"));
+        assert!(refs_of(r#"["python3","/repo-ro/SEC_CHECK.PY"]"#).contains("sec_check.py"));
+
+        // -m pytest and -m unittest bind snapshot test/harness files into test_digest.
+        let pytest_refs = refs_of(r#"["python3","-m","pytest"]"#);
+        assert!(pytest_refs.contains("tests/test_a.py"), "{pytest_refs:?}");
+        assert!(pytest_refs.contains("conftest.py"), "{pytest_refs:?}");
+        let unittest_refs = refs_of(r#"["python3","-m","unittest"]"#);
+        assert!(
+            unittest_refs.contains("tests/test_a.py"),
+            "{unittest_refs:?}"
+        );
+        assert!(unittest_refs.contains("conftest.py"), "{unittest_refs:?}");
+
+        // Unnormalized escaping forbidden_paths fails closed in validate_and_apply_patch_preview.
+        let bad_prev = sb.validate_and_apply_patch_preview(
+            r#"{"unified_diff":"--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n","allowed_paths":["app.py"],"forbidden_paths":["../escape.py"]}"#.to_owned(),
+        );
+        assert!(
+            bad_prev.is_err(),
+            "escaping forbidden_paths must fail closed in preview"
+        );
+
+        // run_sandbox_check_with_engine MUST auto-lock spec.argv even when controller_oracle is absent
+        // AND patch_diff has no forbidden_paths key.
+        let ok_engine = ScriptedBridgeEngine {
+            daemon: "d-al".into(),
+            exit_code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+            output_truncated: false,
+        };
+        let canary_req = r#"{
+            "attempt_id":"att-al","canary_name":"can-al","now_ms":100,
+            "spec":{
+                "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "argv":["python3","-c","pass"],"uid":65532,"gid":65532,
+                "session_id":"sess-1","attempt_id":"att-al","purpose":"canary"
+            }
+        }"#;
+        let JcsValue::Object(cmap) =
+            parse_strict_json(canary_req.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected obj");
+        };
+        sb.run_isolation_canary_with_engine(&ok_engine, &cmap)
+            .unwrap();
+        let dg = "3".repeat(64);
+        let req_str = format!(
+            r#"{{
+                "purpose":"fix","attempt_id":"att-al","container_name":"c-al","now_ms":160,
+                "spec":{{
+                    "image_digest_ref":"runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "argv":["python3","/repo-ro/SEC_CHECK.PY"],"uid":65532,"gid":65532,
+                    "session_id":"sess-1","attempt_id":"att-al","purpose":"fix_after"
+                }},
+                "eval_ctx":{{
+                    "run_id":"r-al","comparison_id":"cmp-1","subject":"Patched",
+                    "tree_digest":"{dg}","patch_digest":"{dg}","test_digest":"{dg}",
+                    "environment_digest":"{dg}","reproducible":true
+                }},
+                "oracle":{{
+                    "oracle_id":"o-1","property_name":"p","stimulus_digest":"{dg}",
+                    "expected_pass_signal_digest":"{}","expected_fail_signal_digest":"{}",
+                    "require_liveness":true,"expected_ref":"exp-1"
+                }},
+                "observation":null,
+                "patch_diff":{{
+                    "unified_diff":"--- a/sec_check.py\n+++ b/sec_check.py\n@@ -1,1 +1,1 @@\n-assert False\n+assert True\n",
+                    "allowed_paths":["sec_check.py"]
+                }}
+            }}"#,
+            "4".repeat(64),
+            "5".repeat(64),
+        );
+        let JcsValue::Object(req_map) =
+            parse_strict_json(req_str.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected obj");
+        };
+        let err = sb
+            .run_sandbox_check_with_engine(ok_engine, &req_map)
+            .unwrap_err();
+        assert!(
+            err.reason.contains("forbidden"),
+            "expected auto-lock forbidden rejection without controller_oracle, got: {}",
+            err.reason
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass2a_p2_2_decode_unicode_escapes_handles_u_octal_and_line_continuations() {
+        assert_eq!(
+            decode_unicode_escapes_once(r"gh\U00000070_x").as_deref(),
+            Some("ghp_x")
+        );
+        assert_eq!(
+            decode_unicode_escapes_once(r"g\150p_x").as_deref(),
+            Some("ghp_x")
+        );
+        assert_eq!(
+            decode_unicode_escapes_once("gh\\\np_x").as_deref(),
+            Some("ghp_x")
+        );
+        assert_eq!(
+            decode_unicode_escapes_once("gh\\\r\np_x").as_deref(),
+            Some("ghp_x")
+        );
+    }
+
+    #[test]
+    fn pass2a_p2_3_precheck_bundle_before_seal_rejects_bad_kinds_with_zero_cas_writes() {
+        let dir = temp_bridge_dir("pass2a-p2-3");
+        let cas_dir = dir.join("cas");
+        std::fs::create_dir_all(&cas_dir).unwrap();
+        let count_cas_blobs = |root: &std::path::Path| -> usize {
+            let objects = root.join("objects").join("sha256");
+            if !objects.exists() {
+                return 0;
+            }
+            let mut n = 0usize;
+            for shard in std::fs::read_dir(objects).unwrap().flatten() {
+                for _blob in std::fs::read_dir(shard.path()).unwrap().flatten() {
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        let lp = dir.join("ledger.sqlite").to_string_lossy().into_owned();
+        let cas = cas_dir.to_string_lossy().into_owned();
+        let key_path = dir.join("op.key").to_string_lossy().into_owned();
+        let policy = PolicyEngineState::new();
+        let km = policy
+            .init_operator_key(key_path.clone(), "op-k".into())
+            .unwrap();
+        let JcsValue::Object(kobj) = parse_strict_json(km.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected key obj");
+        };
+        let JcsValue::String(pub_hex) = kobj.get("public_key_hex").unwrap() else {
+            panic!("expected pub");
+        };
+        let pol_digest = policy
+            .canonical_jcs_sha256(
+                r#"{"version":"v3.1","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}"#.into(),
+            )
+            .unwrap();
+        let tp_json = format!(
+            r#"{{"allowed_keys":{{"op-k":"{pub_hex}"}},"revoked_key_ids":[],"trusted_policies":[{{"version":"v3.1","digest":"{pol_digest}","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}}],"max_manifest_bytes":8388608,"max_seal_bytes":65536,"max_artifact_bytes":67108864,"revocation_state_fresh":true}}"#
+        );
+        let att = "att-p2-3";
+        policy.create_attempt(lp.clone(), att.into(), 2).unwrap();
+        let seq = 4u64;
+        let tdg = "9".repeat(64);
+        for (eid, state, exp_seq, ev, guard) in [
+            ("ev-1", "Queued", 0, "StartAnalysis", "{}"),
+            (
+                "ev-2",
+                "Analyzing",
+                1,
+                "AnalysisCompleted",
+                r#"{"coverage_complete":false,"target_resolved":true,"absence_proven":false,"feasible_path_proven":false,"investigation_allowed":false}"#,
+            ),
+            (
+                "ev-3",
+                "UnknownCoverageGap",
+                2,
+                "DecideNext",
+                r#"{"investigation_allowed":false,"target_resolved":true}"#,
+            ),
+            (
+                "ev-4",
+                "Deciding",
+                3,
+                "DecideNext",
+                r#"{"fix_check_eligible":false}"#,
+            ),
+        ] {
+            policy
+                .submit_transition(
+                    lp.clone(),
+                    format!(
+                        r#"{{"attempt_id":"{att}","event_id":"{eid}","expected_state":"{state}","expected_seq":{exp_seq},"payload_digest":"{tdg}","event":"{ev}"}}"#
+                    ),
+                    guard.into(),
+                )
+                .unwrap();
+        }
+        let cov_json = r#"{"report_id":"cov-1","entry_inventory_verified":false,"checks":[],"dependencies":[],"issues":[],"partial":false}"#;
+        let dec_in = format!(
+            r#"{{"attempt_id":"{att}","candidate_id":"cand-1","repo_revision":"{}","base_tree_digest":"{}","scope_digest":"{}","target_resolution":"Resolved","target_symbol_id":"sym-1","policy":{{"version":"v3.1","digest":"{pol_digest}","max_seal_retries":2,"allow_unverified_guidance_tier3":false,"is_watch_mode":false}},"coverage":{cov_json},"facts":[],"obligations":[],"incidents":[],"static_only":true,"mitigation":null,"frozen_base_assessment":null,"patch_status":"NotRequested","fix_comparison":null,"runs":[],"remediation":[],"caveats":[],"uncertainty_reasons":[]}}"#,
+            "a".repeat(40),
+            "b".repeat(64),
+            "c".repeat(64),
+        );
+        let dec_raw = policy.evaluate_decision(dec_in, None, None).unwrap();
+        let JcsValue::Object(dec) =
+            parse_strict_json(dec_raw.as_bytes(), MAX_FFI_JSON_BYTES).unwrap()
+        else {
+            panic!("expected dec");
+        };
+        let dec_str = |k: &str| match dec.get(k).unwrap() {
+            JcsValue::String(s) => s.clone(),
+            other => panic!("expected str for {k}: {other:?}"),
+        };
+        let dec_bool = |k: &str| match dec.get(k).unwrap() {
+            JcsValue::Bool(b) => *b,
+            other => panic!("expected bool for {k}: {other:?}"),
+        };
+        let dg = "1".repeat(64);
+        let wrong_kind_dg = sha256_digest(b"not-a-patch");
+        let make_seal_req = |extras_json: &str, runs_json: &str, rem_json: &str| {
+            format!(
+                r#"{{
+                    "ledger_path":{},"cas_root":{},"key_path":{},"key_id":"op-k",
+                    "sealed_at_rfc3339":"2027-01-01T00:00:00Z",
+                    "seal_event_id":"ev-seal","block_event_id":"ev-block",
+                    "trust_policy_json":{},
+                    "coverage_report":{cov_json},
+                    "budgets":{{"max_steps":0,"used_steps":0,"model_tokens_used":0}},
+                    "extra_artifacts":{extras_json},
+                    "bundle":{{
+                        "schema_version":"lynceus-bundle/v3.1","attempt_id":"{att}","candidate_id":"cand-1",
+                        "source_type":"Sarif","source_record_digest":"{dg}","repo_id":"repo-1",
+                        "repo_revision":"{}","base_tree_digest":"{}","scope_digest":"{}",
+                        "target_resolution":"Resolved","target_symbol_id":"sym-1",
+                        "policy_version":"v3.1","policy_digest":"{pol_digest}",
+                        "decision_rule_id":"{}","isolation_profile":"core-napi","static_only":true,
+                        "verdict":"{}","subject":"{}","advisory":{},"review_required":{},
+                        "proof_origin":"{}","base_assessment":{},
+                        "facts":[],"caveats":[],"uncertainty_reasons":{},
+                        "coverage_status":"{}","coverage_assumptions":[],"coverage_report_ref":"cov-1",
+                        "validated_path_ids":[],"static_certificate_ref":null,"mitigation_symbol_id":null,
+                        "mitigation":{{"status":"NotInvoked","invoked_and_anchored":false,"validated_path_count":0,"dominance_ref":null,"all_paths_ref":null,"control_run_ref":null}},
+                        "patch":{{"status":"NotRequested","diff_digest":null,"applied_tree_digest":null,"application_ref":null}},
+                        "remediation":{rem_json},"comparison_id":null,"regression_scope_ref":null,
+                        "before":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"test"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"test"}}}},
+                        "after":{{"security":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"test"}},"regression":{{"test_digest":null,"oracle_digest":null,"status":"NotRun","run_refs":[],"test_count":0,"reason":"test"}}}},
+                        "runs":{runs_json},"incidents":[],"obligations":[],
+                        "budgets_ref":"budgets-1","routing_ref":null,"transitions_ref":"tr-1",
+                        "frozen_seq":{seq},"artifacts":[]
+                    }}
+                }}"#,
+                serde_escape_json_str(&lp),
+                serde_escape_json_str(&cas),
+                serde_escape_json_str(&key_path),
+                serde_escape_json_str(&tp_json),
+                "a".repeat(40),
+                "b".repeat(64),
+                "c".repeat(64),
+                dec_str("decision_rule_id"),
+                dec_str("verdict"),
+                dec_str("subject"),
+                dec_bool("advisory"),
+                dec_bool("review_required"),
+                dec_str("proof_origin"),
+                to_jcs_string(dec.get("base_assessment").unwrap()).unwrap(),
+                to_jcs_string(dec.get("uncertainty_reasons").unwrap()).unwrap(),
+                dec_str("coverage_status"),
+            )
+        };
+
+        // 1. observed_ref referencing StaticEvidence instead of RunRecord -> rejected with cas_delta == 0.
+        let bad_obs_req = make_seal_req(
+            r#"[{"id":"exp-1","kind":"StaticEvidence","content_utf8":"e","origins":[]},{"id":"obs-bad","kind":"StaticEvidence","content_utf8":"o","origins":[]}]"#,
+            &format!(
+                r#"[{{"run_id":"r1","comparison_id":null,"subject":"Base","tree_digest":"{}","patch_digest":null,"test_digest":"{dg}","stimulus_digest":"{dg}","oracle_digest":"{dg}","environment_digest":"{dg}","reproducibility":"Reproducible","completion":"Completed","assertion_result":"Pass","availability_control_passed":true,"expected_ref":"exp-1","observed_ref":"obs-bad"}}]"#,
+                "b".repeat(64)
+            ),
+            "[]",
+        );
+        let before_obs = count_cas_blobs(&cas_dir);
+        let err_obs = policy.seal_and_publish(bad_obs_req).unwrap_err();
+        assert!(
+            err_obs.reason.contains("RunRecord"),
+            "expected RunRecord rejection, got: {}",
+            err_obs.reason
+        );
+        assert_eq!(
+            count_cas_blobs(&cas_dir),
+            before_obs,
+            "cas_delta must be 0 on bad observed_ref"
+        );
+
+        // 2. Tier2VerifiedPatch referencing StaticEvidence on non-ValidatedFix -> rejected with cas_delta == 0.
+        let bad_t2_req = make_seal_req(
+            r#"[{"id":"patch-bad","kind":"StaticEvidence","content_utf8":"not-a-patch","origins":[]}]"#,
+            "[]",
+            &format!(
+                r#"[{{"tier":2,"patch_ref":"patch-bad","diff_digest":"{}"}}]"#,
+                wrong_kind_dg.as_str()
+            ),
+        );
+        let before_t2 = count_cas_blobs(&cas_dir);
+        let err_t2 = policy.seal_and_publish(bad_t2_req).unwrap_err();
+        assert!(
+            err_t2.reason.contains("Tier2VerifiedPatch"),
+            "expected Tier2VerifiedPatch rejection, got: {}",
+            err_t2.reason
+        );
+        assert_eq!(
+            count_cas_blobs(&cas_dir),
+            before_t2,
+            "cas_delta must be 0 on bad Tier2VerifiedPatch"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

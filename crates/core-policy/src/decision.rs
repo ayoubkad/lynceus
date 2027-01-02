@@ -435,6 +435,19 @@ impl DecisionEngine for PureDecisionEngine {
                 )
             };
 
+        for rem in &validated_remediation {
+            if let RemediationAdvice::Tier2VerifiedPatch { diff_digest, .. } = rem
+                && (verdict != FinalVerdict::ValidatedFix
+                    || final_patch_status != PatchStatus::Validated
+                    || input.fix_comparison.as_ref().map(|c| &c.diff_digest) != Some(diff_digest))
+            {
+                return Err(PolicyError::InvalidSchema(
+                    "Tier2VerifiedPatch requires ValidatedFix verdict and matching fix_comparison.diff_digest"
+                        .into(),
+                ));
+            }
+        }
+
         let advisory = verdict.is_advisory();
 
         // §8.2 exact review_required rule (intentional --static-only without incident does not force review, V-A).

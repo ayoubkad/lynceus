@@ -102,6 +102,15 @@ pub struct OracleEvaluation {
     pub redacted_stderr: RedactionResult,
     /// Provenance attached to the redacted diagnostic output (`UntrustedSandboxOutput`).
     pub diagnostic_provenance: Provenance,
+    /// Diagnostic exit code returned by Docker (`None` if killed or timed out).
+    /// NEVER establishes `TestStatus::Pass` without an independent oracle (§7.2, E-D).
+    pub exit_code: Option<i64>,
+    /// Whether execution was terminated due to timeout.
+    pub timed_out: bool,
+    /// Whether execution was terminated by cgroup OOM killer.
+    pub oom_killed: bool,
+    /// Whether captured stdout/stderr was truncated at `max_output_bytes`.
+    pub output_truncated: bool,
     /// Human-readable explanation when `test_status == Inconclusive`.
     pub inconclusive_reason: Option<String>,
 }
@@ -149,14 +158,23 @@ pub fn evaluate_observation(
 
     let completion = if raw_exec.timed_out {
         CompletionStatus::TimedOut
-    } else if raw_exec.oom_killed || raw_exec.exit_code.is_none() {
+    } else if raw_exec.oom_killed
+        || raw_exec.exit_code.is_none()
+        || raw_exec.exit_code.is_some_and(|c| !(0..=125).contains(&c))
+    {
         CompletionStatus::Crashed
     } else {
         CompletionStatus::Completed
     };
 
     let (assertion_result, test_status, observed_ref, availability_ok, inconclusive_reason) =
-        classify_oracle(ctx, oracle, completion, observation);
+        classify_oracle(
+            ctx,
+            oracle,
+            completion,
+            raw_exec.output_truncated,
+            observation,
+        );
 
     let reproducibility = if ctx.reproducible && observation.is_some_and(|o| o.reproducible) {
         Reproducibility::Reproducible
@@ -188,6 +206,10 @@ pub fn evaluate_observation(
         redacted_stdout,
         redacted_stderr,
         diagnostic_provenance,
+        exit_code: raw_exec.exit_code,
+        timed_out: raw_exec.timed_out,
+        oom_killed: raw_exec.oom_killed,
+        output_truncated: raw_exec.output_truncated,
         inconclusive_reason,
     })
 }
@@ -196,6 +218,7 @@ fn classify_oracle(
     ctx: &EvaluationContext<'_>,
     oracle: &OracleSpec,
     completion: CompletionStatus,
+    output_truncated: bool,
     observation: Option<&TrustedObservation>,
 ) -> (
     AssertionResult,
@@ -211,6 +234,15 @@ fn classify_oracle(
             None,
             false,
             Some(format!("run did not complete cleanly ({completion:?})")),
+        );
+    }
+    if output_truncated {
+        return (
+            AssertionResult::Inconclusive,
+            TestStatus::Inconclusive,
+            None,
+            false,
+            Some("run output was truncated; result is inconclusive (§7.2)".into()),
         );
     }
     let Some(obs) = observation else {
