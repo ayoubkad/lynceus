@@ -107,12 +107,20 @@ export interface PolicyEngineBridgeHandle {
 }
 
 export interface SandboxBridgeHandle {
+  bindSession(session: RepoSessionBridgeHandle): void;
+  defaultCanaryArgv(): string;
   circuitBreakerStatus(): string;
   validateContainerSpecJson(specJson: string): boolean;
+  validateAndApplyPatchPreview(requestJson: string): string;
+  computeTestCommandDigest(argvJson: string): string;
   probeDockerDaemon(nowMs: number): string;
   runIsolationCanary(requestJson: string): string;
   runSandboxCheck(requestJson: string): string;
-  reconcileAbandonedContainers(ledgerPath: string, nowMs: number): string;
+  reconcileAbandonedContainers(
+    ledgerPath: string,
+    nowMs: number,
+    dockerSocket?: string | null,
+  ): string;
 }
 
 export interface NativeAddon {

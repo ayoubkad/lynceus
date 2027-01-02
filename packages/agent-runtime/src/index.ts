@@ -86,3 +86,11 @@ export {
   type RoleRunInput,
   type RoleRunOutcome,
 } from "./orchestrator.js";
+
+export {
+  DEFAULT_MAX_REPAIR_FEEDBACK_CHARS,
+  MAX_ALLOWED_REPAIR_ATTEMPTS,
+  RepairTracker,
+  type RepairAttemptEntry,
+  type RepairProposalCheck,
+} from "./repair-tracker.js";

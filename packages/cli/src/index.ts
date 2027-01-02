@@ -15,7 +15,9 @@ export {
   ModelRoleProfileSchema,
   ModelsConfigSchema,
   OperatorConfigSchema,
+  parseNumericSandboxUser,
   resolveModelsConfigToProvider,
+  SandboxConfigSchema,
   TrustPolicyFileSchema,
   type ConfigModelProvider,
   type InitResult,
@@ -24,6 +26,7 @@ export {
   type ModelsConfig,
   type OperatorConfig,
   type ResolvedModelsRouting,
+  type SandboxConfig,
   type TrustPolicyFile,
 } from "./config.js";
 

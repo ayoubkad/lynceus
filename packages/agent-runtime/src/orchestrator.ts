@@ -77,6 +77,12 @@ export type RoleRunOutcome =
   | {
       readonly ok: false;
       readonly code: "ModelOutputInvalid" | "BudgetExhausted" | "CapabilityDenied" | "TransportError";
+      readonly policy_block_code?:
+        | "AuthorizationDenied"
+        | "LocalOnlyBlocked"
+        | "ProxyBlocked"
+        | "RedirectBlocked"
+        | "RedactionBlocked";
       readonly obligation_stopped: string;
       readonly reason: string;
       readonly attempts_used: number;
@@ -303,6 +309,7 @@ export async function runRoleWithBoundedRepair(
         return {
           ok: false,
           code: "TransportError",
+          policy_block_code: result.code,
           obligation_stopped: input.obligation_name,
           reason: `${result.code}: ${result.reason}`,
           attempts_used: attemptsUsed,
